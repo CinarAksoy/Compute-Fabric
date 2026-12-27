@@ -7,7 +7,7 @@ Compute Fabric schedules work across a user's own machines and cloud servers. Th
 - For scope or UX changes, read the [product design](docs/product.md).
 - For worker, controller, storage, or policy changes, read the [system design](docs/architecture.md).
 - For client-facing changes, consult the [proposed interfaces](docs/interfaces.md). Command names, endpoints, and package names are provisional.
-- For implementation order and verification, use the [delivery plan](docs/roadmap.md). The first planned decisions are ADR-001 on deployment and transport boundaries and ADR-002 on the job protocol. Both remain open.
+- For implementation order and verification, use the [delivery plan](docs/roadmap.md). Review [ADR-001](docs/adr/0001-controller-and-worker-boundaries.md) for deployment and transport boundaries and [ADR-002](docs/adr/0002-job-attempt-and-lease-protocol.md) for the job protocol. Both are specified for Step 1 and pending maintainer review. Use the [Controller v1 contract](docs/contracts/controller-v1.md) and its versioned schemas when implementing the first CPU workflow.
 
 ## Constraints to carry into implementation
 

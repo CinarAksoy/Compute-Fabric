@@ -2,6 +2,8 @@
 
 The v1.0 proposal starts with a Go modular monolith, a worker daemon with platform adapters, and a CLI. The architecture must tolerate a worker going offline or reclaiming its hardware between assignment and completion.
 
+The proposed first CPU milestone is detailed in [ADR-001](adr/0001-controller-and-worker-boundaries.md) for deployment and communication, and [ADR-002](adr/0002-job-attempt-and-lease-protocol.md) for job state and recovery.
+
 ## Roles and deployment
 
 | Role | Responsibility | Proposed implementation |
@@ -40,7 +42,7 @@ Signals may include time since input, active application category, CPU/GPU/RAM/V
 | Checkpointable | The application saves progress, then exits to release resources |
 | Migratable | Resume on another worker with a compatible runtime and checkpoint format |
 
-Normal execution follows `QUEUED → LEASED → RUNNING → SUCCEEDED / FAILED`. Cooperative preemption follows `RUNNING → CHECKPOINTING → PAUSED → QUEUED`. Heartbeat loss moves the attempt into a lost or unknown condition (`LOST/UNKNOWN` in v1.0). Record transitions transactionally, reconcile after scheduler restart, and reject late results from superseded leases using fencing tokens. Retry only when the job policy permits it. External effects require idempotency handling and appropriate approval because an attempt may execute more than once.
+Normal execution follows `QUEUED → LEASED → RUNNING → SUCCEEDED / FAILED`. Cooperative preemption follows `RUNNING → CHECKPOINTING → PAUSED → QUEUED` in the later GPU milestone. In the first CPU contract, heartbeat loss blocks new assignments, while running lease expiry determines when an accepted attempt becomes `LOST`. Record transitions transactionally, reconcile after scheduler restart, and reject late results from superseded leases using fencing tokens. Retry only when the job policy permits it. External effects require idempotency handling and appropriate approval because an attempt may execute more than once.
 
 ### Checkpoint and resume protocol
 

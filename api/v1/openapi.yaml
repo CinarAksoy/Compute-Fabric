@@ -1,0 +1,530 @@
+openapi: 3.1.0
+info:
+  title: Compute Fabric Controller API
+  version: 1.0.0
+  description: |
+    First CPU job contract. All requests use HTTPS. See
+    ../../docs/contracts/controller-v1.md for transaction, normalization,
+    enrollment recovery, and Worker protocol rules.
+servers:
+  - url: https://fabric.example.net
+paths:
+  /v1/devices:
+    get:
+      operationId: listDevices
+      summary: List device registrations for the authenticated owner
+      description: Requires devices:read. Includes revoked and expired registrations.
+      security:
+        - callerBearer: []
+      responses:
+        '200':
+          description: Owner's devices, ordered by numeric device ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceList'
+              example:
+                devices:
+                  - device_id: W1
+                    display_name: home-worker
+                    registration_status: ACTIVE
+                    availability: READY
+                    last_heartbeat_at: '2026-12-27T10:00:00Z'
+                    fresh: true
+                    slot_reserved: false
+                    capabilities:
+                      os: WINDOWS
+                      architecture: AMD64
+                      logical_cpu_cores: 4
+                      memory_mib: 4096
+                      supported_commands:
+                        - {command_id: sum, workspace_id: demo}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/jobs:
+    post:
+      operationId: submitJob
+      summary: Durably submit an asynchronous CPU job
+      description: |
+        Requires jobs:submit. A key is scoped to the owner and stable caller
+        subject. Compare normalized requests, including effective defaults.
+        Same key and request returns the existing job ID. Different request
+        returns 409. A caller may disconnect immediately after submission.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._~-]+$'
+          example: sum-01
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitJob'
+            example:
+              command_id: sum
+              arguments: ['1', '100']
+              workspace_id: demo
+              requirements: {logical_cpu_cores: 1, memory_mib: 64}
+              timeout_seconds: 60
+      responses:
+        '201':
+          description: Newly committed job
+          headers:
+            Location:
+              required: true
+              schema: {type: string}
+              example: /v1/jobs/J1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NewSubmission'
+              example: {job_id: J1, replayed: false}
+        '200':
+          description: Replay of the original submission, in any job state
+          headers:
+            Location:
+              required: true
+              schema: {type: string}
+              example: /v1/jobs/J1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplaySubmission'
+              example: {job_id: J1, replayed: true}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: Idempotency key already bound to different normalized inputs
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: IDEMPOTENCY_CONFLICT, message: Submission key is already in use.}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/jobs/{id}:
+    get:
+      operationId: getJob
+      summary: Look up a durable job snapshot
+      description: Requires jobs:read. Only the submitting subject within the owner can read the job.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/JobID'}
+          example: J1
+      responses:
+        '200':
+          description: Committed snapshot, with the latest attempt and result when available
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+              examples:
+                queued:
+                  value:
+                    job_id: J1
+                    state: QUEUED
+                    spec:
+                      command_id: sum
+                      arguments: ['1', '100']
+                      workspace_id: demo
+                      requirements: {logical_cpu_cores: 1, memory_mib: 64, os: ANY, architecture: ANY}
+                      timeout_seconds: 60
+                      retry_policy: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+                    execution_attempts_used: 0
+                    latest_attempt: null
+                completed:
+                  value:
+                    job_id: J1
+                    state: SUCCEEDED
+                    spec:
+                      command_id: sum
+                      arguments: ['1', '100']
+                      workspace_id: demo
+                      requirements: {logical_cpu_cores: 1, memory_mib: 64, os: ANY, architecture: ANY}
+                      timeout_seconds: 60
+                      retry_policy: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+                    execution_attempts_used: 1
+                    latest_attempt:
+                      attempt_id: A1
+                      worker_id: W1
+                      fencing_token: '1'
+                      state: SUCCEEDED
+                      lease_expires_at: '2026-12-27T10:00:32Z'
+                      result:
+                        outcome: EXITED
+                        exit_code: 0
+                        stdout: {data: NTA1MA==, truncated: false}
+                        stderr: {data: '', truncated: false}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: Unknown job or job invisible to the caller
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: NOT_FOUND, message: Job not found.}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/enrollments:
+    post:
+      operationId: enrollWorker
+      summary: Enroll a new Worker using a single-use credential
+      description: |
+        Enrollment credentials are separate from caller credentials. A valid
+        signed Ed25519 PKCS#10 CSR proves possession of the private key. The
+        Controller assigns identity, signs the certificate, and commits the
+        registration and token consumption before sending the response.
+      security:
+        - enrollmentBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EnrollmentRequest'}
+            example:
+              display_name: home-worker
+              csr_pem: |
+                -----BEGIN CERTIFICATE REQUEST-----
+                MIGVMEkCAQAwFjEUMBIGA1UEAwwLaG9tZS13b3JrZXIwKjAFBgMrZXADIQACVa1N
+                AluyPzG/dj5CtcdQ4482iT0UgJSkBIMKelu8TqAAMAUGAytlcANBAGM27Vx88XcT
+                onxcDOF4LjMvT6HRCIo0WVkbDV3pKg0Mpw5AFu84WLvteanX8ijW/VMpgGtYkKI9
+                A9VnsoRDtA0=
+                -----END CERTIFICATE REQUEST-----
+      responses:
+        '201':
+          description: Committed registration and signed client certificate
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EnrollmentResponse'}
+              example:
+                device_id: W1
+                certificate_pem: |
+                  -----BEGIN CERTIFICATE-----
+                  MIIBHTCB0KADAgECAgECMAUGAytlcDAcMRowGAYDVQQDDBFGYWJyaWMgRXhhbXBs
+                  ZSBDQTAeFw0yNjEyMjcwOTU5MDBaFw0yNzAxMjYwOTU5MDBaMA0xCzAJBgNVBAMM
+                  AlcxMCowBQYDK2VwAyEAAlWtTQJbsj8xv3Y+QrXHUOOPNok9FICUpASDCnpbvE6j
+                  RjBEMB8GA1UdEQQYMBaGFHVybjpmYWJyaWM6d29ya2VyOlcxMAwGA1UdEwEB/wQC
+                  MAAwEwYDVR0lBAwwCgYIKwYBBQUHAwIwBQYDK2VwA0EA1PD13EdigKM7huJOb3gq
+                  4XkPRe/vMO6js4l9ARMgncF8GCuXnWiKvLlP+Sqj5wNI6fUMYlwDBMDXtxbNXIcr
+                  AQ==
+                  -----END CERTIFICATE-----
+                issuer_chain_pem:
+                  - |
+                    -----BEGIN CERTIFICATE-----
+                    MIH8MIGvoAMCAQICAQEwBQYDK2VwMBwxGjAYBgNVBAMMEUZhYnJpYyBFeGFtcGxl
+                    IENBMB4XDTI2MTIyNzA5NTkwMFoXDTI3MTIyNzA5NTkwMFowHDEaMBgGA1UEAwwR
+                    RmFicmljIEV4YW1wbGUgQ0EwKjAFBgMrZXADIQAEO71plXz7ubYtcllHrQGuUCQS
+                    wQTtUt/Y0THIIjXQJKMWMBQwEgYDVR0TAQH/BAgwBgEB/wIBADAFBgMrZXADQQAo
+                    DrpbbuUdOlDhoyg8fd5vqmiftijdSB26IeTc03CJOX5nFOuk2MKtIsQvNUM6vwR+
+                    rhY1J2RTz4dvbEYOvpQM
+                    -----END CERTIFICATE-----
+                expires_at: '2027-01-26T09:59:00Z'
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+components:
+  securitySchemes:
+    callerBearer:
+      type: http
+      scheme: bearer
+      description: Owner and stable subject bound to scoped CLI credentials.
+    enrollmentBearer:
+      type: http
+      scheme: bearer
+      description: Single-use 43-character unpadded base64url enrollment token, valid for 10 minutes.
+  schemas:
+    JobID:
+      type: string
+      pattern: '^J[1-9][0-9]{0,17}$'
+    AttemptID:
+      type: string
+      pattern: '^A[1-9][0-9]{0,17}$'
+    DeviceID:
+      type: string
+      pattern: '^W[1-9][0-9]{0,17}$'
+    FencingToken:
+      type: string
+      pattern: '^[1-9][0-9]{0,17}$'
+      description: Decimal uint64 encoded as a string for exact JSON representation.
+    Timestamp:
+      type: string
+      format: date-time
+      description: RFC 3339 UTC timestamp, with Z suffix.
+    DisplayName:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$'
+    CommandWorkspace:
+      type: object
+      additionalProperties: false
+      required: [command_id, workspace_id]
+      properties:
+        command_id: {type: string, const: sum}
+        workspace_id: {type: string, const: demo}
+    Capabilities:
+      type: object
+      additionalProperties: false
+      required: [os, architecture, logical_cpu_cores, memory_mib, supported_commands]
+      properties:
+        os: {type: string, enum: [WINDOWS, LINUX]}
+        architecture: {type: string, enum: [AMD64, ARM64]}
+        logical_cpu_cores: {type: integer, minimum: 0, maximum: 64}
+        memory_mib: {type: integer, minimum: 0, maximum: 1048576}
+        supported_commands:
+          type: array
+          maxItems: 1
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/CommandWorkspace'}
+    Device:
+      type: object
+      additionalProperties: false
+      required: [device_id, display_name, registration_status, availability, last_heartbeat_at, fresh, slot_reserved, capabilities]
+      properties:
+        device_id: {$ref: '#/components/schemas/DeviceID'}
+        display_name: {$ref: '#/components/schemas/DisplayName'}
+        registration_status: {type: string, enum: [ACTIVE, REVOKED, EXPIRED]}
+        availability: {type: string, enum: [UNKNOWN, READY, BUSY, BLOCKED]}
+        last_heartbeat_at:
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+        fresh: {type: boolean}
+        slot_reserved: {type: boolean}
+        capabilities:
+          oneOf:
+            - {$ref: '#/components/schemas/Capabilities'}
+            - {type: 'null'}
+    DeviceList:
+      type: object
+      additionalProperties: false
+      required: [devices]
+      properties:
+        devices:
+          type: array
+          items: {$ref: '#/components/schemas/Device'}
+    CpuRequirements:
+      type: object
+      additionalProperties: false
+      required: [logical_cpu_cores, memory_mib]
+      properties:
+        logical_cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        memory_mib: {type: integer, minimum: 1, maximum: 1048576}
+        os: {type: string, enum: [ANY, WINDOWS, LINUX], default: ANY}
+        architecture: {type: string, enum: [ANY, AMD64, ARM64], default: ANY}
+    RetryPolicy:
+      type: object
+      additionalProperties: false
+      required: [max_execution_attempts, retry_on_failure, retry_on_loss]
+      properties:
+        max_execution_attempts: {type: integer, minimum: 1, maximum: 3}
+        retry_on_failure: {type: boolean}
+        retry_on_loss: {type: boolean}
+    SubmitJob:
+      type: object
+      additionalProperties: false
+      required: [command_id, arguments, workspace_id, requirements, timeout_seconds]
+      properties:
+        command_id: {type: string, const: sum}
+        arguments:
+          description: Inclusive endpoints, first <= last, each 1..1000000, canonical decimal strings.
+          type: array
+          minItems: 2
+          maxItems: 2
+          items: {type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$'}
+        workspace_id: {type: string, const: demo}
+        requirements: {$ref: '#/components/schemas/CpuRequirements'}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 300}
+        retry_policy:
+          $ref: '#/components/schemas/RetryPolicy'
+          default: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+    JobSpec:
+      allOf:
+        - {$ref: '#/components/schemas/SubmitJob'}
+        - required: [retry_policy]
+          properties:
+            requirements:
+              required: [os, architecture]
+    NewSubmission:
+      type: object
+      additionalProperties: false
+      required: [job_id, replayed]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobID'}
+        replayed: {type: boolean, const: false}
+    ReplaySubmission:
+      type: object
+      additionalProperties: false
+      required: [job_id, replayed]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobID'}
+        replayed: {type: boolean, const: true}
+    JobState:
+      type: string
+      enum: [QUEUED, LEASED, RUNNING, SUCCEEDED, FAILED, LOST]
+    AttemptState:
+      type: string
+      enum: [OFFERED, RUNNING, DECLINED, EXPIRED, SUCCEEDED, FAILED, LOST]
+    DeclineReason:
+      type: string
+      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER]
+    CapturedOutput:
+      type: object
+      additionalProperties: false
+      required: [data, truncated]
+      properties:
+        data:
+          type: string
+          contentEncoding: base64
+          maxLength: 21848
+          pattern: '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'
+          description: Canonical padded RFC 4648 base64 of at most 16384 raw bytes.
+        truncated:
+          type: boolean
+          description: True if more bytes existed than the capture limit; otherwise false.
+    Result:
+      type: object
+      additionalProperties: false
+      required: [outcome, stdout, stderr]
+      properties:
+        outcome: {type: string, enum: [EXITED, START_FAILED, TIMED_OUT, LOCAL_STOP]}
+        exit_code: {type: integer, minimum: -2147483648, maximum: 2147483647}
+        stdout: {$ref: '#/components/schemas/CapturedOutput'}
+        stderr: {$ref: '#/components/schemas/CapturedOutput'}
+      allOf:
+        - if:
+            properties: {outcome: {const: EXITED}}
+          then:
+            required: [exit_code]
+        - if:
+            properties: {outcome: {const: START_FAILED}}
+          then:
+            not: {required: [exit_code]}
+    Attempt:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, worker_id, fencing_token, state, lease_expires_at]
+      properties:
+        attempt_id: {$ref: '#/components/schemas/AttemptID'}
+        worker_id: {$ref: '#/components/schemas/DeviceID'}
+        fencing_token: {$ref: '#/components/schemas/FencingToken'}
+        state: {$ref: '#/components/schemas/AttemptState'}
+        lease_expires_at: {$ref: '#/components/schemas/Timestamp'}
+        decline_reason: {$ref: '#/components/schemas/DeclineReason'}
+        result: {$ref: '#/components/schemas/Result'}
+      allOf:
+        - if:
+            properties: {state: {const: DECLINED}}
+          then: {required: [decline_reason]}
+          else: {not: {required: [decline_reason]}}
+        - if:
+            properties: {state: {enum: [SUCCEEDED, FAILED]}}
+          then: {required: [result]}
+          else: {not: {required: [result]}}
+    Job:
+      type: object
+      additionalProperties: false
+      required: [job_id, state, spec, execution_attempts_used, latest_attempt]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobID'}
+        state: {$ref: '#/components/schemas/JobState'}
+        spec: {$ref: '#/components/schemas/JobSpec'}
+        execution_attempts_used: {type: integer, minimum: 0, maximum: 3}
+        latest_attempt:
+          oneOf:
+            - {$ref: '#/components/schemas/Attempt'}
+            - {type: 'null'}
+    EnrollmentRequest:
+      type: object
+      additionalProperties: false
+      required: [display_name, csr_pem]
+      properties:
+        display_name: {$ref: '#/components/schemas/DisplayName'}
+        csr_pem:
+          type: string
+          maxLength: 8192
+          pattern: '^-----BEGIN CERTIFICATE REQUEST-----\r?\n[\s\S]+-----END CERTIFICATE REQUEST-----\r?\n?$'
+          description: Exactly one signed Ed25519 PKCS#10 CSR in PEM format.
+    CertificatePEM:
+      type: string
+      maxLength: 8192
+      pattern: '^-----BEGIN CERTIFICATE-----\r?\n[\s\S]+-----END CERTIFICATE-----\r?\n?$'
+    EnrollmentResponse:
+      type: object
+      additionalProperties: false
+      required: [device_id, certificate_pem, issuer_chain_pem, expires_at]
+      properties:
+        device_id: {$ref: '#/components/schemas/DeviceID'}
+        certificate_pem: {$ref: '#/components/schemas/CertificatePEM'}
+        issuer_chain_pem:
+          type: array
+          minItems: 1
+          maxItems: 4
+          items: {$ref: '#/components/schemas/CertificatePEM'}
+          description: Signing issuer first, root last. Worker verifies against preconfigured trust.
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [INVALID_ARGUMENT, UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, IDEMPOTENCY_CONFLICT, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, UNAVAILABLE]
+        message: {type: string, minLength: 1, maxLength: 256}
+  responses:
+    InvalidRequest:
+      description: Malformed or invalid request, including unsupported command or arguments
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: INVALID_ARGUMENT, message: Invalid request fields.}
+    Unauthenticated:
+      description: Invalid, missing, expired, consumed or revoked credential
+      headers:
+        WWW-Authenticate:
+          required: true
+          schema: {type: string, const: Bearer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: UNAUTHENTICATED, message: Valid credentials required.}
+    Forbidden:
+      description: Authenticated caller lacks the required scope
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: FORBIDDEN, message: Required scope is missing.}
+    TooLarge:
+      description: Request body exceeds 16384 bytes
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: PAYLOAD_TOO_LARGE, message: Request body exceeds limit.}
+    UnsupportedMedia:
+      description: Request body is not application/json
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: UNSUPPORTED_MEDIA_TYPE, message: JSON content required.}
+    Unavailable:
+      description: Controller or durable store unavailable; commit may be unknown to caller
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: UNAVAILABLE, message: Controller temporarily unavailable.}

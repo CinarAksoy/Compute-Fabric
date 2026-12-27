@@ -18,8 +18,10 @@ Month estimates assume a single developer and are provisional.
 
 ## First engineering tasks
 
-1. Draft ADR-001 to settle controller, worker, transport, and deployment boundaries.
-2. Draft ADR-002 to define the job state machine, lease and fencing semantics, retry rules, and checkpoint protocol. Specify the versioned API and worker protocol before building the scheduler.
+Follow the [Controller Step 1 implementation plan](plans/controller-step-1.md) for the first two tasks, including the HTTP and Worker contracts and their review criteria.
+
+1. Review [ADR-001](adr/0001-controller-and-worker-boundaries.md) for controller, worker, transport, and deployment boundaries.
+2. Review [ADR-002](adr/0002-job-attempt-and-lease-protocol.md) for the job state machine, lease and fencing semantics, retry rules, and checkpoint protocol. Specify the versioned API and worker protocol before building the scheduler.
 3. Stand up the controller skeleton on Oracle. Enroll the home worker securely and observe its heartbeat.
 4. Run a CPU job from the CLI and verify logs and results. Discover GPU capability, then run a compatible remote GPU job.
 5. Build an idle-aware batch demo that checkpoints and resumes. Automate owner-return and disconnection scenarios. Exercise eligible job rescheduling on a Linux CPU worker.

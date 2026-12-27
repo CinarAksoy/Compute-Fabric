@@ -27,7 +27,7 @@ One root `go.mod` gives the three executables a shared dependency list. Each dir
 | --- | --- |
 | `cmd/{fabric,controller,worker}/` | Startup code for each executable. Wire its dependencies here. |
 | `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, checkpoint, artifact, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
-| `proto/` and `api/` | Future worker protocol definitions and HTTP API contracts, respectively. |
+| `proto/` and `api/` | Versioned Worker protocol definitions and HTTP API contracts, respectively. |
 | `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and MCP adapter. |
 | `apps/{dashboard,tray}/` and `deploy/` | Future user interfaces and deployment files. |
 | `tests/{integration,e2e,faults}/` | Cross-component, end-to-end, and failure-recovery tests. Put Go unit tests beside the package they exercise as `*_test.go`. |
@@ -41,6 +41,7 @@ One root `go.mod` gives the three executables a shared dependency list. Each dir
 | [Product design](docs/product.md) | Users, MVP, agent and desktop experiences, commercial hypotheses |
 | [System design](docs/architecture.md) | Device roles, scheduling, execution, data model, security boundaries |
 | [Proposed interfaces](docs/interfaces.md) | CLI examples, Python SDK sketch, REST and MCP operations |
+| [Controller v1 contract](docs/contracts/controller-v1.md) | First CPU job API, Worker messages, state transitions, failure cases and verification |
 | [Delivery and acceptance](docs/roadmap.md) | First demo, development order, open decisions, and measurable release gates |
 
 The English guides organize the [original Turkish product and technical design, v1.0](Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf), dated 12 December 2026, by Çınar Aksoy.

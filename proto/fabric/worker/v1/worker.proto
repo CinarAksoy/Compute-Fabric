@@ -1,0 +1,224 @@
+syntax = "proto3";
+
+package fabric.worker.v1;
+
+option go_package = "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1;workerv1";
+
+import "google/protobuf/timestamp.proto";
+
+// Unary RPCs over mTLS. Worker ID comes exclusively from the registered
+// client certificate. See docs/contracts/controller-v1.md for validation,
+// transaction ordering, gRPC status codes and local actions on failure.
+service WorkerService {
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc ClaimWork(ClaimWorkRequest) returns (ClaimWorkResponse);
+  rpc AcceptAttempt(AcceptAttemptRequest) returns (AcceptAttemptResponse);
+  rpc RejectAttempt(RejectAttemptRequest) returns (RejectAttemptResponse);
+  rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  rpc ReportResult(ReportResultRequest) returns (ReportResultResponse);
+}
+
+enum OperatingSystem {
+  OPERATING_SYSTEM_UNSPECIFIED = 0;
+  OPERATING_SYSTEM_WINDOWS = 1;
+  OPERATING_SYSTEM_LINUX = 2;
+  OPERATING_SYSTEM_ANY = 3; // Requirements only.
+}
+
+enum Architecture {
+  ARCHITECTURE_UNSPECIFIED = 0;
+  ARCHITECTURE_AMD64 = 1;
+  ARCHITECTURE_ARM64 = 2;
+  ARCHITECTURE_ANY = 3; // Requirements only.
+}
+
+enum Availability {
+  AVAILABILITY_UNSPECIFIED = 0;
+  AVAILABILITY_READY = 1;
+  AVAILABILITY_BUSY = 2;
+  AVAILABILITY_BLOCKED = 3;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_QUEUED = 1;
+  JOB_STATE_LEASED = 2;
+  JOB_STATE_RUNNING = 3;
+  JOB_STATE_SUCCEEDED = 4;
+  JOB_STATE_FAILED = 5;
+  JOB_STATE_LOST = 6;
+}
+
+enum AttemptState {
+  ATTEMPT_STATE_UNSPECIFIED = 0;
+  ATTEMPT_STATE_OFFERED = 1;
+  ATTEMPT_STATE_RUNNING = 2;
+  ATTEMPT_STATE_DECLINED = 3;
+  ATTEMPT_STATE_EXPIRED = 4;
+  ATTEMPT_STATE_SUCCEEDED = 5;
+  ATTEMPT_STATE_FAILED = 6;
+  ATTEMPT_STATE_LOST = 7;
+}
+
+message CommandWorkspace {
+  string command_id = 1;   // v1: "sum".
+  string workspace_id = 2; // v1: "demo".
+}
+
+message Capabilities {
+  OperatingSystem os = 1;
+  Architecture architecture = 2;
+  uint32 logical_cpu_cores = 3; // Allocatable, 0..64.
+  uint32 memory_mib = 4;        // Allocatable, 0..1048576 MiB.
+  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..1 in v1.
+}
+
+message CpuRequirements {
+  uint32 logical_cpu_cores = 1; // 1..64.
+  uint32 memory_mib = 2;        // 1..1048576 MiB.
+  OperatingSystem os = 3;      // Explicit ANY permitted.
+  Architecture architecture = 4;
+}
+
+message RetryPolicy {
+  uint32 max_execution_attempts = 1; // 1..3; default normalized by HTTP API.
+  bool retry_on_failure = 2;
+  bool retry_on_loss = 3;
+}
+
+message JobSpec {
+  string command_id = 1;
+  repeated string arguments = 2; // sum: exactly two canonical decimal integers.
+  string workspace_id = 3;
+  CpuRequirements requirements = 4;
+  uint32 timeout_seconds = 5; // 1..300, elapsed time from launch.
+  RetryPolicy retry_policy = 6;
+}
+
+message AttemptRef {
+  string job_id = 1;     // ^J[1-9][0-9]{0,17}$
+  string attempt_id = 2; // ^A[1-9][0-9]{0,17}$
+  uint64 fencing_token = 3; // 1..999999999999999999; per-job assignment number.
+}
+
+// Remaining time is sampled from the database clock after locking, rounded
+// down, and never recomputed from Worker wall time. A grant for an offer
+// only permits acceptance; a running grant permits launch/continue subject
+// to the Worker's monotonic stop deadline and policy.
+message LeaseGrant {
+  google.protobuf.Timestamp expires_at = 1;
+  uint32 remaining_ms = 2; // 0..10000 for offer; 0..30000 for running.
+}
+
+message HeartbeatRequest {
+  Capabilities capabilities = 1;
+  Availability availability = 2;
+}
+
+message HeartbeatResponse {
+  google.protobuf.Timestamp recorded_at = 1;
+  uint32 next_heartbeat_ms = 2; // 5000.
+}
+
+// A Worker calls only when locally ready with no unresolved launch/process.
+message ClaimWorkRequest {}
+
+message WorkOffer {
+  AttemptRef attempt = 1;
+  JobSpec job = 2;
+  LeaseGrant offer = 3;
+}
+
+enum NoWorkReason {
+  NO_WORK_REASON_UNSPECIFIED = 0;
+  NO_WORK_REASON_HEARTBEAT_STALE = 1;
+  NO_WORK_REASON_NOT_READY = 2;
+  NO_WORK_REASON_SLOT_BUSY = 3;
+  NO_WORK_REASON_NO_ELIGIBLE_JOB = 4;
+}
+
+message NoWork {
+  NoWorkReason reason = 1;
+  uint32 retry_after_ms = 2; // 2000; send a fresh heartbeat if stale.
+}
+
+message ClaimWorkResponse {
+  oneof assignment {
+    WorkOffer offer = 1;
+    NoWork no_work = 2;
+  }
+}
+
+message AcceptAttemptRequest {
+  AttemptRef attempt = 1;
+}
+
+message AcceptAttemptResponse {
+  LeaseGrant grant = 1;
+  bool replayed = 2;
+}
+
+enum DeclineReason {
+  DECLINE_REASON_UNSPECIFIED = 0;
+  DECLINE_REASON_LOCAL_POLICY = 1;
+  DECLINE_REASON_RESOURCES_UNAVAILABLE = 2;
+  DECLINE_REASON_COMMAND_UNAVAILABLE = 3;
+  DECLINE_REASON_GRANT_TOO_LATE = 4;
+  DECLINE_REASON_OTHER = 5;
+}
+
+message RejectAttemptRequest {
+  AttemptRef attempt = 1;
+  // Must be explicitly true. Once launch was attempted or its absence is
+  // uncertain, this RPC cannot release/refund the execution attempt.
+  optional bool confirmed_never_launched = 2;
+  DeclineReason reason = 3;
+}
+
+message RejectAttemptResponse {
+  bool replayed = 1;
+  JobState job_state = 2; // QUEUED.
+  AttemptState attempt_state = 3; // DECLINED.
+}
+
+message RenewLeaseRequest {
+  AttemptRef attempt = 1;
+  uint32 renewal_sequence = 2; // Starts at 1; increases by exactly 1.
+}
+
+message RenewLeaseResponse {
+  LeaseGrant grant = 1;
+  uint32 renewal_sequence = 2;
+  bool replayed = 3;
+}
+
+enum ResultOutcome {
+  RESULT_OUTCOME_UNSPECIFIED = 0;
+  RESULT_OUTCOME_EXITED = 1;
+  RESULT_OUTCOME_START_FAILED = 2;
+  RESULT_OUTCOME_TIMED_OUT = 3;
+  RESULT_OUTCOME_LOCAL_STOP = 4;
+}
+
+message CapturedOutput {
+  bytes data = 1; // First 16384 bytes maximum, arbitrary binary data.
+  optional bool truncated = 2; // Explicitly present; true if more bytes existed.
+}
+
+message Result {
+  ResultOutcome outcome = 1;
+  optional int32 exit_code = 2; // Required for EXITED, absent for START_FAILED.
+  CapturedOutput stdout = 3;
+  CapturedOutput stderr = 4;
+}
+
+message ReportResultRequest {
+  AttemptRef attempt = 1;
+  Result result = 2; // Process tree has exited or no process started.
+}
+
+message ReportResultResponse {
+  bool replayed = 1;
+  JobState job_state = 2; // SUCCEEDED, FAILED or QUEUED.
+  AttemptState attempt_state = 3; // SUCCEEDED or FAILED.
+}

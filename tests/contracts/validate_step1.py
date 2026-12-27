@@ -1,0 +1,185 @@
+"""Validate the Step 1 schemas, published examples, and local Markdown links."""
+
+import base64
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import yaml
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.x509.oid import ExtendedKeyUsageOID
+from google.protobuf import descriptor_pb2, descriptor_pool, message_factory, text_format
+from google.protobuf.json_format import MessageToDict
+from jsonschema import Draft202012Validator
+from openapi_spec_validator import validate
+from referencing import Registry, Resource
+from referencing.jsonschema import DRAFT202012
+
+
+ROOT = Path(__file__).resolve().parents[2]
+HTTP_PATH = ROOT / "api/v1/openapi.yaml"
+CONTRACT_PATH = ROOT / "docs/contracts/controller-v1.md"
+SCHEMA_URI = "https://fabric.example.net/openapi/v1"
+
+
+def pointer(parts):
+    return "#/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in parts)
+
+
+def validate_http(document):
+    validate(document)
+    resource = Resource.from_contents(document, default_specification=DRAFT202012)
+    registry = Registry().with_resource(SCHEMA_URI, resource)
+    count = 0
+
+    def visit(node, path):
+        nonlocal count
+        if isinstance(node, dict):
+            if "schema" in node:
+                examples = []
+                if "example" in node:
+                    examples.append(node["example"])
+                examples.extend(example["value"] for example in node.get("examples", {}).values())
+                validator = Draft202012Validator(
+                    {"$ref": SCHEMA_URI + pointer(path + ["schema"])},
+                    registry=registry,
+                    format_checker=Draft202012Validator.FORMAT_CHECKER,
+                )
+                for example in examples:
+                    validator.validate(example)
+                    count += 1
+            for key, value in node.items():
+                visit(value, path + [key])
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                visit(value, path + [index])
+
+    visit(document, [])
+    print(f"OpenAPI 3.1 valid; {count} HTTP examples valid")
+
+
+def validate_proto(contract):
+    with tempfile.TemporaryDirectory() as temp:
+        descriptor_path = Path(temp) / "worker.pb"
+        subprocess.run(
+            [sys.executable, "-m", "grpc_tools.protoc", "--version"], check=True
+        )
+        subprocess.run(
+            [
+                sys.executable, "-m", "grpc_tools.protoc", "-I", str(ROOT / "proto"),
+                "--include_imports", f"--descriptor_set_out={descriptor_path}",
+                "fabric/worker/v1/worker.proto",
+            ],
+            cwd=ROOT,
+            check=True,
+        )
+        descriptors = descriptor_pb2.FileDescriptorSet.FromString(descriptor_path.read_bytes())
+
+    pool = descriptor_pool.DescriptorPool()
+    for descriptor in descriptors.file:
+        pool.Add(descriptor)
+    examples = {}
+    count = 0
+    for name, body in re.findall(r"```textproto (\w+)\n(.*?)```", contract, re.DOTALL):
+        descriptor = pool.FindMessageTypeByName(f"fabric.worker.v1.{name}")
+        message = message_factory.GetMessageClass(descriptor)()
+        text_format.Parse(body, message)
+        examples.setdefault(name, []).append(message)
+        count += 1
+    service = pool.FindServiceByName("fabric.worker.v1.WorkerService")
+    for method in service.methods:
+        if method.input_type.name not in examples or method.output_type.name not in examples:
+            raise ValueError(f"Missing examples for {method.name}")
+    print(f"Protobuf compiled; {count} textproto examples parsed; all {len(service.methods)} RPCs covered")
+    return pool, examples
+
+
+def validate_shared_examples(document, pool, examples):
+    schemas = document["components"]["schemas"]
+    enum_prefixes = {
+        "JobState": "JOB_STATE_",
+        "AttemptState": "ATTEMPT_STATE_",
+        "DeclineReason": "DECLINE_REASON_",
+    }
+    for name, prefix in enum_prefixes.items():
+        descriptor = pool.FindEnumTypeByName(f"fabric.worker.v1.{name}")
+        values = {value.name.removeprefix(prefix) for value in descriptor.values if value.number}
+        if values != set(schemas[name]["enum"]):
+            raise ValueError(f"HTTP and protobuf {name} values differ")
+    outcome_enum = pool.FindEnumTypeByName("fabric.worker.v1.ResultOutcome")
+    outcomes = {value.name.removeprefix("RESULT_OUTCOME_") for value in outcome_enum.values if value.number}
+    if outcomes != set(schemas["Result"]["properties"]["outcome"]["enum"]):
+        raise ValueError("HTTP and protobuf result outcomes differ")
+
+    paths = document["paths"]
+    completed = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["completed"]["value"]
+    offer = examples["ClaimWorkResponse"][0].offer
+    report = examples["ReportResultRequest"][0]
+    spec = MessageToDict(offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    spec["requirements"]["os"] = spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
+    spec["requirements"]["architecture"] = spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
+    if spec != completed["spec"]:
+        raise ValueError("Normalized job specs in HTTP and protobuf examples differ")
+    result = completed["latest_attempt"]["result"]
+    if not (
+        completed["job_id"] == offer.attempt.job_id == report.attempt.job_id
+        and completed["latest_attempt"]["attempt_id"] == offer.attempt.attempt_id == report.attempt.attempt_id
+        and completed["latest_attempt"]["fencing_token"] == str(offer.attempt.fencing_token) == str(report.attempt.fencing_token)
+        and result["exit_code"] == report.result.exit_code == 0
+        and base64.b64decode(result["stdout"]["data"], validate=True) == report.result.stdout.data == b"5050"
+        and base64.b64decode(result["stderr"]["data"], validate=True) == report.result.stderr.data
+        and report.result.stdout.HasField("truncated") and report.result.stderr.HasField("truncated")
+    ):
+        raise ValueError("Worked HTTP and protobuf sum examples disagree")
+    print("Shared states, outcomes, identifiers, normalized job spec and sum output agree")
+
+
+def validate_enrollment_example(document):
+    enrollment = document["paths"]["/v1/enrollments"]["post"]
+    request = enrollment["requestBody"]["content"]["application/json"]["example"]
+    response = enrollment["responses"]["201"]["content"]["application/json"]["example"]
+    csr = x509.load_pem_x509_csr(request["csr_pem"].encode())
+    certificate = x509.load_pem_x509_certificate(response["certificate_pem"].encode())
+    issuer = x509.load_pem_x509_certificate(response["issuer_chain_pem"][0].encode())
+    if not csr.is_signature_valid:
+        raise ValueError("Example CSR signature invalid")
+    if csr.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw) != certificate.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw):
+        raise ValueError("Example certificate does not match the CSR key")
+    certificate.verify_directly_issued_by(issuer)
+    issuer.verify_directly_issued_by(issuer)
+    identities = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    if identities.get_values_for_type(x509.UniformResourceIdentifier) != ["urn:fabric:worker:" + response["device_id"]]:
+        raise ValueError("Example certificate identity does not match the device ID")
+    usage = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    if ExtendedKeyUsageOID.CLIENT_AUTH not in usage:
+        raise ValueError("Example certificate does not authorize client authentication")
+    expected_expiry = datetime.fromisoformat(response["expires_at"].replace("Z", "+00:00"))
+    if certificate.not_valid_after_utc != expected_expiry or expected_expiry - certificate.not_valid_before_utc != timedelta(days=30):
+        raise ValueError("Example certificate expiry does not match the contract")
+    print("Enrollment example CSR, key, issuer signature, identity, usage and expiry valid")
+
+
+def validate_links():
+    count = 0
+    for path in [*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md")]:
+        for target in re.findall(r"\]\(([^)]+)\)", path.read_text(encoding="utf-8")):
+            if "://" in target or target.startswith("#"):
+                continue
+            local_path = target.split("#", 1)[0]
+            if not (path.parent / local_path).exists():
+                raise ValueError(f"Broken link in {path.relative_to(ROOT)}: {target}")
+            count += 1
+    print(f"{count} local Markdown links valid")
+
+
+if __name__ == "__main__":
+    http = yaml.safe_load(HTTP_PATH.read_text(encoding="utf-8"))
+    validate_http(http)
+    validate_enrollment_example(http)
+    proto_pool, proto_examples = validate_proto(CONTRACT_PATH.read_text(encoding="utf-8"))
+    validate_shared_examples(http, proto_pool, proto_examples)
+    validate_links()

@@ -2,6 +2,8 @@
 
 These examples describe the intended user experience. The CLI, SDK, REST paths, and MCP tool names are design sketches and may change during prototyping.
 
+The first CPU milestone has a versioned [HTTP API](../api/v1/openapi.yaml), [Worker protocol](../proto/fabric/worker/v1/worker.proto), and [Controller contract](contracts/controller-v1.md) for implementation and review.
+
 ## CLI
 
 ```sh
