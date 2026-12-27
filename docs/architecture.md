@@ -16,6 +16,24 @@ The proposed worker transport is gRPC with mutual TLS (mTLS). Workers initiate s
 
 The first test topology has a laptop client, an Oracle Linux VPS controller with an optional CPU worker, and a home Windows worker with an RTX 4060 Ti (8 GB VRAM) and 32 GB RAM. Verify the VPS architecture, available capacity, and network permissions. Reserve CPU and RAM separately for colocated controller and worker processes. VPS uptime is an assumption to test.
 
+## Implemented v1 Controller
+
+The [Step 2 implementation plan](plans/controller-step-2.md) builds the Controller for the first CPU job. HTTPS receives job submissions, device discovery, job lookups, and enrollment requests. A separate gRPC listener authenticates Workers through mutual TLS. The Controller is a single Go process using an eight-connection PostgreSQL pool.
+
+| Go package | Responsibility |
+| --- | --- |
+| `cmd/controller` | Validate configuration, start listeners, run periodic recovery, drain and shut down |
+| `internal/transport` | Validate and decode HTTP requests, authenticate the gRPC connection, map protocol errors |
+| `internal/identity` | Caller scope checks, certificate signing and Worker identity |
+| `internal/scheduler` | CPU eligibility, retry rules, identifier and lease semantics |
+| `internal/store` | Migrations, durable jobs and registrations, assignment transactions, expiry and result persistence |
+
+The client submits a job with an idempotency key and can disconnect immediately. A fresh, ready Worker polls for work and gets a ten-second offer for the oldest eligible job. Acceptance charges the execution budget and grants a 30-second lease. The Worker renews the lease while running and supplies its result after execution. The Controller stores that result and releases the reservation in the same transaction. A lookup after restart retrieves the durable result.
+
+Each assignment has its own attempt ID and a monotonically increasing per-job fencing token. A superseded token cannot update the current job. The Controller reconciles expired attempts at startup, before state operations, and every second. PostgreSQL serializes transactions through one advisory lock, with unique constraints independently enforcing submission identities and live job/device reservations. This simple serialization strategy is appropriate for the initial CPU milestone. A higher-throughput scheduler can later replace it with narrower locks while retaining the invariants.
+
+Follow the [local Controller guide](controller-local.md) to run the service and PostgreSQL acceptance suite. Worker process execution, owner-priority enforcement, and the remote deployment remain subsequent tasks.
+
 ## Scheduling and owner priority
 
 1. Filter by reachability, OS, architecture, runtime, authorization, local policy, GPU type, and required VRAM.

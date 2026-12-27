@@ -1,0 +1,396 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/big"
+	"mime"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
+	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
+	"github.com/CinarAksoy/Compute-Fabric/internal/store"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type HTTP struct {
+	Store     *store.Store
+	Callers   identity.Callers
+	Authority *identity.Authority
+}
+
+func (h HTTP) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/jobs", h.submit)
+	mux.HandleFunc("GET /v1/jobs/{id}", h.getJob)
+	mux.HandleFunc("GET /v1/devices", h.devices)
+	mux.HandleFunc("POST /v1/enrollments", h.enroll)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+func writeJSON(w http.ResponseWriter, code int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(body)
+}
+func failure(w http.ResponseWriter, code int, kind, message string) {
+	if code == 401 {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+	}
+	writeJSON(w, code, map[string]string{"code": kind, "message": message})
+}
+func invalid(w http.ResponseWriter) { failure(w, 400, "INVALID_ARGUMENT", "Invalid request fields.") }
+func handleError(w http.ResponseWriter, err error) {
+	switch status.Code(err) {
+	case codes.InvalidArgument:
+		invalid(w)
+	case codes.Unauthenticated:
+		failure(w, 401, "UNAUTHENTICATED", "Valid credentials required.")
+	case codes.PermissionDenied:
+		failure(w, 403, "FORBIDDEN", "Required scope is missing.")
+	case codes.NotFound:
+		failure(w, 404, "NOT_FOUND", "Job not found.")
+	case codes.AlreadyExists:
+		failure(w, 409, "IDEMPOTENCY_CONFLICT", "Submission key is already in use.")
+	default:
+		failure(w, 503, "UNAVAILABLE", "Controller temporarily unavailable.")
+	}
+}
+func bearer(r *http.Request) string {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 {
+		return ""
+	}
+	parts := strings.Fields(values[0])
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return ""
+	}
+	return parts[1]
+}
+func (h HTTP) caller(w http.ResponseWriter, r *http.Request, scope string) (identity.Caller, bool) {
+	token := bearer(r)
+	c, ok := h.Callers.Authenticate(token)
+	if token == "" || !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return c, false
+	}
+	if !c.Has(scope) {
+		handleError(w, scheduler.Denied())
+		return c, false
+	}
+	return c, true
+}
+
+// Parse object members recursively so duplicate keys and nulls cannot be
+// silently accepted by encoding/json's struct decoder.
+func value(d *json.Decoder, depth int) (any, error) {
+	if depth > 16 {
+		return nil, scheduler.Invalid()
+	}
+	t, err := d.Token()
+	if err != nil || t == nil {
+		return nil, scheduler.Invalid()
+	}
+	switch t {
+	case json.Delim('{'):
+		m := map[string]any{}
+		for d.More() {
+			key, err := d.Token()
+			if err != nil {
+				return nil, scheduler.Invalid()
+			}
+			k, ok := key.(string)
+			if !ok {
+				return nil, scheduler.Invalid()
+			}
+			if _, exists := m[k]; exists {
+				return nil, scheduler.Invalid()
+			}
+			v, err := value(d, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			m[k] = v
+		}
+		if t, err = d.Token(); err != nil || t != json.Delim('}') {
+			return nil, scheduler.Invalid()
+		}
+		return m, nil
+	case json.Delim('['):
+		a := []any{}
+		for d.More() {
+			v, err := value(d, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			a = append(a, v)
+		}
+		if t, err = d.Token(); err != nil || t != json.Delim(']') {
+			return nil, scheduler.Invalid()
+		}
+		return a, nil
+	default:
+		return t, nil
+	}
+}
+func body(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
+	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) {
+		failure(w, 415, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json encoded as UTF-8.")
+		return nil, false
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16384))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		failure(w, 413, "PAYLOAD_TOO_LARGE", "Request body too large.")
+		return nil, false
+	}
+	if err != nil || !utf8.Valid(raw) {
+		invalid(w)
+		return nil, false
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	v, err := value(d, 0)
+	m, ok := v.(map[string]any)
+	_, end := d.Token()
+	if err != nil || !ok || end != io.EOF {
+		invalid(w)
+		return nil, false
+	}
+	return m, true
+}
+func fields(m map[string]any, required, optional []string) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range required {
+		if _, ok := m[k]; !ok {
+			return false
+		}
+	}
+	for k := range m {
+		found := false
+		for _, allowed := range required {
+			if k == allowed {
+				found = true
+			}
+		}
+		for _, allowed := range optional {
+			if k == allowed {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+func integer(v any, lo, hi uint32) (uint32, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	// Limit the exponent before constructing a rational to avoid enormous
+	// allocations from adversarial numbers. Large positive/negative exponents
+	// cannot represent a nonzero integer in the supported range.
+	s := string(n)
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		exponent, err := strconv.Atoi(s[i+1:])
+		if err != nil || exponent > 16384 || exponent < -16384 {
+			return 0, false
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() || !r.Num().IsUint64() {
+		return 0, false
+	}
+	u := r.Num().Uint64()
+	return uint32(u), u >= uint64(lo) && u <= uint64(hi)
+}
+
+var keyPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,128}$`)
+var argumentPattern = regexp.MustCompile(`^(?:[1-9][0-9]{0,5}|1000000)$`)
+var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
+
+func normalize(m map[string]any) (scheduler.Spec, error) {
+	s := scheduler.Spec{Command: "sum", Workspace: "demo", Requirements: scheduler.Requirements{OS: "ANY", Arch: "ANY"}, Retry: scheduler.Retry{Max: 1}}
+	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy"}) ||
+		m["command_id"] != "sum" || m["workspace_id"] != "demo" {
+		return s, scheduler.Invalid()
+	}
+	a, ok := m["arguments"].([]any)
+	if !ok || len(a) != 2 {
+		return s, scheduler.Invalid()
+	}
+	for _, v := range a {
+		arg, ok := v.(string)
+		if !ok || !argumentPattern.MatchString(arg) {
+			return s, scheduler.Invalid()
+		}
+		s.Arguments = append(s.Arguments, arg)
+	}
+	first, _ := strconv.Atoi(s.Arguments[0])
+	last, _ := strconv.Atoi(s.Arguments[1])
+	if first > last {
+		return s, scheduler.Invalid()
+	}
+	r, ok := m["requirements"].(map[string]any)
+	if !ok || !fields(r, []string{"logical_cpu_cores", "memory_mib"}, []string{"os", "architecture"}) {
+		return s, scheduler.Invalid()
+	}
+	var valid bool
+	s.Requirements.CPU, valid = integer(r["logical_cpu_cores"], 1, 64)
+	if !valid {
+		return s, scheduler.Invalid()
+	}
+	s.Requirements.Memory, valid = integer(r["memory_mib"], 1, 1048576)
+	if !valid {
+		return s, scheduler.Invalid()
+	}
+	if v, exists := r["os"]; exists {
+		os, ok := v.(string)
+		if !ok || (os != "WINDOWS" && os != "LINUX" && os != "ANY") {
+			return s, scheduler.Invalid()
+		}
+		s.Requirements.OS = os
+	}
+	if v, exists := r["architecture"]; exists {
+		arch, ok := v.(string)
+		if !ok || (arch != "AMD64" && arch != "ARM64" && arch != "ANY") {
+			return s, scheduler.Invalid()
+		}
+		s.Requirements.Arch = arch
+	}
+	s.Timeout, valid = integer(m["timeout_seconds"], 1, 300)
+	if !valid {
+		return s, scheduler.Invalid()
+	}
+	if v, exists := m["retry_policy"]; exists {
+		p, ok := v.(map[string]any)
+		if !ok || !fields(p, []string{"max_execution_attempts", "retry_on_failure", "retry_on_loss"}, nil) {
+			return s, scheduler.Invalid()
+		}
+		s.Retry.Max, valid = integer(p["max_execution_attempts"], 1, 3)
+		if !valid {
+			return s, scheduler.Invalid()
+		}
+		s.Retry.Failure, valid = p["retry_on_failure"].(bool)
+		if !valid {
+			return s, scheduler.Invalid()
+		}
+		s.Retry.Loss, valid = p["retry_on_loss"].(bool)
+		if !valid {
+			return s, scheduler.Invalid()
+		}
+	}
+	return s, nil
+}
+func (h HTTP) submit(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "jobs:submit")
+	if !ok {
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	spec, err := normalize(m)
+	if err != nil {
+		invalid(w)
+		return
+	}
+	canonical, err := json.Marshal(spec)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	id, replay, err := h.Store.Submit(r.Context(), c.Owner, c.Subject, keys[0], canonical)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	code := 201
+	if replay {
+		code = 200
+	}
+	w.Header().Set("Location", "/v1/jobs/"+id)
+	writeJSON(w, code, map[string]any{"job_id": id, "replayed": replay})
+}
+func (h HTTP) getJob(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "jobs:read")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetJob(r.Context(), c.Owner, c.Subject, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) devices(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "devices:read")
+	if !ok {
+		return
+	}
+	out, err := h.Store.Devices(r.Context(), c.Owner)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"devices": out})
+}
+func (h HTTP) enroll(w http.ResponseWriter, r *http.Request) {
+	token := bearer(r)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || len(raw) != 32 || len(token) != 43 {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	name, ok1 := m["display_name"].(string)
+	csr, ok2 := m["csr_pem"].(string)
+	if !fields(m, []string{"display_name", "csr_pem"}, nil) || !ok1 || !ok2 || !namePattern.MatchString(name) {
+		invalid(w)
+		return
+	}
+	key, err := identity.ParseCSR(csr)
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.Enroll(r.Context(), token, name, key, h.Authority)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 201, out)
+}

@@ -1,7 +1,189 @@
 package main
 
-import "fmt"
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
+	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
+	"github.com/CinarAksoy/Compute-Fabric/internal/store"
+	"github.com/CinarAksoy/Compute-Fabric/internal/transport"
+	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+)
 
 func main() {
-	fmt.Println("Compute Fabric controller (scaffold)")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		log.Print(err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	dsn := os.Getenv("FABRIC_DATABASE_URL")
+	if dsn == "" {
+		return errors.New("FABRIC_DATABASE_URL is required")
+	}
+	var callers identity.Callers
+	var authority *identity.Authority
+	var cert tls.Certificate
+	var err error
+	if len(args) == 0 {
+		for _, key := range []string{"FABRIC_HTTP_ADDR", "FABRIC_GRPC_ADDR", "FABRIC_TLS_CERT", "FABRIC_TLS_KEY", "FABRIC_CA_CERT", "FABRIC_CA_KEY", "FABRIC_CALLERS_FILE"} {
+			if os.Getenv(key) == "" {
+				return fmt.Errorf("%s is required", key)
+			}
+		}
+		callers, err = identity.LoadCallers(os.Getenv("FABRIC_CALLERS_FILE"))
+		if err != nil {
+			return err
+		}
+		authority, err = identity.LoadAuthority(os.Getenv("FABRIC_CA_CERT"), os.Getenv("FABRIC_CA_KEY"))
+		if err != nil {
+			return err
+		}
+		cert, err = tls.LoadX509KeyPair(os.Getenv("FABRIC_TLS_CERT"), os.Getenv("FABRIC_TLS_KEY"))
+		if err != nil {
+			return errors.New("invalid server TLS certificate or key")
+		}
+		now := time.Now()
+		if cert.Leaf == nil || now.Before(cert.Leaf.NotBefore) || !now.Before(cert.Leaf.NotAfter) {
+			return errors.New("server TLS certificate is outside its validity period")
+		}
+	}
+	startup, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	db, err := store.Open(startup, dsn)
+	if err != nil {
+		return errors.New("Controller database connection or schema initialization failed: " + safeDatabaseError(err))
+	}
+	defer db.Close()
+	if len(args) > 0 {
+		return admin(startup, db, args)
+	}
+	if err = db.Recover(startup); err != nil {
+		return errors.New("Controller startup recovery failed")
+	}
+	httpListener, err := net.Listen("tcp", os.Getenv("FABRIC_HTTP_ADDR"))
+	if err != nil {
+		return errors.New("HTTPS listener failed")
+	}
+	defer httpListener.Close()
+	grpcListener, err := net.Listen("tcp", os.Getenv("FABRIC_GRPC_ADDR"))
+	if err != nil {
+		return errors.New("gRPC listener failed")
+	}
+	defer grpcListener.Close()
+	httpTLS := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
+	workerTLS := httpTLS.Clone()
+	workerTLS.ClientAuth = tls.RequireAndVerifyClientCert
+	workerTLS.ClientCAs = authority.Roots
+	httpServer := &http.Server{Handler: transport.HTTP{Store: db, Callers: callers, Authority: authority}.Handler(),
+		TLSConfig: httpTLS, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
+		ErrorLog: log.New(io.Discard, "", 0)}
+	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(workerTLS)), grpc.MaxRecvMsgSize(65536), grpc.MaxSendMsgSize(65536), grpc.UnaryInterceptor(transport.WorkerAuth))
+	pb.RegisterWorkerServiceServer(grpcServer, transport.Worker{Store: db})
+	errorsCh := make(chan error, 2)
+	go func() { errorsCh <- httpServer.ServeTLS(httpListener, "", "") }()
+	go func() { errorsCh <- grpcServer.Serve(grpcListener) }()
+	recoveryCtx, stopRecovery := context.WithCancel(context.Background())
+	recoveryDone := make(chan struct{})
+	go func() {
+		defer close(recoveryDone)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-recoveryCtx.Done():
+				return
+			case <-ticker.C:
+				check, cancel := context.WithTimeout(recoveryCtx, 3*time.Second)
+				err := db.Recover(check)
+				cancel()
+				if err != nil && recoveryCtx.Err() == nil {
+					log.Print("Periodic recovery failed; will retry")
+				}
+			}
+		}
+	}()
+	log.Printf("Controller ready: HTTPS %s, gRPC %s", httpListener.Addr(), grpcListener.Addr())
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case <-errorsCh:
+		serveErr = errors.New("Controller listener stopped unexpectedly")
+	}
+	stopRecovery()
+	drain, finish := context.WithTimeout(context.Background(), 5*time.Second)
+	defer finish()
+	grpcDone := make(chan struct{})
+	go func() { grpcServer.GracefulStop(); close(grpcDone) }()
+	if err = httpServer.Shutdown(drain); err != nil {
+		_ = httpServer.Close()
+	}
+	select {
+	case <-grpcDone:
+	case <-drain.Done():
+		grpcServer.Stop()
+	}
+	<-recoveryDone
+	return serveErr
+}
+
+func safeDatabaseError(err error) string {
+	switch err.Error() {
+	case "database unreachable", "invalid database configuration", "database pool initialization failed":
+		return err.Error()
+	default:
+		return "check database availability and schema version"
+	}
+}
+
+func admin(ctx context.Context, db *store.Store, args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: controller [issue-token OWNER | inspect-token - | revoke-token - | revoke-device W1]")
+	}
+	var out any
+	var err error
+	switch args[0] {
+	case "issue-token":
+		out, err = db.IssueToken(ctx, args[1])
+	case "inspect-token", "revoke-token":
+		if args[1] != "-" {
+			return errors.New("provide enrollment token via stdin using -")
+		}
+		data, readErr := io.ReadAll(io.LimitReader(os.Stdin, 128))
+		if readErr != nil {
+			return errors.New("token input failed")
+		}
+		out, err = db.TokenStatus(ctx, strings.TrimSpace(string(data)), args[0] == "revoke-token")
+	case "revoke-device":
+		id, e := scheduler.ParseID(args[1], 'W')
+		if e != nil {
+			return errors.New("invalid device ID")
+		}
+		err = db.RevokeDevice(ctx, id)
+		out = map[string]bool{"revoked": err == nil}
+	default:
+		return errors.New("unknown administrator command")
+	}
+	if err != nil {
+		return errors.New("administrator operation failed")
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
 }

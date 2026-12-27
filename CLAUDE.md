@@ -19,4 +19,4 @@ Compute Fabric schedules work across a user's own machines and cloud servers. Th
 
 ## Verification
 
-Run `go build ./...`, `go test ./...`, and `go vet ./...` from the repository root. The three scaffold entry points and their roles are listed in the [README](README.md). For scheduling and recovery changes, identify the state or policy transition under test. Distinguish simulated failures from measurements on the Oracle controller and home PC. Record the tested OS, architecture, runtime, and hardware when claiming compatibility or resource-release timing.
+Run `go build ./...`, `go test ./...`, and `go vet ./...` from the repository root. The executable entry points and their roles are listed in the [README](README.md). For Controller changes, follow the [local Controller guide](docs/controller-local.md) and run the PostgreSQL acceptance suite with a disposable test database. For scheduling and recovery changes, identify the state or policy transition under test. Distinguish simulated failures from measurements on the Oracle controller and home PC. Record the tested OS, architecture, runtime, and hardware when claiming compatibility or resource-release timing.

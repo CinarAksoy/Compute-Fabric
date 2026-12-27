@@ -2,7 +2,7 @@
 
 Compute Fabric is a proposed self-hosted platform for running jobs across personal computers and cloud servers. A developer could submit a batch job from a laptop, run it on an idle GPU at home, and have the worker give the GPU back when someone starts using the PC. A checkpoint-aware job could then resume from saved progress.
 
-**Project status:** Initial Go scaffold. The controller, worker, and CLI entry points each print their name and exit. Device enrollment, job execution, and the SDKs are planned. The working name and open-source license are still under consideration.
+**Project status:** The Controller has a PostgreSQL-backed v1 CPU job implementation with HTTPS submission and device enrollment, mutual-TLS Worker RPCs, and lease recovery. The Worker and CLI remain scaffolds. The working name and open-source license are still under consideration.
 
 ## Go development
 
@@ -12,12 +12,13 @@ From the repository root, run a command directly or check the entire Go module:
 
 ```sh
 go run ./cmd/fabric
-go run ./cmd/controller
 go run ./cmd/worker
 go build ./...
 go test ./...
 go vet ./...
 ```
+
+For Controller configuration, local PostgreSQL, TLS credentials, administrator commands, and real-database integration tests, follow the [local Controller guide](docs/controller-local.md).
 
 ## How the repository fits together
 
