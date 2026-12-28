@@ -1,0 +1,112 @@
+# Run the Worker and CLI locally
+
+The first CPU workflow uses a Windows/amd64 Worker, a Controller with PostgreSQL, the `fabric` CLI, and a standalone `sum.exe` program. The Worker starts blocked, enrolls with a one-use token, and uses its own verified certificate for the gRPC connection. Run the Worker from a standard, non-elevated Windows account with access to the configured executable, workspace and private local state. A dedicated standard account is suitable for unattended execution of trusted owner code.
+
+## 1. Build and configure
+
+Follow the [Controller setup](controller-local.md) to create the database, test CA, scoped caller credentials and listening addresses. Start the Controller in its own terminal. Build the local executables from the repository root.
+
+```powershell
+$bin = Join-Path $env:LOCALAPPDATA 'ComputeFabric/bin'
+$demo = Join-Path $env:LOCALAPPDATA 'ComputeFabric/demo'
+New-Item -ItemType Directory -Force $bin,$demo | Out-Null
+go build -o "$bin/worker.exe" ./cmd/worker
+go build -o "$bin/fabric.exe" ./cmd/fabric
+go build -o "$bin/sum.exe" ./cmd/sum
+```
+
+In the Worker terminal, configure only the Worker settings. Copy the public CA certificate where the Worker account can read it. Retain signing keys and database credentials on the Controller.
+
+```powershell
+$bin = Join-Path $env:LOCALAPPDATA 'ComputeFabric/bin'
+$demo = Join-Path $env:LOCALAPPDATA 'ComputeFabric/demo'
+$env:FABRIC_CONTROLLER_URL = 'https://127.0.0.1:8443'
+$env:FABRIC_GRPC_ADDRESS = '127.0.0.1:8444'
+$env:FABRIC_TRUSTED_CA = "$env:LOCALAPPDATA/fabric-dev-identity/ca.pem"
+$env:FABRIC_DEVICE_NAME = 'home-worker'
+$env:FABRIC_WORKER_STATE = "$env:LOCALAPPDATA/ComputeFabric/worker"
+$env:FABRIC_DEMO_WORKSPACE = $demo
+$env:FABRIC_SUM_EXECUTABLE = "$bin/sum.exe"
+```
+
+Use absolute paths on a local fixed drive for the private state directory. The default state directory is `%LOCALAPPDATA%\ComputeFabric\worker`. Windows ACLs restrict state access to the running account and SYSTEM. The Worker locks its state directory and certificate identity while running. A certificate belongs to one Worker and its local state. Enrollment keys must stay on the machine that generated them.
+
+The executable and workspace must be configured to advertise the `sum` / `demo` pair. The adapter reports allocatable logical CPUs and available physical memory, bounded to v1 protocol limits. It requires a working Windows Job Object adapter and at least one logical CPU and 64 MiB of available memory for admission. Windows/amd64 is the verified runtime target. Other platform adapters remain blocked. Run known, trusted owner code in the allowlisted executable.
+
+## 2. Enroll and start
+
+From the Controller administrator terminal, issue the one-use token using the owner associated with the CLI token.
+
+```powershell
+$enrollmentToken = (& "$config/controller.exe" issue-token local-owner) | ConvertFrom-Json
+```
+
+Transfer the token privately to the Worker terminal as `$enrollmentToken`. Pipe it to standard input, then start the Worker.
+
+```powershell
+$enrollmentToken | & "$bin/worker.exe" enroll
+Remove-Variable enrollmentToken
+& "$bin/worker.exe" start
+```
+
+The enrollment command prints the device ID. It generates a fresh Ed25519 private key locally and saves the verified certificate, chain and key as one atomic identity record. `start` reloads the existing identity. It cleans up any outstanding local Job Object before admitting work. Structured logs show device IDs, attempt IDs, process IDs, lease events and process exits.
+
+If enrollment fails after sending the request, reconcile the token from the Controller administrator terminal using `inspect-token -` and `revoke-token -` as described in the [Controller guide](controller-local.md#4-local-administrator-operations). Issue a fresh token and enroll with `worker enroll` if no identity was saved. For an existing registration, first stop the Worker and revoke the old device from the Controller. Run `worker enroll --replace` with a fresh token to atomically save a new key and device ID. Expired or revoked credentials block admission.
+
+## 3. Discover devices, submit and retrieve
+
+In the CLI terminal, configure the public CA and load the scoped caller credential created in the Controller guide privately as `$callerToken`. The CLI state directory defaults to `%LOCALAPPDATA%\ComputeFabric\cli`. The `FABRIC_CALLER_TOKEN_FILE` setting can reference a private file containing the bearer token instead of setting `FABRIC_CALLER_TOKEN` in the environment.
+
+```powershell
+$bin = Join-Path $env:LOCALAPPDATA 'ComputeFabric/bin'
+$env:FABRIC_CONTROLLER_URL = 'https://127.0.0.1:8443'
+$env:FABRIC_TRUSTED_CA = "$env:LOCALAPPDATA/fabric-dev-identity/ca.pem"
+$env:FABRIC_CALLER_TOKEN = $callerToken
+$env:FABRIC_CLI_STATE = "$env:LOCALAPPDATA/ComputeFabric/cli"
+& "$bin/fabric.exe" devices
+$jobId = & "$bin/fabric.exe" run sum 1 100
+& "$bin/fabric.exe" job $jobId
+```
+
+Device discovery prints the registration, capabilities, availability, heartbeat freshness and Controller reservation as separate fields. A ready Worker normally polls every two seconds. `run` submits one logical CPU, 64 MiB, a 60-second runtime limit and one execution attempt. The job ID is written to standard output and the submission key to standard error. Use the job command again until the job reaches a terminal state. A successful example displays `SUCCEEDED`, exit code zero and decoded stdout `5050`.
+
+The CLI saves the exact request and random submission key before sending it. If the response disappears or the service returns 503, use the recorded key after restarting the CLI under the same owner and caller subject.
+
+```powershell
+$submissionKey = 'paste-the-printed-submission-key'
+& "$bin/fabric.exe" retry $submissionKey
+```
+
+The journal retains submission records, so a known key can be replayed again after a successful response. A new `run` command deliberately creates a new key. Use the same Controller origin and caller subject when retrying, including after token rotation. CLI exit codes are 0 for a successful command, 2 for invalid inputs, 3 for authorization failures, 4 for a missing job, 5 for conflicting submissions, 6 for unavailable or lost-response requests, and 1 for local configuration or other errors.
+
+## 4. Stop the Worker and recover
+
+In another terminal using the same `FABRIC_WORKER_STATE` setting and executable, request local stop.
+
+```powershell
+$bin = Join-Path $env:LOCALAPPDATA 'ComputeFabric/bin'
+$env:FABRIC_WORKER_STATE = "$env:LOCALAPPDATA/ComputeFabric/worker"
+& "$bin/worker.exe" stop
+```
+
+The command writes a persistent owner-stop marker. The running Worker detects it locally, blocks new admission, terminates the active process tree and reports the outcome when possible. Ctrl+C in the Worker terminal also initiates shutdown. The Worker may spend a few seconds acknowledging the final outcome and heartbeat. If the Controller is offline, the Worker saves an unresolved result for replay on the next explicit `worker start`. Starting again clears the owner-stop marker, recovers local runtime state, and establishes a fresh heartbeat before claiming.
+
+A running grant lasts 30 seconds on the Controller. The Worker uses elapsed time from the grant request start, the returned remaining duration and a five-second safety margin. It begins terminating the tree an additional second before that local deadline. It tries to renew every ten seconds and waits one second before retrying the same renewal sequence after a transport failure. The watchdog and job runtime timeout operate separately from network RPCs. The Windows Job Object contains descendants before the initial thread is resumed, and the kill-on-close limit covers abrupt Worker process exit. The Worker verifies tree exit before clearing its local execution journal. Windows [elapsed-time documentation](https://learn.microsoft.com/en-us/windows/win32/sysinfo/windows-time) describes the sleep-inclusive timer used by the adapter. See the Step 3 record for measured and simulated checks.
+
+After stopping the Worker, restart the Controller using the original database. Run `fabric job $jobId` again. The result is read from PostgreSQL. Heartbeat freshness turns false after 15 seconds without a committed heartbeat, while a live outstanding reservation is tracked independently.
+
+## 5. Runtime verification
+
+Use the disposable PostgreSQL cluster and test database from the [Controller guide](controller-local.md#1-database). The runtime tests create isolated schemas, temporary certificates, binaries and local workspaces. Long-running fixtures are used only inside tests, and the API command allowlist remains `sum`.
+
+```powershell
+go build ./...
+go test ./...
+go vet ./...
+go test ./tests/integration ./internal/store ./cmd/controller -count=1 -v
+go test ./internal/demo ./internal/worker ./tests/faults -count=1 -v
+go test ./tests/e2e -count=1 -v
+git diff --check
+```
+
+The e2e and PostgreSQL integration tests require `FABRIC_TEST_DATABASE_URL` and skip when it is missing. To verify the two-machine workflow, use the Step 4 cases described in the [delivery plan](roadmap.md) and the [Step 3 verification record](plans/controller-step-3.md).

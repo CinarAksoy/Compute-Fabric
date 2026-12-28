@@ -2,7 +2,7 @@
 
 Compute Fabric is a proposed self-hosted platform for running jobs across personal computers and cloud servers. A developer could submit a batch job from a laptop, run it on an idle GPU at home, and have the worker give the GPU back when someone starts using the PC. A checkpoint-aware job could then resume from saved progress.
 
-**Project status:** The Controller has a PostgreSQL-backed v1 CPU job implementation with HTTPS submission and device enrollment, mutual-TLS Worker RPCs, and lease recovery. The Worker and CLI remain scaffolds. The working name and open-source license are still under consideration.
+**Project status:** The v1 CPU workflow connects the PostgreSQL-backed Controller, CLI, and Windows/amd64 Worker. A locally enrolled Worker can claim and execute the preinstalled `sum` program, supervise its process tree, and return results that survive Controller restart. See the [Step 3 verification record](docs/plans/controller-step-3.md) for local acceptance and pending platform and two-machine checks. The working name and open-source license are still under consideration.
 
 ## Go development
 
@@ -11,8 +11,9 @@ Open the repository root as a single Go module. Use Go 1.27.5 or later. In VS Co
 From the repository root, run a command directly or check the entire Go module:
 
 ```sh
-go run ./cmd/fabric
-go run ./cmd/worker
+go run ./cmd/fabric help
+go run ./cmd/worker help
+go run ./cmd/sum 1 100
 go build ./...
 go test ./...
 go vet ./...
@@ -20,13 +21,15 @@ go vet ./...
 
 For Controller configuration, local PostgreSQL, TLS credentials, administrator commands, and real-database integration tests, follow the [local Controller guide](docs/controller-local.md).
 
+For enrollment, Worker startup, CPU job submission, result retrieval, and emergency stop, follow the [Worker and CLI guide](docs/worker-local.md).
+
 ## How the repository fits together
 
-One root `go.mod` gives the three executables a shared dependency list. Each directory under `cmd/` is a separate Go program with its own `main()`. For the planned job flow, the user invokes `fabric` on a laptop, the controller chooses an eligible device, and the worker on that device runs the job.
+One root `go.mod` gives the executables a shared dependency list. Each directory under `cmd/` is a separate Go program with its own `main()`. The user invokes `fabric`, the Worker polls for an eligible job, the Controller grants execution authority, and the Worker runs the preinstalled job program.
 
 | Directory | What belongs here |
 | --- | --- |
-| `cmd/{fabric,controller,worker}/` | Startup code for each executable. Wire its dependencies here. |
+| `cmd/{fabric,controller,worker,sum}/` | CLI, Controller, Worker, and the standalone CPU demo executable. |
 | `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, checkpoint, artifact, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
 | `proto/` and `api/` | Versioned Worker protocol definitions and HTTP API contracts, respectively. |
 | `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and MCP adapter. |
@@ -43,6 +46,7 @@ One root `go.mod` gives the three executables a shared dependency list. Each dir
 | [System design](docs/architecture.md) | Device roles, scheduling, execution, data model, security boundaries |
 | [Proposed interfaces](docs/interfaces.md) | CLI examples, Python SDK sketch, REST and MCP operations |
 | [Controller v1 contract](docs/contracts/controller-v1.md) | First CPU job API, Worker messages, state transitions, failure cases and verification |
+| [Worker and CLI local setup](docs/worker-local.md) | Enroll a Worker, submit `sum`, stop locally and retrieve results |
 | [Delivery and acceptance](docs/roadmap.md) | First demo, development order, open decisions, and measurable release gates |
 
 The English guides organize the [original Turkish product and technical design, v1.0](Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf), dated 12 December 2026, by Çınar Aksoy.

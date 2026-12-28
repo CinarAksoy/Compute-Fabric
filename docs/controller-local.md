@@ -76,7 +76,7 @@ curl.exe --cacert "$config/ca.pem" -H "Authorization: Bearer $callerToken" -H 'I
 curl.exe --cacert "$config/ca.pem" -H "Authorization: Bearer $callerToken" https://127.0.0.1:8443/v1/jobs/J1
 ```
 
-Replace J1 with the actual returned ID on an existing database. Step 3 will connect the real CLI and Worker executables.
+Replace J1 with the actual returned ID on an existing database. Follow the [Worker and CLI guide](worker-local.md) to use the real executables and run the job locally.
 
 ## 4. Local administrator operations
 

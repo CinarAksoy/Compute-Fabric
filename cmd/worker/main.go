@@ -1,7 +1,122 @@
 package main
 
-import "fmt"
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CinarAksoy/Compute-Fabric/internal/client"
+	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
+	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
+	runtimeworker "github.com/CinarAksoy/Compute-Fabric/internal/worker"
+	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/credentials"
+)
 
 func main() {
-	fmt.Println("Compute Fabric worker (scaffold)")
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	if err := run(os.Args[1:]); err != nil {
+		slog.Error("worker command failed", "error", err.Error())
+		os.Exit(1)
+	}
+}
+func run(args []string) error {
+	if len(args) == 0 || args[0] == "help" {
+		fmt.Println("worker enroll [--replace] | start | stop")
+		return nil
+	}
+	dir, err := localstate.Directory("FABRIC_WORKER_STATE", "worker")
+	if err != nil {
+		return err
+	}
+	if args[0] == "stop" && len(args) == 1 {
+		return localstate.Write(filepath.Join(dir, "stop"), []byte("owner stop"))
+	}
+	unlock, err := localstate.Lock(dir)
+	if err != nil {
+		return errors.New("Worker state already in use or inaccessible")
+	}
+	defer unlock()
+	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	switch args[0] {
+	case "enroll":
+		replace := len(args) == 2 && args[1] == "--replace"
+		if len(args) != 1 && !replace {
+			return errors.New("usage: worker enroll [--replace]")
+		}
+		name := os.Getenv("FABRIC_DEVICE_NAME")
+		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`).MatchString(name) {
+			return errors.New("invalid FABRIC_DEVICE_NAME")
+		}
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, 1024))
+		if err != nil {
+			return errors.New("cannot read enrollment token")
+		}
+		token := strings.TrimSpace(string(data))
+		if len(token) != 43 {
+			return errors.New("invalid enrollment token")
+		}
+		id, err := h.Enroll(ctx, dir, name, token, replace)
+		if err != nil {
+			return fmt.Errorf("enrollment failed; reconcile token with administrator: %w", err)
+		}
+		fmt.Println(id)
+		return nil
+	case "start":
+		if len(args) != 1 {
+			return errors.New("usage: worker start")
+		}
+		addr := os.Getenv("FABRIC_GRPC_ADDRESS")
+		host, port, err := net.SplitHostPort(addr)
+		portNumber, portErr := strconv.Atoi(port)
+		if err != nil || host == "" || portErr != nil || portNumber < 1 || portNumber > 65535 {
+			return errors.New("invalid FABRIC_GRPC_ADDRESS")
+		}
+		runner := execution.Runner{State: dir, Executable: os.Getenv("FABRIC_SUM_EXECUTABLE"), Workspace: os.Getenv("FABRIC_DEMO_WORKSPACE")}
+		if !filepath.IsAbs(runner.Executable) || !filepath.IsAbs(runner.Workspace) {
+			return errors.New("absolute executable and workspace paths required")
+		}
+		identity, pair, err := client.LoadIdentity(dir, h.Roots)
+		if err != nil {
+			return err
+		}
+		unlockIdentity, err := localstate.LockIdentity(pair.Certificate[0])
+		if err != nil {
+			return errors.New("Worker certificate already in use or inaccessible")
+		}
+		defer unlockIdentity()
+		conn, err := grpc.NewClient("dns:///"+addr,
+			grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{RootCAs: h.Roots, Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS13})),
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(65536), grpc.MaxCallSendMsgSize(65536)),
+			grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoff.Config{BaseDelay: time.Second, Multiplier: 1.4, Jitter: 0.2, MaxDelay: 2 * time.Second}, MinConnectTimeout: 3 * time.Second}))
+		if err != nil {
+			return errors.New("cannot configure Worker connection")
+		}
+		defer conn.Close()
+		if err = os.Remove(filepath.Join(dir, "stop")); err != nil && !os.IsNotExist(err) {
+			return errors.New("cannot clear owner stop")
+		}
+		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device}
+		return w.Run(ctx)
+	default:
+		return errors.New("unknown Worker command")
+	}
 }
