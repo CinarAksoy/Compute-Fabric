@@ -33,7 +33,7 @@ type oracle struct {
 }
 
 func (o *oracle) ssh(args ...string) *exec.Cmd {
-	base := []string{"-i", o.key, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10"}
+	base := []string{"-i", o.key, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10"}
 	return exec.Command("ssh", append(base, args...)...)
 }
 

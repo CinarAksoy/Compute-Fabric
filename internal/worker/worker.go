@@ -47,6 +47,7 @@ type Worker struct {
 	BatchExecutable                                 string
 	BatchExtraArgs                                  []string // Test-only pacing/barrier flags; never populated from job args.
 	InventoryExecutable                             string
+	Container                                       *execution.ContainerRunner
 	MaxSnapshotBytes                                uint64
 	MaxArtifactBytes                                uint64
 	HookAfterStaging                                func(ref *pb.AttemptRef, inputDir string) error // Test hook.
@@ -54,6 +55,7 @@ type Worker struct {
 	CheckpointGrace                                 time.Duration
 	ManualCheckpointGrace                           time.Duration
 	activityRefresh                                 chan chan bool
+	containerCaps                                   atomic.Value // *pb.ContainerCapabilities
 	connected, announcedReady, busy, denied, unsafe atomic.Bool
 	lastHeartbeat                                   atomic.Int64
 	pauseTarget                                     atomic.Value
@@ -170,7 +172,86 @@ func (w *Worker) capabilities() *pb.Capabilities {
 		}
 		c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: "inventory", WorkspaceId: "demo"})
 	}
+	if w.Container != nil && w.Container.Configured() {
+		if cc, ok := w.containerCaps.Load().(*pb.ContainerCapabilities); ok && cc != nil && len(cc.Profiles) > 0 {
+			if c.Workspace == nil {
+				c.Workspace = &pb.WorkspaceCapabilities{
+					Version:          scheduler.WorkspaceVersion,
+					MaxSnapshotBytes: w.maxSnapshotBytes(),
+					MaxArtifactBytes: w.maxArtifactBytes(),
+				}
+			}
+			c.Container = cc
+			c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: scheduler.ProfileIDGoTest, WorkspaceId: "demo"})
+		}
+	}
 	return c
+}
+func (w *Worker) refreshContainerCapabilities(ctx context.Context) *pb.ContainerCapabilities {
+	if w.Container == nil || !w.Container.Configured() {
+		w.containerCaps.Store((*pb.ContainerCapabilities)(nil))
+		return nil
+	}
+	runtimeName, ready, err := w.Container.Probe(ctx)
+	if err != nil || len(ready) == 0 {
+		w.containerCaps.Store((*pb.ContainerCapabilities)(nil))
+		return nil
+	}
+	cc := &pb.ContainerCapabilities{
+		Version: scheduler.ContainerVersion,
+		Runtime: runtimeName,
+	}
+	for _, p := range ready {
+		rev, rerr := p.Revision()
+		if rerr != nil {
+			continue
+		}
+		cc.Profiles = append(cc.Profiles, &pb.ExecutionProfileCapability{
+			ProfileId:         p.ID,
+			Version:           p.Version,
+			Revision:          rev,
+			TargetOs:          pb.OperatingSystem(pb.OperatingSystem_value["OPERATING_SYSTEM_"+p.TargetOS]),
+			TargetArch:        pb.Architecture(pb.Architecture_value["ARCHITECTURE_"+p.TargetArch]),
+			ImageDigest:       p.ImageDigest,
+			MaxCpuCores:       p.MaxCPUCores,
+			MaxMemoryMib:      p.MaxMemoryMiB,
+			MaxTimeoutSeconds: p.MaxTimeoutSeconds,
+			MaxPids:           p.MaxPIDs,
+			MaxTmpMib:         p.TmpMiB,
+		})
+	}
+	if len(cc.Profiles) == 0 {
+		w.containerCaps.Store((*pb.ContainerCapabilities)(nil))
+		return nil
+	}
+	w.containerCaps.Store(cc)
+	return cc
+}
+func (w *Worker) monitorContainer(ctx context.Context) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	lastCount := -1
+	poll := func() {
+		cc := w.refreshContainerCapabilities(ctx)
+		n := 0
+		if cc != nil {
+			n = len(cc.Profiles)
+		}
+		if n != lastCount {
+			lastCount = n
+			slog.Info("container runtime probe", "ready_profiles", n)
+			w.notify()
+		}
+	}
+	poll()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			poll()
+		}
+	}
 }
 func (w *Worker) gpuRunner() execution.Runner {
 	runner := w.Runner
@@ -306,9 +387,28 @@ func (w *Worker) pendingCheckpointPath() string {
 func (w *Worker) Run(ctx context.Context) error {
 	w.kick = make(chan struct{}, 1)
 	w.pauseTarget.Store("")
+	w.containerCaps.Store((*pb.ContainerCapabilities)(nil))
 	if err := w.Runner.Recover(); err != nil {
 		w.unsafe.Store(true)
 		slog.Error("startup cleanup unavailable; admission blocked")
+	}
+	cr := w.Container
+	if cr == nil {
+		if _, err := os.Stat(filepath.Join(w.Runner.State, "active-container")); err == nil {
+			cr = &execution.ContainerRunner{State: w.Runner.State, DeviceID: w.Device}
+		}
+	}
+	if cr != nil {
+		if cr.State == "" {
+			cr.State = w.Runner.State
+		}
+		if cr.DeviceID == "" {
+			cr.DeviceID = w.Device
+		}
+		if err := cr.Recover(ctx); err != nil {
+			w.unsafe.Store(true)
+			slog.Error("startup container cleanup unavailable; admission blocked", "error", err.Error())
+		}
 	}
 	if data, err := os.ReadFile(w.attemptPath()); err == nil {
 		n, e := strconv.ParseInt(string(data), 10, 64)
@@ -322,6 +422,10 @@ func (w *Worker) Run(ctx context.Context) error {
 	hbCtx, cancel := context.WithCancel(context.Background())
 	if w.GPU != nil {
 		go w.GPU.Run(hbCtx)
+	}
+	if w.Container != nil && w.Container.Configured() {
+		w.refreshContainerCapabilities(hbCtx)
+		go w.monitorContainer(hbCtx)
 	}
 	if w.Idle != nil {
 		w.activityRefresh = make(chan chan bool)
@@ -384,6 +488,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			GpuVersion:        caps.GetGpu().GetVersion(),
 			CheckpointVersion: caps.GetCheckpoint().GetVersion(),
 			WorkspaceVersion:  caps.GetWorkspace().GetVersion(),
+			ContainerVersion:  caps.GetContainer().GetVersion(),
 		})
 		cancel()
 		if err != nil {
@@ -477,6 +582,16 @@ func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) b
 			return false
 		}
 		return scheduler.ValidSHA256(j.Snapshot.ManifestDigest)
+	case scheduler.ProfileIDGoTest:
+		if w.Container == nil || !w.Container.Configured() || j.Snapshot == nil || j.ExecutionProfile == nil || len(j.Arguments) != 0 {
+			return false
+		}
+		if !scheduler.ValidSHA256(j.Snapshot.ManifestDigest) {
+			return false
+		}
+		ep := j.ExecutionProfile
+		_, ok := w.Container.FindProfile(ep.ProfileId, ep.Version, ep.Revision, scheduler.OS(ep.TargetOs), scheduler.Arch(ep.TargetArch))
+		return ok
 	default:
 		_, err := demo.Sum(j.Arguments)
 		return err == nil
@@ -487,6 +602,9 @@ func (w *Worker) refreshJob(ctx context.Context, j *pb.JobSpec, selected string)
 		return false
 	}
 	if j.CommandId == "gpu_demo" && !w.GPU.Refresh(ctx) {
+		return false
+	}
+	if j.CommandId == scheduler.ProfileIDGoTest && w.refreshContainerCapabilities(ctx) == nil {
 		return false
 	}
 	return w.validJob(ctx, j, selected)
@@ -595,13 +713,28 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		id := snap.SnapshotId
 		snapshotID = &id
 	}
+	var profileRev, imageDigest *string
+	if ep := offer.Job.GetExecutionProfile(); ep != nil {
+		rev := ep.Revision
+		profileRev = &rev
+	}
+	if img := offer.GetSelectedImageDigest(); img != "" {
+		imageDigest = &img
+	}
 	reason := pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
 	var deadline, grantStart time.Duration
 	var manualPause atomic.Bool
 	for execution.Clock() < offerEnd && w.refreshJob(ctx, offer.Job, selected) {
 		grantStart = execution.Clock()
 		call, cancel := rpcContext(ctx, offerEnd)
-		ack, err := w.Client.AcceptAttempt(call, &pb.AcceptAttemptRequest{Attempt: ref, SelectedGpuId: offer.SelectedGpuId, ResumeCheckpointId: resumeID, SnapshotId: snapshotID})
+		ack, err := w.Client.AcceptAttempt(call, &pb.AcceptAttemptRequest{
+			Attempt:            ref,
+			SelectedGpuId:      offer.SelectedGpuId,
+			ResumeCheckpointId: resumeID,
+			SnapshotId:         snapshotID,
+			ProfileRevision:    profileRev,
+			ImageDigest:        imageDigest,
+		})
 		cancel()
 		if err == nil {
 			deadline = grantDeadline(grantStart, ack.Grant, scheduler.LeaseDuration) - stopMargin
@@ -624,6 +757,12 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	if deadline <= execution.Clock()+cleanupMargin || execution.Clock() >= offerEnd || !w.validJob(ctx, offer.Job, selected) {
 		if !w.idleAllowed() {
 			reason = pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
+		} else if offer.Job.GetCommandId() == scheduler.ProfileIDGoTest && w.Container != nil {
+			if _, _, perr := w.Container.Probe(ctx); errors.Is(perr, execution.ErrProfileUnavailable) {
+				reason = pb.DeclineReason_DECLINE_REASON_PROFILE_UNAVAILABLE
+			} else if perr != nil {
+				reason = pb.DeclineReason_DECLINE_REASON_RUNTIME_UNAVAILABLE
+			}
 		} else if selected != "" && !policy.Matches(offer.Job, w.capabilities(), selected) {
 			reason = pb.DeclineReason_DECLINE_REASON_RESOURCES_UNAVAILABLE
 		}
@@ -643,9 +782,14 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	renewed := make(chan struct{})
 	isBatch := offer.Job.GetCommandId() == "batch"
 	isInventory := offer.Job.GetCommandId() == "inventory"
+	isGoTest := offer.Job.GetCommandId() == scheduler.ProfileIDGoTest
 	go func() { defer close(renewed); w.renew(runCtx, ref, grantStart, &liveUntil, &manualPause) }()
 
 	var ownerInterrupted atomic.Bool
+	if isGoTest {
+		w.handleGoTest(ctx, runCtx, cancel, renewed, offer, ref, &liveUntil, &ownerInterrupted)
+		return
+	}
 	var checkpointUnavailable atomic.Bool
 	var checkpointUnavailableDetail atomic.Value
 	checkpointUnavailableDetail.Store("")

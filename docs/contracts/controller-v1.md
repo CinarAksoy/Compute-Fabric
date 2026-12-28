@@ -670,3 +670,105 @@ result {
   }
 }
 ```
+
+## 11. Step 8 additive isolated container execution profile contract
+
+The [isolated container execution decision](../adr/0006-isolated-container-execution.md) extends v1 additively for owner-approved container execution profiles (`go-test` version 1). The OpenAPI document version is 1.4.0. Existing `sum`, `gpu_demo`, `batch`, and `inventory` canonical JSON representations, SHA-256 fingerprints, results, and stop behavior remain unchanged.
+
+- **Profile advertisement separate from host OS.** A Windows/amd64 Worker running a verified local Linux Docker Engine with WSL2 advertises `capabilities.os = WINDOWS`, `capabilities.architecture = AMD64`, and `capabilities.container = {version: 1, runtime: "DOCKER_WSL2", profiles: [...]}` where each profile specifies its own `target_os: LINUX`, `target_arch: AMD64`, immutable `revision` (SHA-256 of canonical profile configuration), pinned `image_digest`, and resource bounds. Profiles are advertised only when all required runtime controls (cgroup v2 memory/PIDs limits, seccomp, non-root, read-only rootfs, pinned image present locally, static PID-1 watchdog present) pass verification.
+- **Submission authorization and strict boundaries.** `go-test` requires `arguments: []`, an owned unexpired `snapshot`, and `execution_profile: {profile_id: "go-test", version: 1, revision, target_os, target_arch}`. Arbitrary image overrides, shell strings, entrypoint overrides, host mounts, elevated permissions, and environment injection are rejected with `400 INVALID_ARGUMENT`. Callers must hold `profiles:run` (and profile approval when `allowed_profiles` is set); otherwise submission returns `403 APPROVAL_REQUIRED` with `guidance: "request_approval"`.
+- **Scheduling compatibility and attempt provenance.** Scheduling requires `ClaimWorkRequest.workspace_version = 1` and `ClaimWorkRequest.container_version = 1`, matching profile ID, version, revision, target OS/arch, and resource/timeout limits. Legacy Workers (`container_version = 0`) never receive `go-test` offers or offer replays. The Controller records `profile_revision` and `image_digest` on the attempt and verifies them on `AcceptAttempt`. Pre-launch runtime/profile checks on the Worker confirm non-launch and decline with `DECLINE_REASON_RUNTIME_UNAVAILABLE` or `DECLINE_REASON_PROFILE_UNAVAILABLE` (bounded to 3 per job).
+- **Actionable results and structured status.** `GET /v1/jobs/{id}` includes `scheduling_status` for queued container jobs (`ELIGIBLE`, `RUNTIME_UNAVAILABLE`, `INSUFFICIENT_CAPACITY`, `INCOMPATIBLE_TARGET`, `PROFILE_REVISION_MISMATCH`) with client action guidance (`wait`, `refresh_discovery`, `request_approval`, `repair_inputs`). The Worker publishes `test-report.json` (required for exit 0 `SUCCEEDED`, and also published on failing tests), `test-events.jsonl`, and `diagnostic.txt` via the Step 7 fenced artifact protocol.
+
+The following illustrative container profile messages correspond to the OpenAPI `goTest` and `goTestCompleted` examples.
+
+```textproto HeartbeatRequest
+capabilities {
+  os: OPERATING_SYSTEM_WINDOWS
+  architecture: ARCHITECTURE_AMD64
+  logical_cpu_cores: 4
+  memory_mib: 4096
+  supported_commands { command_id: "sum" workspace_id: "demo" }
+  supported_commands { command_id: "inventory" workspace_id: "demo" }
+  supported_commands { command_id: "go-test" workspace_id: "demo" }
+  workspace { version: 1 max_snapshot_bytes: 67108864 max_artifact_bytes: 16777216 }
+  container {
+    version: 1
+    runtime: "DOCKER_WSL2"
+    profiles {
+      profile_id: "go-test"
+      version: 1
+      revision: "c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d"
+      target_os: OPERATING_SYSTEM_LINUX
+      target_arch: ARCHITECTURE_AMD64
+      image_digest: "sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191"
+      max_cpu_cores: 2
+      max_memory_mib: 1024
+      max_timeout_seconds: 120
+      max_pids: 128
+      max_tmp_mib: 128
+    }
+  }
+}
+availability: AVAILABILITY_READY
+```
+
+```textproto ClaimWorkRequest
+workspace_version: 1
+container_version: 1
+```
+
+```textproto ClaimWorkResponse
+offer {
+  attempt { job_id: "J5" attempt_id: "A5" fencing_token: 1 }
+  job {
+    command_id: "go-test"
+    workspace_id: "demo"
+    requirements {
+      logical_cpu_cores: 2
+      memory_mib: 1024
+      os: OPERATING_SYSTEM_ANY
+      architecture: ARCHITECTURE_ANY
+    }
+    timeout_seconds: 90
+    retry_policy { max_execution_attempts: 1 }
+    snapshot {
+      snapshot_id: "S1"
+      manifest_digest: "4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7"
+    }
+    execution_profile {
+      profile_id: "go-test"
+      version: 1
+      revision: "c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d"
+      target_os: OPERATING_SYSTEM_LINUX
+      target_arch: ARCHITECTURE_AMD64
+    }
+  }
+  offer { expires_at { seconds: 1798452010 } remaining_ms: 10000 }
+  selected_image_digest: "sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191"
+}
+```
+
+```textproto AcceptAttemptRequest
+attempt { job_id: "J5" attempt_id: "A5" fencing_token: 1 }
+snapshot_id: "S1"
+profile_revision: "c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d"
+image_digest: "sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191"
+```
+
+```textproto ReportResultRequest
+attempt { job_id: "J5" attempt_id: "A5" fencing_token: 1 }
+result {
+  outcome: RESULT_OUTCOME_EXITED
+  exit_code: 0
+  stdout { data: "{\"classification\":\"PASSED\",\"tests_passed\":1}\n" truncated: false }
+  stderr { data: "" truncated: false }
+  artifacts {
+    artifact_id: "R2"
+    name: "test-report.json"
+    media_type: "application/json"
+    size: 512
+    sha256: "2222222222222222222222222222222222222222222222222222222222222222"
+  }
+}
+```

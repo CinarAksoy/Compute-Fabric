@@ -24,10 +24,11 @@ import (
 )
 
 type Caller struct {
-	Owner   string   `json:"owner"`
-	Subject string   `json:"subject"`
-	Scopes  []string `json:"scopes"`
-	Digest  string   `json:"sha256"`
+	Owner           string   `json:"owner"`
+	Subject         string   `json:"subject"`
+	Scopes          []string `json:"scopes"`
+	AllowedProfiles []string `json:"allowed_profiles,omitempty"`
+	Digest          string   `json:"sha256"`
 }
 type Callers []Caller
 
@@ -49,7 +50,7 @@ func LoadCallers(path string) (Callers, error) {
 		seen[strings.ToLower(c.Digest)] = true
 		for _, scope := range c.Scopes {
 			switch scope {
-			case "jobs:submit", "jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read":
+			case "jobs:submit", "jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read", "profiles:run":
 			default:
 				return nil, errors.New("invalid caller scope")
 			}
@@ -70,6 +71,20 @@ func (cs Callers) Authenticate(token string) (Caller, bool) {
 func (c Caller) Has(scope string) bool {
 	for _, s := range c.Scopes {
 		if s == scope {
+			return true
+		}
+	}
+	return false
+}
+func (c Caller) AllowsProfile(profileID string) bool {
+	if !c.Has("profiles:run") {
+		return false
+	}
+	if len(c.AllowedProfiles) == 0 {
+		return true
+	}
+	for _, p := range c.AllowedProfiles {
+		if p == profileID {
 			return true
 		}
 	}

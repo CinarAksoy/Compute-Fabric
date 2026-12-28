@@ -139,3 +139,65 @@ On another terminal with the existing CLI configuration:
 `devices` displays GPU v1 capability snapshots, stable UUIDs, sample age, compatible runtime and allocatable VRAM after a 256 MiB reserve. A missing NVIDIA runtime produces an empty GPU array; eligible CPU work remains available during idle. GPU submissions request a single GPU, at least 256 MiB allocatable VRAM, and return a verified checksum and selected UUID. Use the job ID to retrieve the result or an interruption reason; retry a submission with its original key as before. With no compatible, fresh GPU the job remains queued. There is no automatic CPU fallback for GPU jobs.
 
 Stop and restart the Worker with `FABRIC_GPU_EXECUTABLE` removed and `FABRIC_IDLE_ONLY=false` to return to default CPU behavior, or keep idle-only mode enabled for CPU work. If the process outcome is uncertain, keep the Worker blocked until startup recovery confirms cleanup. See the [Step 5 record](plans/controller-step-5.md) for the actual platform matrix and outstanding NVIDIA workload, physical input, resource-release, and sleep/resume trials.
+
+## 7. Isolated container execution profile (`go-test` v1)
+
+The `go-test` execution profile runs `go test -json -count=1 ./...` against an immutable Step 7 snapshot inside a hardened, offline Linux container (`linux/amd64`) supervised by a static Linux PID-1 lease/runtime watchdog (`cmd/watchdog`). See [ADR-006](adr/0006-isolated-container-execution.md) for isolation boundaries and platform trial measurements.
+
+### Enable the profile
+
+1. Ensure Docker Desktop (WSL2 Linux engine, cgroup v2, seccomp) is running, and preload an owner-approved Go image pinned by immutable `sha256` digest (the Worker never auto-pulls images at runtime):
+
+```powershell
+docker pull --platform linux/amd64 golang:1.24-alpine
+docker image inspect golang:1.24-alpine --format '{{json .RepoDigests}} {{.Os}}/{{.Architecture}}'
+```
+
+2. Build the static Linux/amd64 PID-1 watchdog binary from the same source revision:
+
+```powershell
+$bin = Join-Path $env:LOCALAPPDATA 'ComputeFabric/bin'
+$env:GOOS = 'linux'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
+go build -trimpath -o "$bin/watchdog" ./cmd/watchdog
+Remove-Item Env:GOOS,Env:GOARCH,Env:CGO_ENABLED
+```
+
+3. Configure the Worker with the pinned image digest and watchdog binary path, plus optional resource bounds (clamped to profile policy):
+
+```powershell
+$env:FABRIC_GOTEST_IMAGE = 'golang@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191'
+$env:FABRIC_WATCHDOG_EXECUTABLE = "$bin/watchdog"
+# Optional overrides (defaults: 2 CPUs, 1024 MiB RAM, 128 PIDs, 128 MiB /tmp, 256 MiB cache, 120 s timeout)
+$env:FABRIC_GOTEST_MAX_CPU = '2'
+$env:FABRIC_GOTEST_MAX_MEMORY_MIB = '1024'
+$env:FABRIC_GOTEST_MAX_PIDS = '128'
+$env:FABRIC_GOTEST_TMP_MIB = '128'
+$env:FABRIC_GOTEST_CACHE_MIB = '256'
+$env:FABRIC_GOTEST_MAX_TIMEOUT = '120'
+& "$bin/worker.exe" start
+```
+
+The Worker computes the immutable `profile_revision` SHA-256 over all execution settings and advertises `capabilities.container` (v1) and `go-test` only when the live runtime probe confirms Linux Docker Engine, cgroup v2 memory/PIDs limits, seccomp, ELF watchdog binary, and exact local image digest match.
+
+### Disable, remove, and recover stranded resources
+
+- **Disable the profile:** Stop the Worker (`worker stop`), remove `FABRIC_GOTEST_IMAGE` and `FABRIC_WATCHDOG_EXECUTABLE` from the environment, and start the Worker again. Existing `sum`, `gpu_demo`, `batch`, and `inventory` workflows continue normally. On startup, the Worker still reconciles any leftover `active-container` journal before admitting work.
+- **Remove the pinned image:** After disabling the profile and confirming zero running Fabric containers, remove only the pinned image if no longer needed (`docker rmi golang@sha256:...`). If an approved image is removed while a Worker is running, the Worker declines any pending `go-test` offer with `PROFILE_UNAVAILABLE`, never launches, and drops `go-test` from its next heartbeat.
+- **Recover stranded containers manually:** Fabric labels every container it creates with `com.computefabric.managed=true`, `com.computefabric.worker_state_hash`, `com.computefabric.device_id`, and `com.computefabric.attempt_id` (`--restart=no`). Inspect and remove only Fabric-owned containers without touching unrelated workloads or shared images:
+
+```powershell
+docker ps -a --filter label=com.computefabric.managed=true
+docker rm -f <fabric-container-id>
+```
+
+If an abrupt Worker crash leaves an `active-container` journal while Docker Desktop is stopped, restarting the Worker keeps admission `BLOCKED` until Docker Engine is reachable and startup recovery confirms cleanup.
+
+### Host capability matrix
+
+| Host platform | Container target | Status | Required controls and notes |
+| --- | --- | --- | --- |
+| Windows/amd64 + Docker Desktop (WSL2, cgroup v2, seccomp) | `LINUX/AMD64` | **Supported (verified)** | Requires interactive WSL2 session, preloaded digest-pinned image, static ELF `watchdog`, and `max_memory_mib` above `tmp_mib + cache_mib` (default `1024 MiB`). |
+| Windows/amd64 without Docker / WSL2 stopped / missing pinned image | — | **Blocked (container profile disabled)** | Worker drops `capabilities.container` and `go-test` automatically; native `sum`, `gpu_demo`, `batch`, and `inventory` remain unaffected. |
+| Linux/amd64 + Docker Engine (cgroup v2, seccomp) | `LINUX/AMD64` | **Candidate (untested host runner)** | Container adapter supports `DOCKER_LINUX`, but the Worker process runner (`internal/execution/runner_other.go`) currently blocks non-Windows hosts until a Linux process supervisor is implemented. |
+| macOS / ARM64 hosts / Windows containers | — | **Blocked** | Not verified; container execution profiles remain disabled. |
+| Multi-tenant / untrusted third-party code | — | **Blocked (out of scope)** | Standard Docker/WSL2 containers cover trusted owner projects on owner hardware only; third-party code requires microVM/gVisor-class isolation. |

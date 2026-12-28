@@ -115,6 +115,7 @@ func TestGPUStorageUpgradePreservesCPUHistory(t *testing.T) {
 		DROP SEQUENCE artifact_upload_ids, artifact_ids, snapshot_ids, upload_session_ids;
 		DROP TABLE job_controls;
 		ALTER TABLE attempts DROP COLUMN selected_gpu_id, DROP COLUMN resume_checkpoint, DROP COLUMN committed_checkpoint, DROP COLUMN pause_reason, DROP COLUMN checkpoint_payload, DROP COLUMN decline_detail;
+		ALTER TABLE attempts DROP COLUMN profile_revision, DROP COLUMN image_digest;
 		ALTER TABLE jobs DROP COLUMN current_checkpoint, DROP COLUMN pause_reason, DROP COLUMN pause_requested, DROP COLUMN pause_requested_attempt, DROP COLUMN pause_count, DROP COLUMN zero_progress_pauses, DROP COLUMN unavailable_reason;
 		DROP TABLE checkpoints;
 		DROP SEQUENCE checkpoint_ids;
@@ -129,7 +130,7 @@ func TestGPUStorageUpgradePreservesCPUHistory(t *testing.T) {
 		DELETE FROM fabric_schema WHERE version >= 2;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 4)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 5)
 	equal(t, h.job(id), before)
 	code, out, _ := h.request(http.MethodPost, "/v1/jobs", token, "before-upgrade", sum)
 	equal(t, code, 200)

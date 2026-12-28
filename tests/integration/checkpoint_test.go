@@ -353,6 +353,7 @@ func TestCheckpointUpgradeFromSchema2(t *testing.T) {
 		DROP TABLE audit_events, artifact_uploads, artifacts, upload_session_blobs, upload_sessions, snapshot_blobs, snapshots, blobs;
 		DROP SEQUENCE artifact_upload_ids, artifact_ids, snapshot_ids, upload_session_ids;
 		DROP TABLE job_controls;
+		ALTER TABLE attempts DROP COLUMN profile_revision, DROP COLUMN image_digest;
 		ALTER TABLE attempts DROP COLUMN resume_checkpoint, DROP COLUMN committed_checkpoint, DROP COLUMN pause_reason, DROP COLUMN checkpoint_payload, DROP COLUMN decline_detail;
 		ALTER TABLE jobs DROP COLUMN current_checkpoint, DROP COLUMN pause_reason, DROP COLUMN pause_requested, DROP COLUMN pause_requested_attempt, DROP COLUMN pause_count, DROP COLUMN zero_progress_pauses, DROP COLUMN unavailable_reason;
 		DROP TABLE checkpoints;
@@ -368,7 +369,7 @@ func TestCheckpointUpgradeFromSchema2(t *testing.T) {
 		DELETE FROM fabric_schema WHERE version >= 3;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 4)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 5)
 	equal(t, h.job(cpuID), beforeCPU)
 	equal(t, h.job(gpuID), beforeGPU)
 	// Submission replay preserves original IDs.

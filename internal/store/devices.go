@@ -236,6 +236,29 @@ func (s *Store) Devices(ctx context.Context, owner string) (out []map[string]any
 				if c.Workspace != nil {
 					item["capabilities"].(map[string]any)["workspace"] = map[string]any{"version": c.Workspace.Version, "max_snapshot_bytes": c.Workspace.MaxSnapshotBytes, "max_artifact_bytes": c.Workspace.MaxArtifactBytes}
 				}
+				if c.Container != nil {
+					profiles := []map[string]any{}
+					for _, prof := range c.Container.Profiles {
+						profiles = append(profiles, map[string]any{
+							"profile_id":          prof.ProfileId,
+							"version":             prof.Version,
+							"revision":            prof.Revision,
+							"target_os":           scheduler.OS(prof.TargetOs),
+							"target_arch":         scheduler.Arch(prof.TargetArch),
+							"image_digest":        prof.ImageDigest,
+							"max_cpu_cores":       prof.MaxCpuCores,
+							"max_memory_mib":      prof.MaxMemoryMib,
+							"max_timeout_seconds": prof.MaxTimeoutSeconds,
+							"max_pids":            prof.MaxPids,
+							"max_tmp_mib":         prof.MaxTmpMib,
+						})
+					}
+					item["capabilities"].(map[string]any)["container"] = map[string]any{
+						"version":  c.Container.Version,
+						"runtime":  c.Container.Runtime,
+						"profiles": profiles,
+					}
+				}
 			}
 			out = append(out, item)
 		}

@@ -26,6 +26,7 @@ type attemptWorkspace struct {
 	Scratch string
 	Output  string
 	Blobs   string
+	Control string
 }
 
 func prepareAttemptWorkspace(baseWorkspace, attemptID string) (attemptWorkspace, error) {
@@ -40,8 +41,9 @@ func prepareAttemptWorkspace(baseWorkspace, attemptID string) (attemptWorkspace,
 		Scratch: filepath.Join(root, "scratch"),
 		Output:  filepath.Join(root, "output"),
 		Blobs:   filepath.Join(root, "blobs"),
+		Control: filepath.Join(root, "control"),
 	}
-	for _, d := range []string{aw.Input, aw.Scratch, aw.Output, aw.Blobs} {
+	for _, d := range []string{aw.Input, aw.Scratch, aw.Output, aw.Blobs, aw.Control} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			_ = os.RemoveAll(root)
 			return attemptWorkspace{}, err
@@ -283,9 +285,16 @@ type declaredOutput struct {
 }
 
 func declaredOutputsForCommand(commandID string, succeeded bool) []declaredOutput {
-	if commandID == "inventory" {
+	switch commandID {
+	case "inventory":
 		return []declaredOutput{
 			{Name: "inventory.json", MediaType: "application/json", Required: succeeded},
+			{Name: "diagnostic.txt", MediaType: "text/plain; charset=utf-8", Required: false},
+		}
+	case scheduler.ProfileIDGoTest:
+		return []declaredOutput{
+			{Name: "test-report.json", MediaType: "application/json", Required: succeeded},
+			{Name: "test-events.jsonl", MediaType: "application/x-ndjson", Required: false},
 			{Name: "diagnostic.txt", MediaType: "text/plain; charset=utf-8", Required: false},
 		}
 	}

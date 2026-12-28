@@ -78,7 +78,7 @@ enum PauseReason {
 }
 
 message CommandWorkspace {
-  string command_id = 1;   // "sum", "gpu_demo" with GPU v1, "batch" with checkpoint v1, or "inventory" with workspace v1.
+  string command_id = 1;   // "sum", "gpu_demo" with GPU v1, "batch" with checkpoint v1, "inventory" with workspace v1, or "go-test" with container v1.
   string workspace_id = 2; // v1: "demo".
 }
 
@@ -87,10 +87,31 @@ message Capabilities {
   Architecture architecture = 2;
   uint32 logical_cpu_cores = 3; // Allocatable, 0..64.
   uint32 memory_mib = 4;        // Allocatable, 0..1048576 MiB.
-  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..4.
+  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..5.
   GpuCapabilities gpu = 6; // Absent for legacy CPU-only Workers.
   CheckpointCapabilities checkpoint = 7; // Absent for legacy Workers.
   WorkspaceCapabilities workspace = 8; // Absent for legacy Workers.
+  ContainerCapabilities container = 9; // Absent for legacy Workers without verified container runtime.
+}
+
+message ContainerCapabilities {
+  uint32 version = 1; // Exactly 1.
+  string runtime = 2; // Verified backend identifier, e.g. "DOCKER_WSL2" or "DOCKER_LINUX".
+  repeated ExecutionProfileCapability profiles = 3; // 0..8 owner-approved profiles.
+}
+
+message ExecutionProfileCapability {
+  string profile_id = 1;          // "go-test".
+  uint32 version = 2;             // 1.
+  string revision = 3;            // 64 lowercase hex SHA-256 of canonical profile config.
+  OperatingSystem target_os = 4;  // Execution target OS (may differ from host OS, e.g. LINUX on WINDOWS).
+  Architecture target_arch = 5;   // Execution target architecture (AMD64 or ARM64).
+  string image_digest = 6;        // "sha256:<64-hex>" pinned image digest verified locally.
+  uint32 max_cpu_cores = 7;       // 1..64.
+  uint32 max_memory_mib = 8;      // 256..1048576.
+  uint32 max_timeout_seconds = 9; // 1..300.
+  uint32 max_pids = 10;           // 16..4096.
+  uint32 max_tmp_mib = 11;        // 16..4096.
 }
 
 message WorkspaceCapabilities {
@@ -152,15 +173,24 @@ message SnapshotRef {
   string manifest_digest = 2; // 64 lowercase hex SHA-256 of canonical manifest JSON.
 }
 
+message ExecutionProfileRef {
+  string profile_id = 1;         // "go-test".
+  uint32 version = 2;            // 1.
+  string revision = 3;           // 64 lowercase hex SHA-256 of canonical profile config.
+  OperatingSystem target_os = 4; // OPERATING_SYSTEM_LINUX.
+  Architecture target_arch = 5;  // ARCHITECTURE_AMD64 or ARCHITECTURE_ARM64.
+}
+
 message JobSpec {
   string command_id = 1;
-  repeated string arguments = 2; // sum: two ints; gpu_demo: count, rounds; batch: record count; inventory: empty.
+  repeated string arguments = 2; // sum: two ints; gpu_demo: count, rounds; batch: record count; inventory/go-test: empty.
   string workspace_id = 3;
   CpuRequirements requirements = 4;
   uint32 timeout_seconds = 5; // 1..300, elapsed time from launch.
   RetryPolicy retry_policy = 6;
-  CheckpointPolicy checkpoint_policy = 7; // Required for batch; absent for sum, gpu_demo, and inventory.
-  SnapshotRef snapshot = 8; // Required for inventory; absent for sum, gpu_demo, and batch.
+  CheckpointPolicy checkpoint_policy = 7; // Required for batch; absent for sum, gpu_demo, inventory, and go-test.
+  SnapshotRef snapshot = 8; // Required for inventory and go-test; absent for sum, gpu_demo, and batch.
+  ExecutionProfileRef execution_profile = 9; // Required for go-test; absent for sum, gpu_demo, batch, and inventory.
 }
 
 message CheckpointRef {
@@ -208,6 +238,7 @@ message ClaimWorkRequest {
   uint32 gpu_version = 1; // 0 for legacy/CPU-only; 1 for GPU v1.
   uint32 checkpoint_version = 2; // 0 for legacy; 1 for cooperative checkpoint v1.
   uint32 workspace_version = 3; // 0 for legacy; 1 for workspace snapshots & artifacts v1.
+  uint32 container_version = 4; // 0 for legacy; 1 for isolated container execution profiles v1.
 }
 
 message WorkOffer {
@@ -216,6 +247,7 @@ message WorkOffer {
   LeaseGrant offer = 3;
   optional string selected_gpu_id = 4; // Immutable for an attempt; absent for CPU.
   CheckpointRef resume_checkpoint = 5; // Present when resuming from a committed checkpoint.
+  optional string selected_image_digest = 6; // Immutable sha256 image digest recorded for container profile attempts.
 }
 
 enum NoWorkReason {
@@ -243,6 +275,8 @@ message AcceptAttemptRequest {
   optional string selected_gpu_id = 2;
   optional string resume_checkpoint_id = 3; // Required when offer carries resume_checkpoint; absent otherwise.
   optional string snapshot_id = 4; // Required when offer carries job.snapshot; absent otherwise.
+  optional string profile_revision = 5; // Required when offer carries job.execution_profile; absent otherwise.
+  optional string image_digest = 6; // Required when offer carries selected_image_digest; absent otherwise.
 }
 
 message AcceptAttemptResponse {
@@ -260,6 +294,8 @@ enum DeclineReason {
   DECLINE_REASON_OTHER = 5;
   DECLINE_REASON_CHECKPOINT_UNAVAILABLE = 6;
   DECLINE_REASON_STAGING_FAILED = 7;
+  DECLINE_REASON_RUNTIME_UNAVAILABLE = 8;
+  DECLINE_REASON_PROFILE_UNAVAILABLE = 9;
 }
 
 message RejectAttemptRequest {

@@ -49,6 +49,8 @@ type Attempt struct {
 	PauseReason            *string
 	CheckpointPayload      []byte
 	DeclineDetail          *string
+	ProfileRevision        *string
+	ImageDigest            *string
 }
 
 type Checkpoint struct {
@@ -99,7 +101,7 @@ func (c Checkpoint) JSON() map[string]any {
 }
 
 const jobFields = "id,owner,subject,state,spec,used,latest,fence,current_checkpoint,pause_reason,pause_requested,pause_requested_attempt,pause_count,zero_progress_pauses,unavailable_reason,snapshot_id,staging_failures,failure_detail"
-const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id,resume_checkpoint,committed_checkpoint,pause_reason,checkpoint_payload,decline_detail"
+const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id,resume_checkpoint,committed_checkpoint,pause_reason,checkpoint_payload,decline_detail,profile_revision,image_digest"
 const checkpointFields = "id,job,attempt,device,generation,format_version,runtime_version,processed_records,total_records,input_digest,manifest_digest,segment_count,total_bytes,pause_reason,created_at"
 
 func scanJob(row pgx.Row) (Job, error) {
@@ -110,7 +112,7 @@ func scanJob(row pgx.Row) (Job, error) {
 
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
-	err := row.Scan(&a.ID, &a.Job, &a.Device, &a.Fence, &a.State, &a.Expires, &a.Renewal, &a.Decline, &a.Result, &a.AckJob, &a.GPU, &a.ResumeCheckpoint, &a.CommittedCheckpoint, &a.PauseReason, &a.CheckpointPayload, &a.DeclineDetail)
+	err := row.Scan(&a.ID, &a.Job, &a.Device, &a.Fence, &a.State, &a.Expires, &a.Renewal, &a.Decline, &a.Result, &a.AckJob, &a.GPU, &a.ResumeCheckpoint, &a.CommittedCheckpoint, &a.PauseReason, &a.CheckpointPayload, &a.DeclineDetail, &a.ProfileRevision, &a.ImageDigest)
 	return a, err
 }
 
@@ -193,6 +195,13 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 		if j.FailureDetail != nil {
 			out["failure_detail"] = *j.FailureDetail
 		}
+		if j.State == "QUEUED" {
+			if spec, serr := scheduler.ParseSpec(j.Spec); serr == nil && spec.ExecutionProfile != nil {
+				if sched, serr2 := diagnoseProfileScheduling(ctx, tx, now, j.Owner, spec); serr2 == nil && sched != nil {
+					out["scheduling_status"] = sched
+				}
+			}
+		}
 		var cp *Checkpoint
 		if j.CurrentCheckpoint != nil {
 			loaded, err := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint)
@@ -242,6 +251,12 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 		}
 		if a.DeclineDetail != nil {
 			attempt["decline_detail"] = *a.DeclineDetail
+		}
+		if a.ProfileRevision != nil {
+			attempt["profile_revision"] = *a.ProfileRevision
+		}
+		if a.ImageDigest != nil {
+			attempt["image_digest"] = *a.ImageDigest
 		}
 		if a.Result != nil {
 			var r pb.Result
@@ -457,4 +472,72 @@ func reconcile(ctx context.Context, tx pgx.Tx, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+func diagnoseProfileScheduling(ctx context.Context, tx pgx.Tx, now time.Time, owner string, spec scheduler.Spec) (map[string]any, error) {
+	rows, err := tx.Query(ctx, "SELECT "+deviceFields+" FROM devices WHERE owner=$1 ORDER BY id", owner)
+	if err != nil {
+		return nil, err
+	}
+	devices, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (device, error) { return scanDevice(row) })
+	if err != nil {
+		return nil, err
+	}
+	ep := spec.ExecutionProfile
+	protoSpec := spec.Proto()
+	freshCount := 0
+	runtimeCount := 0
+	targetMatch := false
+	revMatch := false
+	capMatch := false
+	for _, d := range devices {
+		if !d.fresh(now) {
+			continue
+		}
+		freshCount++
+		var caps pb.Capabilities
+		if proto.Unmarshal(d.Capabilities, &caps) != nil {
+			continue
+		}
+		if _, _, ok := scheduler.SelectAssignment(protoSpec, &caps, caps.GetGpu().GetVersion(), caps.GetCheckpoint().GetVersion(), caps.GetWorkspace().GetVersion(), caps.GetContainer().GetVersion(), now.Sub(*d.Heartbeat), ""); ok {
+			if d.Availability == "READY" {
+				return map[string]any{"code": "ELIGIBLE", "action": "wait", "message": "An eligible container-capable Worker is available."}, nil
+			}
+			capMatch = true
+		}
+		cc := caps.GetContainer()
+		if cc == nil || cc.Version != scheduler.ContainerVersion || len(cc.Profiles) == 0 {
+			continue
+		}
+		runtimeCount++
+		for _, prof := range cc.Profiles {
+			if prof.ProfileId != ep.ProfileID || prof.Version != ep.Version {
+				continue
+			}
+			if scheduler.OS(prof.TargetOs) == ep.TargetOS && scheduler.Arch(prof.TargetArch) == ep.TargetArch {
+				targetMatch = true
+				if prof.Revision == ep.Revision {
+					revMatch = true
+					if spec.Requirements.CPU <= prof.MaxCpuCores && spec.Requirements.Memory <= prof.MaxMemoryMib && spec.Timeout <= prof.MaxTimeoutSeconds &&
+						spec.Requirements.CPU <= caps.LogicalCpuCores && spec.Requirements.Memory <= caps.MemoryMib {
+						capMatch = true
+					}
+				}
+			}
+		}
+	}
+	switch {
+	case capMatch:
+		return map[string]any{"code": "ELIGIBLE", "action": "wait", "message": "Matching container-capable Worker is currently busy or paused by owner policy."}, nil
+	case freshCount == 0:
+		return map[string]any{"code": "RUNTIME_UNAVAILABLE", "action": "wait", "message": "No fresh active Workers are currently online."}, nil
+	case runtimeCount == 0:
+		return map[string]any{"code": "RUNTIME_UNAVAILABLE", "action": "refresh_discovery", "message": "No online Worker advertises a verified container runtime for this profile."}, nil
+	case !targetMatch:
+		return map[string]any{"code": "INCOMPATIBLE_TARGET", "action": "repair_inputs", "message": "No online Worker offers the requested container target OS and architecture."}, nil
+	case !revMatch:
+		return map[string]any{"code": "PROFILE_REVISION_MISMATCH", "action": "refresh_discovery", "message": "Requested profile revision does not match any online Worker's installed profile."}, nil
+	default:
+		return map[string]any{"code": "INSUFFICIENT_CAPACITY", "action": "repair_inputs", "message": "Requested CPU, memory, or timeout exceeds online Worker capacity or profile limits."}, nil
+	}
 }

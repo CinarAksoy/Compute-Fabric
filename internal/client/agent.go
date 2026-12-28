@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/gotest"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/workspace"
 )
@@ -30,6 +31,7 @@ type APIError struct {
 	RequestID         string `json:"request_id,omitempty"`
 	Retryable         bool   `json:"retryable,omitempty"`
 	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
+	Guidance          string `json:"guidance,omitempty"`
 }
 
 func (e *APIError) Error() string {
@@ -376,8 +378,58 @@ func (c *AgentClient) GetSnapshot(ctx context.Context, snapshotID string) (*Snap
 
 // --- 4. Discover devices, submit, and inspect jobs ---
 
+type ExecutionProfileCapability struct {
+	ProfileID         string `json:"profile_id"`
+	Version           uint32 `json:"version"`
+	Revision          string `json:"revision"`
+	TargetOS          string `json:"target_os"`
+	TargetArch        string `json:"target_arch"`
+	ImageDigest       string `json:"image_digest"`
+	MaxCPUCores       uint32 `json:"max_cpu_cores"`
+	MaxMemoryMiB      uint32 `json:"max_memory_mib"`
+	MaxTimeoutSeconds uint32 `json:"max_timeout_seconds"`
+	MaxPIDs           uint32 `json:"max_pids"`
+	MaxTmpMiB         uint32 `json:"max_tmp_mib"`
+}
+
+type ContainerCapabilities struct {
+	Version  uint32                       `json:"version"`
+	Runtime  string                       `json:"runtime"`
+	Profiles []ExecutionProfileCapability `json:"profiles"`
+}
+
+type WorkspaceCapabilities struct {
+	Version          uint32 `json:"version"`
+	MaxSnapshotBytes uint64 `json:"max_snapshot_bytes"`
+	MaxArtifactBytes uint64 `json:"max_artifact_bytes"`
+}
+
+type DeviceCapabilities struct {
+	OS              string                 `json:"os"`
+	Architecture    string                 `json:"architecture"`
+	LogicalCPUCores uint32                 `json:"logical_cpu_cores"`
+	MemoryMiB       uint32                 `json:"memory_mib"`
+	Workspace       *WorkspaceCapabilities `json:"workspace,omitempty"`
+	Container       *ContainerCapabilities `json:"container,omitempty"`
+}
+
+type DeviceInfo struct {
+	DeviceID           string              `json:"device_id"`
+	DisplayName        string              `json:"display_name"`
+	RegistrationStatus string              `json:"registration_status"`
+	Availability       string              `json:"availability"`
+	LastHeartbeatAt    *time.Time          `json:"last_heartbeat_at"`
+	Fresh              bool                `json:"fresh"`
+	SlotReserved       bool                `json:"slot_reserved"`
+	Capabilities       *DeviceCapabilities `json:"capabilities"`
+}
+
 type DeviceList struct {
 	Devices []json.RawMessage `json:"devices"`
+}
+
+type TypedDeviceList struct {
+	Devices []DeviceInfo `json:"devices"`
 }
 
 func (c *AgentClient) ListDevices(ctx context.Context) ([]json.RawMessage, error) {
@@ -386,6 +438,38 @@ func (c *AgentClient) ListDevices(ctx context.Context) ([]json.RawMessage, error
 		return nil, err
 	}
 	return out.Devices, nil
+}
+
+// ListDeviceInfos returns typed device records including container execution
+// profile capabilities separate from host OS/architecture.
+func (c *AgentClient) ListDeviceInfos(ctx context.Context) ([]DeviceInfo, error) {
+	var out TypedDeviceList
+	if err := c.doJSON(ctx, "GET", "/v1/devices", "", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Devices, nil
+}
+
+// DiscoverProfile finds the first active, fresh device advertising the given
+// execution profile ID and target platform (e.g. "go-test", "LINUX", "AMD64").
+func (c *AgentClient) DiscoverProfile(ctx context.Context, profileID, targetOS, targetArch string) (*DeviceInfo, *ExecutionProfileCapability, error) {
+	devices, err := c.ListDeviceInfos(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range devices {
+		d := &devices[i]
+		if d.RegistrationStatus != "ACTIVE" || !d.Fresh || d.Capabilities == nil || d.Capabilities.Container == nil {
+			continue
+		}
+		for j := range d.Capabilities.Container.Profiles {
+			p := &d.Capabilities.Container.Profiles[j]
+			if p.ProfileID == profileID && (targetOS == "" || p.TargetOS == targetOS) && (targetArch == "" || p.TargetArch == targetArch) {
+				return d, p, nil
+			}
+		}
+	}
+	return nil, nil, nil
 }
 
 type SubmitJobResponse struct {
@@ -399,6 +483,63 @@ func (c *AgentClient) SubmitJob(ctx context.Context, idempotencyKey string, spec
 		return nil, err
 	}
 	return &out, nil
+}
+
+// GoTestRequest captures the typed parameters for submitting an isolated go-test profile run.
+type GoTestRequest struct {
+	SnapshotID     string
+	ManifestDigest string
+	Profile        ExecutionProfileCapability
+	CPUCores       uint32
+	MemoryMiB      uint32
+	TimeoutSeconds uint32
+	Retry          scheduler.Retry
+}
+
+// SubmitGoTest submits a canonical go-test execution profile job bound to an
+// immutable snapshot digest and discovered profile revision.
+func (c *AgentClient) SubmitGoTest(ctx context.Context, idempotencyKey string, req GoTestRequest) (*SubmitJobResponse, error) {
+	cpus := req.CPUCores
+	if cpus == 0 {
+		cpus = min(uint32(2), max(uint32(1), req.Profile.MaxCPUCores))
+	}
+	mem := req.MemoryMiB
+	if mem == 0 {
+		mem = min(uint32(1024), max(uint32(256), req.Profile.MaxMemoryMiB))
+	}
+	timeout := req.TimeoutSeconds
+	if timeout == 0 {
+		timeout = min(uint32(90), max(uint32(1), req.Profile.MaxTimeoutSeconds))
+	}
+	retry := req.Retry
+	if retry.Max == 0 {
+		retry.Max = 1
+	}
+	spec := scheduler.Spec{
+		Command:   scheduler.ProfileIDGoTest,
+		Arguments: []string{},
+		Workspace: "demo",
+		Requirements: scheduler.Requirements{
+			CPU:    cpus,
+			Memory: mem,
+			OS:     "ANY",
+			Arch:   "ANY",
+		},
+		Timeout: timeout,
+		Retry:   retry,
+		Snapshot: &scheduler.SnapshotRef{
+			SnapshotID:     req.SnapshotID,
+			ManifestDigest: req.ManifestDigest,
+		},
+		ExecutionProfile: &scheduler.ExecutionProfileRef{
+			ProfileID:  req.Profile.ProfileID,
+			Version:    req.Profile.Version,
+			Revision:   req.Profile.Revision,
+			TargetOS:   req.Profile.TargetOS,
+			TargetArch: req.Profile.TargetArch,
+		},
+	}
+	return c.SubmitJob(ctx, idempotencyKey, spec)
 }
 
 type ArtifactSummary struct {
@@ -435,16 +576,25 @@ type AttemptDetail struct {
 	CommittedCheckpoint string     `json:"committed_checkpoint_id,omitempty"`
 	DeclineReason       string     `json:"decline_reason,omitempty"`
 	DeclineDetail       string     `json:"decline_detail,omitempty"`
+	ProfileRevision     string     `json:"profile_revision,omitempty"`
+	ImageDigest         string     `json:"image_digest,omitempty"`
 	Result              *JobResult `json:"result,omitempty"`
 }
 
+type SchedulingStatus struct {
+	Code    string `json:"code"`
+	Action  string `json:"action"`
+	Message string `json:"message"`
+}
+
 type JobDetail struct {
-	JobID                 string         `json:"job_id"`
-	State                 string         `json:"state"`
-	Spec                  scheduler.Spec `json:"spec"`
-	ExecutionAttemptsUsed int            `json:"execution_attempts_used"`
-	FailureDetail         string         `json:"failure_detail,omitempty"`
-	LatestAttempt         *AttemptDetail `json:"latest_attempt"`
+	JobID                 string            `json:"job_id"`
+	State                 string            `json:"state"`
+	Spec                  scheduler.Spec    `json:"spec"`
+	ExecutionAttemptsUsed int               `json:"execution_attempts_used"`
+	FailureDetail         string            `json:"failure_detail,omitempty"`
+	SchedulingStatus      *SchedulingStatus `json:"scheduling_status,omitempty"`
+	LatestAttempt         *AttemptDetail    `json:"latest_attempt"`
 }
 
 func (c *AgentClient) GetJob(ctx context.Context, jobID string) (*JobDetail, error) {
@@ -734,4 +884,41 @@ func copyFileAtomic(src, dst string) error {
 	}
 	ok = true
 	return nil
+}
+
+// FetchTestReport locates the test-report.json artifact for a job (and optional
+// historical attempt_id), verifies its SHA-256 while downloading, and decodes
+// the structured gotest.Report.
+func (c *AgentClient) FetchTestReport(ctx context.Context, jobID, attemptID string) (*gotest.Report, *ArtifactInfo, error) {
+	list, err := c.ListArtifacts(ctx, jobID, ListArtifactsOptions{AttemptID: attemptID, Limit: 50})
+	if err != nil {
+		return nil, nil, err
+	}
+	var target *ArtifactInfo
+	for i := range list.Artifacts {
+		if list.Artifacts[i].Name == "test-report.json" {
+			target = &list.Artifacts[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, nil, &APIError{Status: 404, Code: "NOT_FOUND", Message: "test-report.json artifact not found for job " + jobID}
+	}
+	if target.Expired {
+		return nil, target, &APIError{Status: 410, Code: "EXPIRED", Message: "test-report.json artifact has expired."}
+	}
+	raw, hdrSHA, err := c.ReadArtifactRange(ctx, jobID, target.ArtifactID, 0, target.Size-1)
+	if err != nil {
+		return nil, target, err
+	}
+	sum := sha256.Sum256(raw)
+	gotSHA := hex.EncodeToString(sum[:])
+	if gotSHA != target.SHA256 || (hdrSHA != "" && hdrSHA != target.SHA256) {
+		return nil, target, workspace.ErrIntegrity
+	}
+	var report gotest.Report
+	if err := json.Unmarshal(raw, &report); err != nil {
+		return nil, target, fmt.Errorf("invalid test-report.json: %w", err)
+	}
+	return &report, target, nil
 }

@@ -1,12 +1,13 @@
 openapi: 3.1.0
 info:
   title: Compute Fabric Controller API
-  version: 1.3.0
+  version: 1.4.0
   description: |
-    CPU, opt-in GPU, cooperative checkpointing, and workspace snapshot/artifact
-    v1 job contract. All requests use HTTPS. See ../../docs/contracts/controller-v1.md
-    for transaction, normalization, enrollment recovery, checkpointing, workspace
-    snapshot, artifact, and Worker protocol rules.
+    CPU, opt-in GPU, cooperative checkpointing, workspace snapshot/artifact,
+    and isolated container execution profile v1 job contract. All requests use
+    HTTPS. See ../../docs/contracts/controller-v1.md for transaction,
+    normalization, enrollment recovery, checkpointing, workspace snapshot,
+    artifact, container execution profile, and Worker protocol rules.
 servers:
   - url: https://fabric.example.net
 paths:
@@ -115,6 +116,44 @@ paths:
                             version: 1
                             max_snapshot_bytes: 67108864
                             max_artifact_bytes: 16777216
+                goTest:
+                  value:
+                    devices:
+                      - device_id: W1
+                        display_name: home-worker
+                        registration_status: ACTIVE
+                        availability: READY
+                        last_heartbeat_at: '2026-12-28T10:00:00Z'
+                        fresh: true
+                        slot_reserved: false
+                        capabilities:
+                          os: WINDOWS
+                          architecture: AMD64
+                          logical_cpu_cores: 4
+                          memory_mib: 4096
+                          supported_commands:
+                            - {command_id: sum, workspace_id: demo}
+                            - {command_id: inventory, workspace_id: demo}
+                            - {command_id: go-test, workspace_id: demo}
+                          workspace:
+                            version: 1
+                            max_snapshot_bytes: 67108864
+                            max_artifact_bytes: 16777216
+                          container:
+                            version: 1
+                            runtime: DOCKER_WSL2
+                            profiles:
+                              - profile_id: go-test
+                                version: 1
+                                revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                                target_os: LINUX
+                                target_arch: AMD64
+                                image_digest: sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191
+                                max_cpu_cores: 2
+                                max_memory_mib: 1024
+                                max_timeout_seconds: 120
+                                max_pids: 128
+                                max_tmp_mib: 128
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -183,6 +222,22 @@ paths:
                   snapshot:
                     snapshot_id: S1
                     manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+              goTest:
+                value:
+                  command_id: go-test
+                  arguments: []
+                  workspace_id: demo
+                  requirements: {logical_cpu_cores: 2, memory_mib: 1024}
+                  timeout_seconds: 90
+                  snapshot:
+                    snapshot_id: S1
+                    manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                  execution_profile:
+                    profile_id: go-test
+                    version: 1
+                    revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                    target_os: LINUX
+                    target_arch: AMD64
       responses:
         '201':
           description: Newly committed job
@@ -371,6 +426,46 @@ paths:
                             media_type: application/json
                             size: 358
                             sha256: 97a25f21301795e6fa42dcf173b1afa418ad572c984843a99e0babba0ca8da38
+                goTestCompleted:
+                  value:
+                    job_id: J5
+                    state: SUCCEEDED
+                    spec:
+                      command_id: go-test
+                      arguments: []
+                      workspace_id: demo
+                      requirements: {logical_cpu_cores: 2, memory_mib: 1024, os: ANY, architecture: ANY}
+                      timeout_seconds: 90
+                      retry_policy: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+                      snapshot:
+                        snapshot_id: S1
+                        manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                      execution_profile:
+                        profile_id: go-test
+                        version: 1
+                        revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                        target_os: LINUX
+                        target_arch: AMD64
+                    execution_attempts_used: 1
+                    latest_attempt:
+                      attempt_id: A5
+                      worker_id: W1
+                      fencing_token: '1'
+                      state: SUCCEEDED
+                      lease_expires_at: '2026-12-28T10:00:32Z'
+                      profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                      image_digest: sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191
+                      result:
+                        outcome: EXITED
+                        exit_code: 0
+                        stdout: {data: eyJjbGFzc2lmaWNhdGlvbiI6IlBBU1NFRCIsInRlc3RzX3Bhc3NlZCI6MX0K, truncated: false}
+                        stderr: {data: '', truncated: false}
+                        artifacts:
+                          - artifact_id: R2
+                            name: test-report.json
+                            media_type: application/json
+                            size: 512
+                            sha256: '2222222222222222222222222222222222222222222222222222222222222222'
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -1031,8 +1126,60 @@ components:
       additionalProperties: false
       required: [command_id, workspace_id]
       properties:
-        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory]}
+        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test]}
         workspace_id: {type: string, const: demo}
+    ImageDigest:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+    ExecutionProfileCapability:
+      type: object
+      additionalProperties: false
+      required: [profile_id, version, revision, target_os, target_arch, image_digest, max_cpu_cores, max_memory_mib, max_timeout_seconds, max_pids, max_tmp_mib]
+      properties:
+        profile_id: {type: string, const: go-test}
+        version: {type: integer, const: 1}
+        revision: {$ref: '#/components/schemas/SHA256Hex'}
+        target_os: {type: string, const: LINUX}
+        target_arch: {type: string, enum: [AMD64, ARM64]}
+        image_digest: {$ref: '#/components/schemas/ImageDigest'}
+        max_cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        max_memory_mib: {type: integer, minimum: 256, maximum: 1048576}
+        max_timeout_seconds: {type: integer, minimum: 1, maximum: 300}
+        max_pids: {type: integer, minimum: 16, maximum: 4096}
+        max_tmp_mib: {type: integer, minimum: 16, maximum: 4096}
+    ContainerCapabilities:
+      type: object
+      additionalProperties: false
+      required: [version, runtime, profiles]
+      properties:
+        version: {type: integer, const: 1}
+        runtime: {type: string, pattern: '^[A-Z0-9_]{2,32}$'}
+        profiles:
+          type: array
+          maxItems: 8
+          items: {$ref: '#/components/schemas/ExecutionProfileCapability'}
+    ExecutionProfileRef:
+      type: object
+      additionalProperties: false
+      required: [profile_id, version, revision, target_os, target_arch]
+      properties:
+        profile_id: {type: string, const: go-test}
+        version: {type: integer, const: 1}
+        revision: {$ref: '#/components/schemas/SHA256Hex'}
+        target_os: {type: string, const: LINUX}
+        target_arch: {type: string, enum: [AMD64, ARM64]}
+    SchedulingStatus:
+      type: object
+      additionalProperties: false
+      required: [code, action, message]
+      properties:
+        code:
+          type: string
+          enum: [ELIGIBLE, RUNTIME_UNAVAILABLE, INSUFFICIENT_CAPACITY, INCOMPATIBLE_TARGET, PROFILE_REVISION_MISMATCH]
+        action:
+          type: string
+          enum: [wait, refresh_discovery, request_approval, repair_inputs]
+        message: {type: string, minLength: 1, maxLength: 256}
     WorkspaceCapabilities:
       type: object
       additionalProperties: false
@@ -1229,12 +1376,13 @@ components:
         memory_mib: {type: integer, minimum: 0, maximum: 1048576}
         supported_commands:
           type: array
-          maxItems: 4
+          maxItems: 5
           uniqueItems: true
           items: {$ref: '#/components/schemas/CommandWorkspace'}
         gpu: {$ref: '#/components/schemas/GpuCapabilities'}
         checkpoint: {$ref: '#/components/schemas/CheckpointCapabilities'}
         workspace: {$ref: '#/components/schemas/WorkspaceCapabilities'}
+        container: {$ref: '#/components/schemas/ContainerCapabilities'}
     GpuID:
       type: string
       pattern: '^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -1319,9 +1467,9 @@ components:
       additionalProperties: false
       required: [command_id, arguments, workspace_id, requirements, timeout_seconds]
       properties:
-        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory]}
+        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test]}
         arguments:
-          description: Sum endpoints (2 ints 1..1000000); GPU demo count (1..1000000) and rounds (1..1000); batch record count (1 int 1..1000000); inventory empty. Canonical decimal strings.
+          description: Sum endpoints (2 ints 1..1000000); GPU demo count (1..1000000) and rounds (1..1000); batch record count (1 int 1..1000000); inventory and go-test empty. Canonical decimal strings.
           type: array
           minItems: 0
           maxItems: 2
@@ -1334,11 +1482,12 @@ components:
           default: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
         checkpoint_policy: {$ref: '#/components/schemas/CheckpointPolicy'}
         snapshot: {$ref: '#/components/schemas/SnapshotRef'}
+        execution_profile: {$ref: '#/components/schemas/ExecutionProfileRef'}
       allOf:
         - if:
             properties: {command_id: {const: gpu_demo}}
           then:
-            not: {anyOf: [{required: [checkpoint_policy]}, {required: [snapshot]}]}
+            not: {anyOf: [{required: [checkpoint_policy]}, {required: [snapshot]}, {required: [execution_profile]}]}
             properties:
               requirements: {required: [gpu]}
               arguments:
@@ -1351,7 +1500,7 @@ components:
             properties: {command_id: {const: batch}}
           then:
             required: [checkpoint_policy]
-            not: {required: [snapshot]}
+            not: {anyOf: [{required: [snapshot]}, {required: [execution_profile]}]}
             properties:
               requirements: {not: {required: [gpu]}}
               arguments:
@@ -1360,7 +1509,7 @@ components:
         - if:
             properties: {command_id: {const: sum}}
           then:
-            not: {anyOf: [{required: [checkpoint_policy]}, {required: [snapshot]}]}
+            not: {anyOf: [{required: [checkpoint_policy]}, {required: [snapshot]}, {required: [execution_profile]}]}
             properties:
               requirements: {not: {required: [gpu]}}
               arguments:
@@ -1370,6 +1519,16 @@ components:
             properties: {command_id: {const: inventory}}
           then:
             required: [snapshot]
+            not: {anyOf: [{required: [checkpoint_policy]}, {required: [execution_profile]}]}
+            properties:
+              requirements: {not: {required: [gpu]}}
+              arguments:
+                minItems: 0
+                maxItems: 0
+        - if:
+            properties: {command_id: {const: go-test}}
+          then:
+            required: [snapshot, execution_profile]
             not: {required: [checkpoint_policy]}
             properties:
               requirements: {not: {required: [gpu]}}
@@ -1431,7 +1590,7 @@ components:
       enum: [OFFERED, RUNNING, CHECKPOINTING, CHECKPOINTED, DECLINED, EXPIRED, SUCCEEDED, FAILED, LOST]
     DeclineReason:
       type: string
-      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER, CHECKPOINT_UNAVAILABLE, STAGING_FAILED]
+      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER, CHECKPOINT_UNAVAILABLE, STAGING_FAILED, RUNTIME_UNAVAILABLE, PROFILE_UNAVAILABLE]
     CapturedOutput:
       type: object
       additionalProperties: false
@@ -1489,6 +1648,8 @@ components:
         committed_checkpoint_id: {$ref: '#/components/schemas/CheckpointID'}
         decline_reason: {$ref: '#/components/schemas/DeclineReason'}
         decline_detail: {type: string, minLength: 1, maxLength: 128}
+        profile_revision: {$ref: '#/components/schemas/SHA256Hex'}
+        image_digest: {$ref: '#/components/schemas/ImageDigest'}
         result: {$ref: '#/components/schemas/Result'}
       allOf:
         - if:
@@ -1517,6 +1678,7 @@ components:
         resume_eligible: {type: boolean}
         unavailable_reason: {type: string, minLength: 1, maxLength: 128}
         failure_detail: {type: string, minLength: 1, maxLength: 256}
+        scheduling_status: {$ref: '#/components/schemas/SchedulingStatus'}
         current_checkpoint: {$ref: '#/components/schemas/CheckpointRef'}
         latest_attempt:
           oneOf:
@@ -1558,11 +1720,12 @@ components:
       properties:
         code:
           type: string
-          enum: [INVALID_ARGUMENT, UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, IDEMPOTENCY_CONFLICT, STATE_CONFLICT, OFFSET_CONFLICT, EXPIRED, INTEGRITY_ERROR, QUOTA_EXCEEDED, RANGE_NOT_SATISFIABLE, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, UNAVAILABLE]
+          enum: [INVALID_ARGUMENT, UNAUTHENTICATED, FORBIDDEN, APPROVAL_REQUIRED, NOT_FOUND, IDEMPOTENCY_CONFLICT, STATE_CONFLICT, OFFSET_CONFLICT, EXPIRED, INTEGRITY_ERROR, QUOTA_EXCEEDED, RANGE_NOT_SATISFIABLE, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, UNAVAILABLE]
         message: {type: string, minLength: 1, maxLength: 256}
         request_id: {type: string, minLength: 1, maxLength: 64}
         retryable: {type: boolean}
         retry_after_seconds: {type: integer, minimum: 1, maximum: 3600}
+        guidance: {type: string, enum: [wait, refresh_discovery, request_approval, repair_inputs]}
   responses:
     NotFound:
       description: Unknown or inaccessible resource

@@ -31,11 +31,12 @@ func offer(ctx context.Context, tx pgx.Tx, j Job, a Attempt, now time.Time) (*pb
 		resume = cp.Proto()
 	}
 	return &pb.ClaimWorkResponse{Assignment: &pb.ClaimWorkResponse_Offer{Offer: &pb.WorkOffer{
-		Attempt:          &pb.AttemptRef{JobId: ID("J", j.ID), AttemptId: ID("A", a.ID), FencingToken: uint64(a.Fence)},
-		Job:              spec.Proto(),
-		Offer:            scheduler.Grant(a.Expires, now, scheduler.OfferDuration),
-		SelectedGpuId:    a.GPU,
-		ResumeCheckpoint: resume,
+		Attempt:             &pb.AttemptRef{JobId: ID("J", j.ID), AttemptId: ID("A", a.ID), FencingToken: uint64(a.Fence)},
+		Job:                 spec.Proto(),
+		Offer:               scheduler.Grant(a.Expires, now, scheduler.OfferDuration),
+		SelectedGpuId:       a.GPU,
+		ResumeCheckpoint:    resume,
+		SelectedImageDigest: a.ImageDigest,
 	}}}, nil
 }
 
@@ -45,7 +46,7 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		if err != nil {
 			return err
 		}
-		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointVersion || r.GetWorkspaceVersion() > scheduler.WorkspaceVersion {
+		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointVersion || r.GetWorkspaceVersion() > scheduler.WorkspaceVersion || r.GetContainerVersion() > scheduler.ContainerVersion {
 			return scheduler.Invalid()
 		}
 		if !d.fresh(now) {
@@ -78,6 +79,10 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
 				return nil
 			}
+			if spec.ExecutionProfile != nil && r.GetContainerVersion() != scheduler.ContainerVersion {
+				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
+				return nil
+			}
 			out, err = offer(ctx, tx, j, a, now)
 			return err
 		}
@@ -98,6 +103,8 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		}
 		var chosen *Job
 		var selected *string
+		var selectedRev *string
+		var selectedImage *string
 		for _, j := range candidates {
 			if j.State == "PAUSED" && j.CurrentCheckpoint == nil {
 				continue
@@ -106,7 +113,7 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			if err != nil {
 				return err
 			}
-			gpu, eligible := scheduler.SelectDeviceWithFeatures(spec.Proto(), &caps, r.GetGpuVersion(), r.GetCheckpointVersion(), r.GetWorkspaceVersion(), now.Sub(*d.Heartbeat), "")
+			gpu, imgDigest, eligible := scheduler.SelectAssignment(spec.Proto(), &caps, r.GetGpuVersion(), r.GetCheckpointVersion(), r.GetWorkspaceVersion(), r.GetContainerVersion(), now.Sub(*d.Heartbeat), "")
 			if !eligible {
 				continue
 			}
@@ -136,6 +143,13 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			if gpu != "" {
 				selected = &gpu
 			}
+			if spec.ExecutionProfile != nil {
+				rev := spec.ExecutionProfile.Revision
+				selectedRev = &rev
+			}
+			if imgDigest != "" {
+				selectedImage = &imgDigest
+			}
 			break
 		}
 		if chosen == nil {
@@ -146,8 +160,8 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		if j.Fence >= scheduler.MaxID {
 			return scheduler.Precondition()
 		}
-		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration), GPU: selected, ResumeCheckpoint: j.CurrentCheckpoint}
-		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id,resume_checkpoint) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU, a.ResumeCheckpoint).Scan(&a.ID); err != nil {
+		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration), GPU: selected, ResumeCheckpoint: j.CurrentCheckpoint, ProfileRevision: selectedRev, ImageDigest: selectedImage}
+		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id,resume_checkpoint,profile_revision,image_digest) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU, a.ResumeCheckpoint, a.ProfileRevision, a.ImageDigest).Scan(&a.ID); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, "UPDATE jobs SET latest=$1,fence=$2,state='LEASED',pause_reason=NULL,unavailable_reason=NULL WHERE id=$3", a.ID, a.Fence, j.ID); err != nil {
@@ -210,6 +224,12 @@ func (s *Store) Accept(ctx context.Context, w identity.Worker, r *pb.AcceptAttem
 		if (j.SnapshotID == nil && r.SnapshotId != nil) || (j.SnapshotID != nil && r.GetSnapshotId() != ID("S", *j.SnapshotID)) {
 			return scheduler.Precondition()
 		}
+		if (a.ProfileRevision == nil && r.ProfileRevision != nil) || (a.ProfileRevision != nil && r.GetProfileRevision() != *a.ProfileRevision) {
+			return scheduler.Precondition()
+		}
+		if (a.ImageDigest == nil && r.ImageDigest != nil) || (a.ImageDigest != nil && r.GetImageDigest() != *a.ImageDigest) {
+			return scheduler.Precondition()
+		}
 		if a.State == "RUNNING" {
 			out = &pb.AcceptAttemptResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), Replayed: true, PauseRequested: j.PauseRequested}
 			return nil
@@ -243,7 +263,7 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		if err != nil {
 			return err
 		}
-		if !r.GetConfirmedNeverLaunched() || r.Reason < 1 || r.Reason > 7 {
+		if !r.GetConfirmedNeverLaunched() || r.Reason < 1 || r.Reason > 9 {
 			return scheduler.Invalid()
 		}
 		if r.Detail != nil && !scheduler.ValidDetail(*r.Detail) {
@@ -253,6 +273,9 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 			return scheduler.Invalid()
 		}
 		if r.Reason == pb.DeclineReason_DECLINE_REASON_STAGING_FAILED && j.SnapshotID == nil {
+			return scheduler.Invalid()
+		}
+		if (r.Reason == pb.DeclineReason_DECLINE_REASON_RUNTIME_UNAVAILABLE || r.Reason == pb.DeclineReason_DECLINE_REASON_PROFILE_UNAVAILABLE) && a.ProfileRevision == nil {
 			return scheduler.Invalid()
 		}
 		if a.State == "DECLINED" {
@@ -287,9 +310,9 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 				detail = *r.Detail
 			}
 			unavailable = &detail
-		} else if r.Reason == pb.DeclineReason_DECLINE_REASON_STAGING_FAILED {
+		} else if r.Reason == pb.DeclineReason_DECLINE_REASON_STAGING_FAILED || r.Reason == pb.DeclineReason_DECLINE_REASON_RUNTIME_UNAVAILABLE || r.Reason == pb.DeclineReason_DECLINE_REASON_PROFILE_UNAVAILABLE {
 			stagingFailures++
-			detail := "STAGING_FAILED"
+			detail := r.Reason.String()[len("DECLINE_REASON_"):]
 			if r.Detail != nil {
 				detail = *r.Detail
 			}
@@ -582,6 +605,7 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		// successful inventory runs so a failed upload cannot mark the job SUCCEEDED.
 		var committedArtifactIDs []int64
 		hasInventoryJSON := false
+		hasTestReportJSON := false
 		for _, art := range result.Artifacts {
 			artID, err := scheduler.ParseID(art.ArtifactId, 'R')
 			if err != nil {
@@ -599,12 +623,17 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 			if dbName == "inventory.json" {
 				hasInventoryJSON = true
 			}
+			if dbName == "test-report.json" {
+				hasTestReportJSON = true
+			}
 			committedArtifactIDs = append(committedArtifactIDs, artID)
 		}
 		jobState, attemptState := "SUCCEEDED", "SUCCEEDED"
 		if r.Result.Outcome != pb.ResultOutcome_RESULT_OUTCOME_EXITED || r.Result.GetExitCode() != 0 {
 			jobState, attemptState = scheduler.AfterFailure(spec, j.Used, false), "FAILED"
 		} else if spec.Command == "inventory" && !hasInventoryJSON {
+			return scheduler.Invalid()
+		} else if spec.Command == scheduler.ProfileIDGoTest && !hasTestReportJSON {
 			return scheduler.Invalid()
 		}
 		if len(committedArtifactIDs) > 0 {

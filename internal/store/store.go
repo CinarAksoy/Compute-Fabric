@@ -27,6 +27,9 @@ var checkpointMigration string
 //go:embed 004.sql
 var workspaceMigration string
 
+//go:embed 005.sql
+var containerMigration string
+
 const lockID int64 = 60824101
 
 const (
@@ -160,7 +163,15 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (4)"); err != nil {
 			return err
 		}
+		fallthrough
 	case 4:
+		if _, err = tx.Exec(ctx, containerMigration); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (5)"); err != nil {
+			return err
+		}
+	case 5:
 	default:
 		return errors.New("unsupported schema version")
 	}

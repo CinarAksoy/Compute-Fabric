@@ -87,6 +87,9 @@ func writeJSON(w http.ResponseWriter, code int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 func failure(w http.ResponseWriter, code int, kind, message string) {
+	failureWithGuidance(w, code, kind, message, "")
+}
+func failureWithGuidance(w http.ResponseWriter, code int, kind, message, guidance string) {
 	if code == 401 {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 	}
@@ -98,28 +101,33 @@ func failure(w http.ResponseWriter, code int, kind, message string) {
 	if rid := requestID(w); rid != "" {
 		payload["request_id"] = rid
 	}
+	if guidance != "" {
+		payload["guidance"] = guidance
+	}
 	if code == 503 {
 		payload["retry_after_seconds"] = 1
 	}
 	writeJSON(w, code, payload)
 }
-func invalid(w http.ResponseWriter) { failure(w, 400, "INVALID_ARGUMENT", "Invalid request fields.") }
+func invalid(w http.ResponseWriter) {
+	failureWithGuidance(w, 400, "INVALID_ARGUMENT", "Invalid request fields.", "repair_inputs")
+}
 func handleError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrExpired):
-		failure(w, 410, "EXPIRED", "Resource has expired.")
+		failureWithGuidance(w, 410, "EXPIRED", "Resource has expired.", "repair_inputs")
 		return
 	case errors.Is(err, store.ErrQuotaExceeded):
-		failure(w, 507, "QUOTA_EXCEEDED", "Storage quota exceeded.")
+		failureWithGuidance(w, 507, "QUOTA_EXCEEDED", "Storage quota exceeded.", "repair_inputs")
 		return
 	case errors.Is(err, store.ErrOffsetConflict):
 		failure(w, 409, "OFFSET_CONFLICT", "Upload offset does not match or overlaps with conflicting bytes.")
 		return
 	case errors.Is(err, store.ErrIntegrity):
-		failure(w, 422, "INTEGRITY_ERROR", "Uploaded content failed integrity verification.")
+		failureWithGuidance(w, 422, "INTEGRITY_ERROR", "Uploaded content failed integrity verification.", "repair_inputs")
 		return
 	case errors.Is(err, store.ErrStorageUnavailable):
-		failure(w, 503, "UNAVAILABLE", "Artifact storage is temporarily unavailable.")
+		failureWithGuidance(w, 503, "UNAVAILABLE", "Artifact storage is temporarily unavailable.", "wait")
 		return
 	}
 	switch status.Code(err) {
@@ -128,7 +136,7 @@ func handleError(w http.ResponseWriter, err error) {
 	case codes.Unauthenticated:
 		failure(w, 401, "UNAUTHENTICATED", "Valid credentials required.")
 	case codes.PermissionDenied:
-		failure(w, 403, "FORBIDDEN", "Required scope is missing.")
+		failureWithGuidance(w, 403, "FORBIDDEN", "Required scope is missing.", "request_approval")
 	case codes.NotFound:
 		failure(w, 404, "NOT_FOUND", "Resource not found.")
 	case codes.AlreadyExists:
@@ -136,7 +144,7 @@ func handleError(w http.ResponseWriter, err error) {
 	case codes.FailedPrecondition:
 		failure(w, 409, "STATE_CONFLICT", "Resource cannot perform the requested transition in its current state.")
 	default:
-		failure(w, 503, "UNAVAILABLE", "Controller temporarily unavailable.")
+		failureWithGuidance(w, 503, "UNAVAILABLE", "Controller temporarily unavailable.", "wait")
 	}
 }
 func bearer(r *http.Request) string {
@@ -322,8 +330,8 @@ func integer64(v any, lo, hi int64) (int64, bool) {
 
 func normalize(m map[string]any) (scheduler.Spec, error) {
 	s := scheduler.Spec{Command: "sum", Workspace: "demo", Arguments: []string{}, Requirements: scheduler.Requirements{OS: "ANY", Arch: "ANY"}, Retry: scheduler.Retry{Max: 1}}
-	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy", "checkpoint_policy", "snapshot"}) ||
-		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo" && m["command_id"] != "batch" && m["command_id"] != "inventory") || m["workspace_id"] != "demo" {
+	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy", "checkpoint_policy", "snapshot", "execution_profile"}) ||
+		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo" && m["command_id"] != "batch" && m["command_id"] != "inventory" && m["command_id"] != scheduler.ProfileIDGoTest) || m["workspace_id"] != "demo" {
 		return s, scheduler.Invalid()
 	}
 	s.Command = m["command_id"].(string)
@@ -332,7 +340,7 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 	switch s.Command {
 	case "batch":
 		expectedArgs = 1
-	case "inventory":
+	case "inventory", scheduler.ProfileIDGoTest:
 		expectedArgs = 0
 	}
 	if !ok || len(a) != expectedArgs {
@@ -420,7 +428,7 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 	}
 	if raw, exists := m["snapshot"]; exists {
 		sn, ok := raw.(map[string]any)
-		if s.Command != "inventory" || !ok || !fields(sn, []string{"snapshot_id", "manifest_digest"}, nil) {
+		if (s.Command != "inventory" && s.Command != scheduler.ProfileIDGoTest) || !ok || !fields(sn, []string{"snapshot_id", "manifest_digest"}, nil) {
 			return s, scheduler.Invalid()
 		}
 		sid, ok1 := sn["snapshot_id"].(string)
@@ -432,7 +440,32 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 			return s, scheduler.Invalid()
 		}
 		s.Snapshot = &scheduler.SnapshotRef{SnapshotID: sid, ManifestDigest: digest}
-	} else if s.Command == "inventory" {
+	} else if s.Command == "inventory" || s.Command == scheduler.ProfileIDGoTest {
+		return s, scheduler.Invalid()
+	}
+	if raw, exists := m["execution_profile"]; exists {
+		ep, ok := raw.(map[string]any)
+		if s.Command != scheduler.ProfileIDGoTest || !ok || !fields(ep, []string{"profile_id", "version", "revision", "target_os", "target_arch"}, nil) {
+			return s, scheduler.Invalid()
+		}
+		pid, ok1 := ep["profile_id"].(string)
+		ver, ok2 := integer(ep["version"], scheduler.ProfileVersionGoTest, scheduler.ProfileVersionGoTest)
+		rev, ok3 := ep["revision"].(string)
+		tos, ok4 := ep["target_os"].(string)
+		tarch, ok5 := ep["target_arch"].(string)
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 ||
+			pid != scheduler.ProfileIDGoTest || !scheduler.ValidSHA256(rev) ||
+			tos != "LINUX" || (tarch != "AMD64" && tarch != "ARM64") {
+			return s, scheduler.Invalid()
+		}
+		s.ExecutionProfile = &scheduler.ExecutionProfileRef{
+			ProfileID:  pid,
+			Version:    ver,
+			Revision:   rev,
+			TargetOS:   tos,
+			TargetArch: tarch,
+		}
+	} else if s.Command == scheduler.ProfileIDGoTest {
 		return s, scheduler.Invalid()
 	}
 	s.Timeout, valid = integer(m["timeout_seconds"], 1, 300)
@@ -476,6 +509,10 @@ func (h HTTP) submit(w http.ResponseWriter, r *http.Request) {
 	spec, err := normalize(m)
 	if err != nil {
 		invalid(w)
+		return
+	}
+	if spec.ExecutionProfile != nil && !c.AllowsProfile(spec.ExecutionProfile.ProfileID) {
+		failureWithGuidance(w, 403, "APPROVAL_REQUIRED", "Additional owner approval is required for execution profile "+spec.ExecutionProfile.ProfileID+".", "request_approval")
 		return
 	}
 	canonical, err := json.Marshal(spec)

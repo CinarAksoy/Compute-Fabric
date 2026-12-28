@@ -617,7 +617,7 @@ func TestOracleStep7RemoteInventory(t *testing.T) {
 	require(t, reflect.DeepEqual(rep.Files, prep.Manifest.Files), "remote inventory disagrees with local selection")
 
 	// Also verify incremental snapshot reuse on Oracle!
-	edited := []byte("package main\nfunc main() { println(\"remote incremental edit\") }\n")
+	edited := []byte("package main\nfunc main() { println(\"remote incremental edit " + keySuffix + "\") }\n")
 	must(t, os.WriteFile(filepath.Join(fixtureDir, "main.go"), edited, 0600))
 	must(t, os.Remove(filepath.Join(fixtureDir, "empty.txt")))
 	prep2, err := ac.PrepareSnapshot(ctx, workspace.PrepareOptions{Root: fixtureDir})

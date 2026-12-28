@@ -55,11 +55,19 @@ const DefaultMaxArtifactBytes uint64 = 16 << 20
 const MaxWorkerChunkBytes uint32 = 32768
 const MaxStagingFailures = 3
 
+const ContainerVersion uint32 = 1
+const ProfileIDGoTest = "go-test"
+const ProfileVersionGoTest uint32 = 1
+
 var gpuIDPattern = regexp.MustCompile(`^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var imageDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+var runtimeNamePattern = regexp.MustCompile(`^[A-Z0-9_]{2,32}$`)
 
-func ValidGPUId(id string) bool  { return gpuIDPattern.MatchString(id) }
-func ValidSHA256(id string) bool { return sha256Pattern.MatchString(id) }
+func ValidGPUId(id string) bool       { return gpuIDPattern.MatchString(id) }
+func ValidSHA256(id string) bool      { return sha256Pattern.MatchString(id) }
+func ValidImageDigest(id string) bool { return imageDigestPattern.MatchString(id) }
+func ValidRuntimeName(s string) bool  { return runtimeNamePattern.MatchString(s) }
 
 type CheckpointPolicy struct {
 	Version        uint32 `json:"version"`
@@ -72,20 +80,29 @@ type SnapshotRef struct {
 	ManifestDigest string `json:"manifest_digest"`
 }
 
+type ExecutionProfileRef struct {
+	ProfileID  string `json:"profile_id"`
+	Version    uint32 `json:"version"`
+	Revision   string `json:"revision"`
+	TargetOS   string `json:"target_os"`
+	TargetArch string `json:"target_arch"`
+}
+
 type Retry struct {
 	Max     uint32 `json:"max_execution_attempts"`
 	Failure bool   `json:"retry_on_failure"`
 	Loss    bool   `json:"retry_on_loss"`
 }
 type Spec struct {
-	Command      string            `json:"command_id"`
-	Arguments    []string          `json:"arguments"`
-	Workspace    string            `json:"workspace_id"`
-	Requirements Requirements      `json:"requirements"`
-	Timeout      uint32            `json:"timeout_seconds"`
-	Retry        Retry             `json:"retry_policy"`
-	Checkpoint   *CheckpointPolicy `json:"checkpoint_policy,omitempty"`
-	Snapshot     *SnapshotRef      `json:"snapshot,omitempty"`
+	Command          string               `json:"command_id"`
+	Arguments        []string             `json:"arguments"`
+	Workspace        string               `json:"workspace_id"`
+	Requirements     Requirements         `json:"requirements"`
+	Timeout          uint32               `json:"timeout_seconds"`
+	Retry            Retry                `json:"retry_policy"`
+	Checkpoint       *CheckpointPolicy    `json:"checkpoint_policy,omitempty"`
+	Snapshot         *SnapshotRef         `json:"snapshot,omitempty"`
+	ExecutionProfile *ExecutionProfileRef `json:"execution_profile,omitempty"`
 }
 
 func ParseSpec(data []byte) (Spec, error) {
@@ -120,6 +137,16 @@ func (s Spec) Proto() *pb.JobSpec {
 	if s.Snapshot != nil {
 		job.Snapshot = &pb.SnapshotRef{SnapshotId: s.Snapshot.SnapshotID, ManifestDigest: s.Snapshot.ManifestDigest}
 	}
+	if s.ExecutionProfile != nil {
+		ep := s.ExecutionProfile
+		job.ExecutionProfile = &pb.ExecutionProfileRef{
+			ProfileId:  ep.ProfileID,
+			Version:    ep.Version,
+			Revision:   ep.Revision,
+			TargetOs:   pb.OperatingSystem(pb.OperatingSystem_value["OPERATING_SYSTEM_"+ep.TargetOS]),
+			TargetArch: pb.Architecture(pb.Architecture_value["ARCHITECTURE_"+ep.TargetArch]),
+		}
+	}
 	return job
 }
 
@@ -143,41 +170,75 @@ func MatchesResources(job *pb.JobSpec, c *pb.Capabilities) bool {
 // SelectDevice returns one stable GPU UUID for a GPU job, or an empty ID for
 // CPU work. Age is the elapsed time since the capability heartbeat committed.
 func SelectDevice(job *pb.JobSpec, c *pb.Capabilities, gpuVersion uint32, age time.Duration, selected string) (string, bool) {
-	return SelectDeviceWithFeatures(job, c, gpuVersion, c.GetCheckpoint().GetVersion(), c.GetWorkspace().GetVersion(), age, selected)
+	gpu, _, ok := SelectAssignment(job, c, gpuVersion, c.GetCheckpoint().GetVersion(), c.GetWorkspace().GetVersion(), c.GetContainer().GetVersion(), age, selected)
+	return gpu, ok
 }
 
 // SelectDeviceWithCheckpoint enforces GPU and cooperative checkpoint
 // version compatibility so legacy Workers never receive checkpoint assignments.
 func SelectDeviceWithCheckpoint(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, checkpointVersion uint32, age time.Duration, selected string) (string, bool) {
-	return SelectDeviceWithFeatures(job, c, gpuVersion, checkpointVersion, c.GetWorkspace().GetVersion(), age, selected)
+	gpu, _, ok := SelectAssignment(job, c, gpuVersion, checkpointVersion, c.GetWorkspace().GetVersion(), c.GetContainer().GetVersion(), age, selected)
+	return gpu, ok
 }
 
 // SelectDeviceWithFeatures enforces GPU, checkpoint, and workspace version
 // compatibility so legacy Workers never receive unsupported assignments.
 func SelectDeviceWithFeatures(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, checkpointVersion, workspaceVersion uint32, age time.Duration, selected string) (string, bool) {
+	gpu, _, ok := SelectAssignment(job, c, gpuVersion, checkpointVersion, workspaceVersion, c.GetContainer().GetVersion(), age, selected)
+	return gpu, ok
+}
+
+// SelectAssignment enforces GPU, checkpoint, workspace, and container profile
+// version compatibility, returning selected GPU ID (for gpu_demo) or selected
+// pinned image digest (for go-test).
+func SelectAssignment(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, checkpointVersion, workspaceVersion, containerVersion uint32, age time.Duration, selected string) (gpuID string, imageDigest string, ok bool) {
 	if !MatchesResources(job, c) {
-		return "", false
+		return "", "", false
 	}
 	r := job.Requirements.Gpu
 	if job.CommandId == "sum" {
-		return "", r == nil && job.CheckpointPolicy == nil && job.Snapshot == nil && selected == ""
+		return "", "", r == nil && job.CheckpointPolicy == nil && job.Snapshot == nil && job.ExecutionProfile == nil && selected == ""
 	}
 	if job.CommandId == "batch" {
 		cp := job.CheckpointPolicy
 		cc := c.GetCheckpoint()
-		return "", r == nil && job.Snapshot == nil && selected == "" && cp != nil &&
+		return "", "", r == nil && job.Snapshot == nil && job.ExecutionProfile == nil && selected == "" && cp != nil &&
 			cp.Version == CheckpointVersion && cp.FormatVersion == CheckpointFormatVersion && cp.RuntimeVersion == CheckpointRuntimeVersion &&
 			checkpointVersion == CheckpointVersion && cc != nil &&
 			cc.Version == CheckpointVersion && cc.FormatVersion == cp.FormatVersion && cc.RuntimeVersion == cp.RuntimeVersion
 	}
 	if job.CommandId == "inventory" {
 		wc := c.GetWorkspace()
-		return "", r == nil && job.CheckpointPolicy == nil && selected == "" && job.Snapshot != nil &&
+		return "", "", r == nil && job.CheckpointPolicy == nil && job.ExecutionProfile == nil && selected == "" && job.Snapshot != nil &&
 			workspaceVersion == WorkspaceVersion && wc != nil &&
 			wc.Version == WorkspaceVersion && wc.MaxSnapshotBytes > 0 && wc.MaxArtifactBytes > 0
 	}
-	if job.CommandId != "gpu_demo" || job.CheckpointPolicy != nil || job.Snapshot != nil || r == nil || r.Version != GPUVersion || r.Runtime != GPURuntime || r.MinVramMib < MinGPUVRAM || r.MinVramMib > MaxMemoryMiB || gpuVersion != GPUVersion || c.GetGpu().GetVersion() != GPUVersion || age < 0 || c.Os != pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS || c.Architecture != pb.Architecture_ARCHITECTURE_AMD64 {
-		return "", false
+	if job.CommandId == ProfileIDGoTest {
+		wc := c.GetWorkspace()
+		cc := c.GetContainer()
+		ep := job.GetExecutionProfile()
+		if r != nil || job.CheckpointPolicy != nil || selected != "" || job.Snapshot == nil || ep == nil ||
+			workspaceVersion != WorkspaceVersion || wc == nil || wc.Version != WorkspaceVersion || wc.MaxSnapshotBytes == 0 || wc.MaxArtifactBytes == 0 ||
+			containerVersion != ContainerVersion || cc == nil || cc.Version != ContainerVersion {
+			return "", "", false
+		}
+		for _, prof := range cc.Profiles {
+			if prof == nil {
+				continue
+			}
+			if prof.ProfileId == ep.ProfileId && prof.Version == ep.Version && prof.Revision == ep.Revision &&
+				prof.TargetOs == ep.TargetOs && prof.TargetArch == ep.TargetArch &&
+				job.Requirements.LogicalCpuCores <= prof.MaxCpuCores &&
+				job.Requirements.MemoryMib <= prof.MaxMemoryMib &&
+				job.TimeoutSeconds <= prof.MaxTimeoutSeconds &&
+				ValidImageDigest(prof.ImageDigest) {
+				return "", prof.ImageDigest, true
+			}
+		}
+		return "", "", false
+	}
+	if job.CommandId != "gpu_demo" || job.CheckpointPolicy != nil || job.Snapshot != nil || job.ExecutionProfile != nil || r == nil || r.Version != GPUVersion || r.Runtime != GPURuntime || r.MinVramMib < MinGPUVRAM || r.MinVramMib > MaxMemoryMiB || gpuVersion != GPUVersion || c.GetGpu().GetVersion() != GPUVersion || age < 0 || c.Os != pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS || c.Architecture != pb.Architecture_ARCHITECTURE_AMD64 {
+		return "", "", false
 	}
 	chosen := ""
 	for _, gpu := range c.Gpu.Devices {
@@ -188,7 +249,7 @@ func SelectDeviceWithFeatures(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, c
 			chosen = gpu.Id
 		}
 	}
-	return chosen, chosen != ""
+	return chosen, "", chosen != ""
 }
 
 func validGPU(g *pb.GpuDevice) bool {
@@ -240,13 +301,13 @@ func Unauthenticated() error {
 func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 	c := r.GetCapabilities()
 	if c == nil || c.Os < 1 || c.Os > 2 || c.Architecture < 1 || c.Architecture > 2 ||
-		c.LogicalCpuCores > 64 || c.MemoryMib > 1048576 || len(c.SupportedCommands) > 4 ||
+		c.LogicalCpuCores > 64 || c.MemoryMib > 1048576 || len(c.SupportedCommands) > 5 ||
 		r.Availability < 1 || r.Availability > 3 {
 		return Invalid()
 	}
 	commands := map[string]bool{}
 	for _, p := range c.SupportedCommands {
-		if p == nil || (p.CommandId != "sum" && p.CommandId != "gpu_demo" && p.CommandId != "batch" && p.CommandId != "inventory") || p.WorkspaceId != "demo" || commands[p.CommandId] {
+		if p == nil || (p.CommandId != "sum" && p.CommandId != "gpu_demo" && p.CommandId != "batch" && p.CommandId != "inventory" && p.CommandId != ProfileIDGoTest) || p.WorkspaceId != "demo" || commands[p.CommandId] {
 			return Invalid()
 		}
 		commands[p.CommandId] = true
@@ -260,11 +321,45 @@ func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 	if c.Checkpoint != nil && (c.Checkpoint.Version != CheckpointVersion || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
 		return Invalid()
 	}
-	if commands["inventory"] && (c.Workspace == nil || c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxArtifactBytes == 0) {
+	if (commands["inventory"] || commands[ProfileIDGoTest]) && (c.Workspace == nil || c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxArtifactBytes == 0) {
 		return Invalid()
 	}
 	if c.Workspace != nil && (c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxSnapshotBytes > 1073741824 || c.Workspace.MaxArtifactBytes == 0 || c.Workspace.MaxArtifactBytes > 268435456) {
 		return Invalid()
+	}
+	if commands[ProfileIDGoTest] && (c.Container == nil || c.Container.Version != ContainerVersion || len(c.Container.Profiles) == 0) {
+		return Invalid()
+	}
+	if c.Container != nil {
+		if c.Container.Version != ContainerVersion || !ValidRuntimeName(c.Container.Runtime) || len(c.Container.Profiles) > 8 {
+			return Invalid()
+		}
+		seenProf := map[string]bool{}
+		hasGoTest := false
+		for _, prof := range c.Container.Profiles {
+			if prof == nil || prof.ProfileId != ProfileIDGoTest || prof.Version != ProfileVersionGoTest ||
+				!ValidSHA256(prof.Revision) || prof.TargetOs != pb.OperatingSystem_OPERATING_SYSTEM_LINUX ||
+				(prof.TargetArch != pb.Architecture_ARCHITECTURE_AMD64 && prof.TargetArch != pb.Architecture_ARCHITECTURE_ARM64) ||
+				!ValidImageDigest(prof.ImageDigest) ||
+				prof.MaxCpuCores < 1 || prof.MaxCpuCores > 64 ||
+				prof.MaxMemoryMib < 256 || prof.MaxMemoryMib > MaxMemoryMiB ||
+				prof.MaxTimeoutSeconds < 1 || prof.MaxTimeoutSeconds > 300 ||
+				prof.MaxPids < 16 || prof.MaxPids > 4096 ||
+				prof.MaxTmpMib < 16 || prof.MaxTmpMib > 4096 {
+				return Invalid()
+			}
+			key := fmt.Sprintf("%s:%d:%s:%d:%d", prof.ProfileId, prof.Version, prof.Revision, prof.TargetOs, prof.TargetArch)
+			if seenProf[key] {
+				return Invalid()
+			}
+			seenProf[key] = true
+			if prof.ProfileId == ProfileIDGoTest {
+				hasGoTest = true
+			}
+		}
+		if commands[ProfileIDGoTest] && !hasGoTest {
+			return Invalid()
+		}
 	}
 	if c.Gpu != nil {
 		if c.Gpu.Version != GPUVersion || len(c.Gpu.Devices) > 16 {

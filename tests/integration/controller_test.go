@@ -129,12 +129,14 @@ func newHarness(t *testing.T) *harness {
 	must(t, os.MkdirAll(artDir, 0700))
 	roots := makePKI(t, dir)
 	callers := []map[string]any{
-		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest(token)), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read"}},
-		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("rotated")), "scopes": []string{"jobs:read", "jobs:submit", "jobs:control", "workspaces:write", "workspaces:read", "artifacts:read"}},
-		{"owner": "owner", "subject": "other", "sha256": hex.EncodeToString(store.Digest("foreign")), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "workspaces:write", "workspaces:read", "artifacts:read"}},
-		{"owner": "other", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("other-owner")), "scopes": []string{"jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest(token)), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read", "profiles:run"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("rotated")), "scopes": []string{"jobs:read", "jobs:submit", "jobs:control", "workspaces:write", "workspaces:read", "artifacts:read", "profiles:run"}},
+		{"owner": "owner", "subject": "other", "sha256": hex.EncodeToString(store.Digest("foreign")), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "workspaces:write", "workspaces:read", "artifacts:read", "profiles:run"}},
+		{"owner": "other", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("other-owner")), "scopes": []string{"jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read", "profiles:run"}},
 		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("limited")), "scopes": []string{"devices:read"}},
 		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("no-control")), "scopes": []string{"jobs:submit", "jobs:read", "devices:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("no-profiles")), "scopes": []string{"jobs:submit", "jobs:read", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("restricted-profile")), "scopes": []string{"jobs:submit", "jobs:read", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read", "profiles:run"}, "allowed_profiles": []string{"other-profile"}},
 		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("ws-write-only")), "scopes": []string{"workspaces:write"}},
 		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("ws-read-only")), "scopes": []string{"workspaces:read"}},
 		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("art-read-only")), "scopes": []string{"artifacts:read"}},

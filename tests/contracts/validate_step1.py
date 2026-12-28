@@ -233,6 +233,41 @@ def validate_shared_examples(document, pool, examples):
         raise ValueError("Worked HTTP and protobuf inventory snapshot/artifact examples disagree")
     print("Workspace snapshot, capability, version, manifest, blob transfer, and artifact examples agree")
 
+    gt = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["goTestCompleted"]["value"]
+    gt_device = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["goTest"]["value"]["devices"][0]
+    gt_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.job.command_id == "go-test")
+    gt_accept = next(r for r in examples["AcceptAttemptRequest"] if r.HasField("profile_revision"))
+    gt_report = next(r for r in examples["ReportResultRequest"] if r.attempt == gt_offer.attempt)
+    gt_caps = next(r.capabilities.container for r in examples["HeartbeatRequest"] if r.capabilities.HasField("container"))
+    gt_claim = next(r for r in examples["ClaimWorkRequest"] if r.container_version == 1)
+    gt_spec = MessageToDict(gt_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    gt_spec["requirements"]["os"] = gt_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
+    gt_spec["requirements"]["architecture"] = gt_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
+    gt_spec["execution_profile"]["target_os"] = gt_spec["execution_profile"]["target_os"].removeprefix("OPERATING_SYSTEM_")
+    gt_spec["execution_profile"]["target_arch"] = gt_spec["execution_profile"]["target_arch"].removeprefix("ARCHITECTURE_")
+    gt_caps_dict = MessageToDict(gt_caps, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    for prof in gt_caps_dict["profiles"]:
+        prof["target_os"] = prof["target_os"].removeprefix("OPERATING_SYSTEM_")
+        prof["target_arch"] = prof["target_arch"].removeprefix("ARCHITECTURE_")
+    if gt_spec != gt["spec"] or gt_caps_dict != gt_device["capabilities"]["container"]:
+        raise ValueError("Container go-test normalized request or capability examples disagree")
+    if not (
+        gt_claim.container_version == 1 == gt_caps.version
+        and gt_claim.workspace_version == 1
+        and gt_offer.attempt == gt_accept.attempt == gt_report.attempt
+        and gt_accept.snapshot_id == gt_offer.job.snapshot.snapshot_id
+        and gt_accept.profile_revision == gt_offer.job.execution_profile.revision == gt_caps.profiles[0].revision
+        and gt_accept.image_digest == gt_offer.selected_image_digest == gt_caps.profiles[0].image_digest
+        and gt["job_id"] == gt_offer.attempt.job_id
+        and gt["latest_attempt"]["attempt_id"] == gt_offer.attempt.attempt_id
+        and gt["latest_attempt"]["profile_revision"] == gt_accept.profile_revision
+        and gt["latest_attempt"]["image_digest"] == gt_accept.image_digest
+        and len(gt_report.result.artifacts) == 1
+        and gt_report.result.artifacts[0].name == "test-report.json"
+    ):
+        raise ValueError("Worked HTTP and protobuf go-test container examples disagree")
+    print("Container profile capability, version, target, revision, image digest, and test report examples agree")
+
 
 def validate_enrollment_example(document):
     enrollment = document["paths"]["/v1/enrollments"]["post"]

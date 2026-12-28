@@ -524,13 +524,14 @@ func TestWorkspaceUpgradeFromSchema3(t *testing.T) {
 
 	h.stop()
 	h.exec(`
+		ALTER TABLE attempts DROP COLUMN profile_revision, DROP COLUMN image_digest;
 		ALTER TABLE jobs DROP COLUMN snapshot_id, DROP COLUMN staging_failures, DROP COLUMN failure_detail;
 		DROP TABLE audit_events, artifact_uploads, artifacts, upload_session_blobs, upload_sessions, snapshot_blobs, snapshots, blobs;
 		DROP SEQUENCE artifact_upload_ids, artifact_ids, snapshot_ids, upload_session_ids;
-		DELETE FROM fabric_schema WHERE version = 4;
+		DELETE FROM fabric_schema WHERE version >= 4;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 4)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 5)
 	equal(t, h.job(cpuID), beforeCPU)
 	equal(t, h.job(batchID), beforeBatch)
 	code, out, _ := h.request(http.MethodPost, "/v1/jobs", token, "v3-cpu", sum)

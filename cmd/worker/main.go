@@ -127,6 +127,53 @@ func run(args []string) error {
 		if inventoryExecutable != "" && !filepath.IsAbs(inventoryExecutable) {
 			return errors.New("FABRIC_INVENTORY_EXECUTABLE must be an absolute path")
 		}
+		var containerRunner *execution.ContainerRunner
+		if goTestImg := strings.TrimSpace(os.Getenv("FABRIC_GOTEST_IMAGE")); goTestImg != "" {
+			watchdogExe := strings.TrimSpace(os.Getenv("FABRIC_WATCHDOG_EXECUTABLE"))
+			if !filepath.IsAbs(watchdogExe) {
+				return errors.New("FABRIC_WATCHDOG_EXECUTABLE must be an absolute path when FABRIC_GOTEST_IMAGE is set")
+			}
+			prof, perr := execution.DefaultGoTestProfile(goTestImg, "")
+			if perr != nil {
+				return fmt.Errorf("invalid FABRIC_GOTEST_IMAGE: %w", perr)
+			}
+			parseOptUint32 := func(env string, target *uint32) error {
+				raw := strings.TrimSpace(os.Getenv(env))
+				if raw == "" {
+					return nil
+				}
+				v, err := strconv.ParseUint(raw, 10, 32)
+				if err != nil || v == 0 {
+					return fmt.Errorf("invalid %s", env)
+				}
+				*target = uint32(v)
+				return nil
+			}
+			for _, item := range []struct {
+				name string
+				dst  *uint32
+			}{
+				{"FABRIC_GOTEST_MAX_CPU", &prof.MaxCPUCores},
+				{"FABRIC_GOTEST_MAX_MEMORY_MIB", &prof.MaxMemoryMiB},
+				{"FABRIC_GOTEST_MAX_PIDS", &prof.MaxPIDs},
+				{"FABRIC_GOTEST_TMP_MIB", &prof.TmpMiB},
+				{"FABRIC_GOTEST_CACHE_MIB", &prof.CacheMiB},
+				{"FABRIC_GOTEST_MAX_TIMEOUT", &prof.MaxTimeoutSeconds},
+			} {
+				if err := parseOptUint32(item.name, item.dst); err != nil {
+					return err
+				}
+			}
+			if err := prof.Validate(); err != nil {
+				return fmt.Errorf("invalid go-test profile limits: %w", err)
+			}
+			containerRunner = &execution.ContainerRunner{
+				State:          dir,
+				DockerBinary:   strings.TrimSpace(os.Getenv("FABRIC_DOCKER_BIN")),
+				WatchdogBinary: watchdogExe,
+				Profiles:       []execution.ContainerProfile{prof},
+			}
+		}
 		identity, pair, err := client.LoadIdentity(dir, h.Roots)
 		if err != nil {
 			return err
@@ -147,7 +194,10 @@ func run(args []string) error {
 		if err = os.Remove(filepath.Join(dir, "stop")); err != nil && !os.IsNotExist(err) {
 			return errors.New("cannot clear owner stop")
 		}
-		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable, BatchExecutable: batchExecutable, InventoryExecutable: inventoryExecutable}
+		if containerRunner != nil {
+			containerRunner.DeviceID = identity.Device
+		}
+		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable, BatchExecutable: batchExecutable, InventoryExecutable: inventoryExecutable, Container: containerRunner}
 		return w.Run(ctx)
 	default:
 		return errors.New("unknown Worker command")

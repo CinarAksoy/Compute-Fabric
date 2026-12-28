@@ -1,6 +1,6 @@
-# Programmatic Agent Client Guide (Step 7)
+# Programmatic Agent Client Guide (Steps 7–8)
 
-The `internal/client.AgentClient` package exposes typed, context-aware operations for preparing immutable project snapshots, uploading only missing authorized blobs with resumption across restarts, submitting snapshot-backed jobs, and streaming verified output artifacts. No interactive CLI actions are required after initial credential provisioning; the future MCP server (Step 9) can call these exact same operations.
+The `internal/client.AgentClient` package exposes typed, context-aware operations for discovering container execution profiles, preparing immutable project snapshots, uploading only missing authorized blobs with resumption across restarts, submitting snapshot-backed `inventory` and isolated `go-test` jobs, and streaming verified output artifacts and structured Go test reports. No interactive CLI actions are required after initial credential provisioning; the Step 9 MCP server can call these exact same operations.
 
 ## Required Scopes
 
@@ -11,9 +11,10 @@ Permissions are separated from job submission and checked on every request, incl
 | `workspaces:write` | `BeginOrResumeUpload`, `GetUploadSession`, `UploadBlobChunk`, `UploadSnapshotBlobs`, `CancelUploadSession`, `CommitSnapshot` |
 | `workspaces:read` | `GetSnapshot` |
 | `jobs:submit` | `SubmitJob` (snapshot must belong to the same `(owner, subject)` and be unexpired) |
-| `jobs:read` | `GetJob` |
-| `devices:read` | `ListDevices` |
-| `artifacts:read` | `ListArtifacts`, `GetArtifact`, `ReadArtifactRange`, `DownloadArtifact` |
+| `profiles:run` | `SubmitGoTest` / `SubmitJob` with `execution_profile` (optional per-caller `allowed_profiles` allowlist; missing approval returns `403 APPROVAL_REQUIRED` with `guidance: "request_approval"`) |
+| `jobs:read` | `GetJob` (includes `scheduling_status` for queued profile jobs and `profile_revision` / `image_digest` on attempts) |
+| `devices:read` | `ListDevices`, `ListDeviceInfos`, `DiscoverProfile` |
+| `artifacts:read` | `ListArtifacts`, `GetArtifact`, `ReadArtifactRange`, `DownloadArtifact`, `FetchTestReport` |
 
 Foreign subjects receive `404 NOT_FOUND` on unknown or inaccessible sessions, snapshots, jobs, and artifacts. Blob deduplication is strictly partitioned by `(owner, subject)` using random opaque on-disk storage keys, so one subject can never infer whether another subject uploaded a file.
 
@@ -167,3 +168,99 @@ Both PostgreSQL and the Controller artifact volume (`FABRIC_ARTIFACT_DIR`) must 
 1. Quiesce or pause new uploads, then dump PostgreSQL (`pg_dump -U postgres -Fc fabric > backups/fabric.dump`) and archive the artifact volume (`tar -czf backups/artifacts.tar.gz -C /artifacts .`).
 2. Restore the PostgreSQL dump into an isolated database (`pg_restore --exit-on-error`) and extract `artifacts.tar.gz` into an isolated directory owned by container UID `10001:10001`.
 3. Run `controller verify-storage` pointing `FABRIC_DATABASE_URL` and `FABRIC_ARTIFACT_DIR` at the isolated copies. The command verifies that every live row in `blobs` exists on disk with matching byte length and SHA-256 digest and reports verified blob, snapshot, and artifact counts.
+
+## Isolated Go Test Workflow & Step 9 MCP Handoff (Step 8)
+
+### Reproducible Go Test-Fix-Rerun Example
+
+```go
+func RunRemoteGoTests(ctx context.Context, ac *client.AgentClient, projectRoot, keySuffix string) (*gotest.Report, error) {
+	// 1. Discover an active, fresh Worker advertising go-test (LINUX/AMD64) separately from host OS.
+	_, prof, err := ac.DiscoverProfile(ctx, "go-test", "LINUX", "AMD64")
+	if err != nil {
+		return nil, err
+	}
+	if prof == nil {
+		return nil, fmt.Errorf("no online Worker advertises go-test (refresh discovery or wait)")
+	}
+
+	// 2. Capture, upload missing blobs, and commit immutable snapshot.
+	prep, err := ac.PrepareSnapshot(ctx, workspace.PrepareOptions{Root: projectRoot})
+	if err != nil {
+		return nil, err
+	}
+	sess, err := ac.BeginOrResumeUpload(ctx, "gotest-u-"+keySuffix, prep)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ac.UploadSnapshotBlobs(ctx, sess, prep, client.UploadOptions{}); err != nil {
+		return nil, err
+	}
+	snap, err := ac.CommitSnapshot(ctx, sess.SessionID, prep.ManifestDigest)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. Submit go-test bound to (snapshot_id, manifest_digest, profile_revision, target).
+	sub, err := ac.SubmitGoTest(ctx, "gotest-j-"+keySuffix, client.GoTestRequest{
+		SnapshotID:     snap.SnapshotID,
+		ManifestDigest: snap.ManifestDigest,
+		Profile:        *prof,
+	})
+	if err != nil {
+		return nil, err // Check *client.APIError: 403 APPROVAL_REQUIRED -> request_approval, 410 EXPIRED -> repair_inputs
+	}
+
+	// 4. Poll until terminal (inspecting job.SchedulingStatus while QUEUED).
+	for {
+		job, err := ac.GetJob(ctx, sub.JobID)
+		if err != nil {
+			return nil, err
+		}
+		if job.State == "SUCCEEDED" || job.State == "FAILED" || job.State == "LOST" {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+
+	// 5. Retrieve structured test-report.json (published for both passing and failing runs).
+	report, _, err := ac.FetchTestReport(ctx, sub.JobID, "")
+	return report, err
+}
+```
+
+Reproducible programmatic acceptance tests are in [tests/e2e/step8_windows_test.go](../tests/e2e/step8_windows_test.go) (`TestAgentTestFixRerun` and `TestOracleStep8RemoteAgentWorkflow`).
+
+### Error and Scheduling Guidance Contract
+
+| Condition | HTTP / Field | Code | `guidance` / `action` | Client / MCP behavior |
+| --- | --- | --- | --- | --- |
+| Missing `profiles:run` or disallowed profile | `403` error | `APPROVAL_REQUIRED` | `request_approval` | Pause and ask the owner to approve the profile for this agent identity. |
+| Expired snapshot or artifact | `410` error | `EXPIRED` | `repair_inputs` | Prepare and commit a fresh snapshot with a new idempotency key. |
+| Invalid override (image, shell, mount, env) | `400` error | `INVALID_ARGUMENT` | `repair_inputs` | Drop disallowed fields; use only discovered `execution_profile` settings. |
+| No container-capable Worker online | `Job.scheduling_status` | `RUNTIME_UNAVAILABLE` | `wait` or `refresh_discovery` | Wait for Worker availability or refresh `ListDeviceInfos`. |
+| Target OS/arch not offered | `Job.scheduling_status` | `INCOMPATIBLE_TARGET` | `repair_inputs` | Select a supported target from `ListDeviceInfos`. |
+| Installed profile revision changed | `Job.scheduling_status` | `PROFILE_REVISION_MISMATCH` | `refresh_discovery` | Re-run `DiscoverProfile` and submit with a new submission key. |
+| Requested CPU/memory/timeout too high | `Job.scheduling_status` | `INSUFFICIENT_CAPACITY` | `repair_inputs` | Lower requested limits within the advertised profile maximums. |
+
+### Step 9 MCP Tool Mapping
+
+Every MCP tool maps 1-to-1 onto existing typed `AgentClient` operations and HTTP v1.4.0 schemas in [api/v1/openapi.yaml](../api/v1/openapi.yaml):
+
+| Proposed MCP tool | Backing `AgentClient` method(s) | Required scope(s) | Output bound / safety rule |
+| --- | --- | --- | --- |
+| `fabric_discover_profiles` | `ListDeviceInfos`, `DiscoverProfile` | `devices:read` | Returns device availability, host OS/arch, and `container.profiles[]` separately. |
+| `fabric_prepare_snapshot` | `PrepareSnapshot`, `BeginOrResumeUpload`, `UploadSnapshotBlobs`, `CommitSnapshot` | `workspaces:write` | Streams bytes client-side outside LLM context; returns manifest digest, counts, and excluded-file reasons only. |
+| `fabric_submit_tests` | `SubmitGoTest` | `jobs:submit`, `profiles:run` | Accepts only `snapshot_id`, `manifest_digest`, discovered `profile` revision, and bounded CPU/memory/timeout. |
+| `fabric_get_job` | `GetJob` | `jobs:read` | Returns job state, `scheduling_status`, `profile_revision`, `image_digest`, compact stdout summary, and artifact IDs. |
+| `fabric_get_test_report` | `FetchTestReport` | `artifacts:read` | Returns structured `gotest.Report` (`classification`, `evidence`, `summary`, `failures[]`) marked as untrusted workload data. |
+| `fabric_read_artifact_slice` | `ListArtifacts`, `ReadArtifactRange` | `artifacts:read` | Selective bounded byte-range reads of `diagnostic.txt` or `test-events.jsonl` (never dumps unbounded logs into model context). |
+
+### Remaining Step 9 Requirements (Not Yet Implemented in Step 8)
+
+- **Job cancellation (`POST /v1/jobs/{id}/cancel`):** Step 8 implements client upload cancellation (`DELETE /v1/workspace-uploads/{id}`), owner local stop (`worker stop`), and cooperative batch pause (`POST /v1/jobs/{id}/pause`), but does not yet add a caller-initiated cancellation endpoint for queued/running `go-test` jobs. Step 9 should add an idempotent `jobs:control` cancellation RPC/endpoint that notifies the Worker via `HeartbeatResponse` / `RenewLeaseResponse`.
+- **Interactive approval flow:** Step 8 enforces static per-caller `profiles:run` and `allowed_profiles` approval in `callers.json` and surfaces `403 APPROVAL_REQUIRED` with `guidance: "request_approval"`. Step 9 should add delegated agent identities, time-bounded interactive owner approval requests, and audit trails linking approvals to specific project roots and profiles.
