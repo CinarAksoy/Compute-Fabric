@@ -61,7 +61,7 @@ func TestResultAtExactExpiry(t *testing.T) {
 	w := identity.Worker{ID: 1, Fingerprint: fingerprint, NotBefore: at.Add(-time.Hour), NotAfter: at.Add(time.Hour)}
 	_, err = s.Heartbeat(ctx, w, &pb.HeartbeatRequest{Capabilities: &pb.Capabilities{Os: 1, Architecture: 1, LogicalCpuCores: 1, MemoryMib: 64, SupportedCommands: []*pb.CommandWorkspace{{CommandId: "sum", WorkspaceId: "demo"}}}, Availability: 1})
 	check(err)
-	offer, err := s.Claim(ctx, w)
+	offer, err := s.Claim(ctx, w, &pb.ClaimWorkRequest{})
 	check(err)
 	if offer.GetOffer() == nil {
 		t.Fatal("expected offer")

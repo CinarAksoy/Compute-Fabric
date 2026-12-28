@@ -34,6 +34,11 @@ type Worker struct {
 	Runner                                          execution.Runner
 	Expires                                         time.Time
 	Device                                          string
+	Idle                                            *policy.IdleGate
+	ActivityProbe                                   func() telemetry.Activity
+	GPU                                             *telemetry.GPUInventory
+	GPUExecutable                                   string
+	activityRefresh                                 chan chan bool
 	connected, announcedReady, busy, denied, unsafe atomic.Bool
 	lastHeartbeat                                   atomic.Int64
 	kick                                            chan struct{}
@@ -45,10 +50,89 @@ func Stopped(dir string) bool {
 	return !os.IsNotExist(err)
 }
 func (w *Worker) blocked(ctx context.Context) bool {
-	return ctx.Err() != nil || Stopped(w.Runner.State) || w.denied.Load() || w.unsafe.Load() || !time.Now().Before(w.Expires)
+	return ctx.Err() != nil || Stopped(w.Runner.State) || w.denied.Load() || w.unsafe.Load() || !time.Now().Before(w.Expires) || !w.idleAllowed()
+}
+func (w *Worker) idleAllowed() bool { return w.Idle == nil || w.Idle.Allowed(execution.Clock()) }
+func (w *Worker) observeActivity() {
+	probe := w.ActivityProbe
+	if probe == nil {
+		probe = telemetry.SampleActivity
+	}
+	start := execution.Clock()
+	sample := probe()
+	if execution.Clock()-start >= policy.ActivityFreshness {
+		sample.Valid = false
+	}
+	w.Idle.Observe(start, sample)
+}
+func (w *Worker) monitorActivity(ctx context.Context) {
+	ticker := time.NewTicker(policy.ActivityInterval)
+	defer ticker.Stop()
+	last := false
+	poll := func() bool {
+		w.observeActivity()
+		allowed := w.idleAllowed()
+		if allowed != last {
+			if !allowed {
+				w.announcedReady.Store(false)
+			}
+			slog.Info("owner activity policy", "admission_allowed", allowed)
+			w.notify()
+			last = allowed
+		}
+		return allowed
+	}
+	poll()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			poll()
+		case done := <-w.activityRefresh:
+			done <- poll()
+		}
+	}
+}
+func (w *Worker) refreshActivity(ctx context.Context) bool {
+	if w.Idle == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, policy.ActivityFreshness)
+	defer cancel()
+	done := make(chan bool, 1)
+	select {
+	case w.activityRefresh <- done:
+	case <-ctx.Done():
+		return false
+	}
+	select {
+	case ok := <-done:
+		return ok && w.idleAllowed()
+	case <-ctx.Done():
+		return false
+	}
 }
 func (w *Worker) capabilities() *pb.Capabilities {
-	return telemetry.Capabilities(w.Runner.Configured())
+	c := telemetry.Capabilities(w.Runner.Configured())
+	if w.Idle != nil {
+		if c.LogicalCpuCores > 1 {
+			c.LogicalCpuCores--
+		}
+		c.MemoryMib -= min(c.MemoryMib, 512)
+	}
+	if w.GPU != nil && w.Idle != nil && w.gpuRunner().Configured() {
+		c.Gpu = w.GPU.Snapshot()
+		if c.Os == pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS && c.Architecture == pb.Architecture_ARCHITECTURE_AMD64 {
+			c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: "gpu_demo", WorkspaceId: "demo"})
+		}
+	}
+	return c
+}
+func (w *Worker) gpuRunner() execution.Runner {
+	runner := w.Runner
+	runner.Executable = w.GPUExecutable
+	return runner
 }
 func (w *Worker) available(ctx context.Context, busy bool) pb.Availability {
 	return w.availability(ctx, busy, w.capabilities())
@@ -163,6 +247,13 @@ func (w *Worker) Run(ctx context.Context) error {
 		return err
 	}
 	hbCtx, cancel := context.WithCancel(context.Background())
+	if w.GPU != nil {
+		go w.GPU.Run(hbCtx)
+	}
+	if w.Idle != nil {
+		w.activityRefresh = make(chan chan bool)
+		go w.monitorActivity(hbCtx)
+	}
 	done := make(chan struct{})
 	// An outstanding report is replayed before admission is enabled.
 	w.busy.Store(true)
@@ -199,7 +290,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		}
 		start := execution.Clock()
 		call, cancel := context.WithTimeout(ctx, rpcTimeout)
-		reply, err := w.Client.ClaimWork(call, &pb.ClaimWorkRequest{})
+		reply, err := w.Client.ClaimWork(call, &pb.ClaimWorkRequest{GpuVersion: w.capabilities().GetGpu().GetVersion()})
 		cancel()
 		if err != nil {
 			w.rpcError(err)
@@ -261,12 +352,28 @@ func grantDeadline(start time.Duration, g *pb.LeaseGrant, maximum time.Duration)
 	}
 	return start + time.Duration(g.RemainingMs)*time.Millisecond
 }
-func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec) bool {
-	if w.available(ctx, false) != pb.Availability_AVAILABILITY_READY || !policy.Matches(j, w.capabilities()) || j.TimeoutSeconds < 1 || j.TimeoutSeconds > 300 {
+func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) bool {
+	if w.available(ctx, false) != pb.Availability_AVAILABILITY_READY || !policy.Matches(j, w.capabilities(), selected) || j.TimeoutSeconds < 1 || j.TimeoutSeconds > 300 {
 		return false
+	}
+	if j.CommandId == "gpu_demo" {
+		if w.Idle == nil || w.GPU == nil || !w.gpuRunner().Ready() {
+			return false
+		}
+		_, _, err := demo.GPUArguments(j.Arguments)
+		return err == nil
 	}
 	_, err := demo.Sum(j.Arguments)
 	return err == nil
+}
+func (w *Worker) refreshJob(ctx context.Context, j *pb.JobSpec, selected string) bool {
+	if !w.validJob(ctx, j, selected) {
+		return false
+	}
+	if j.CommandId == "gpu_demo" && !w.GPU.Refresh(ctx) {
+		return false
+	}
+	return w.validJob(ctx, j, selected)
 }
 func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Duration) {
 	ref := offer.Attempt
@@ -285,12 +392,16 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		return
 	}
 	offerEnd := grantDeadline(start, offer.Offer, scheduler.OfferDuration)
+	selected := offer.GetSelectedGpuId()
+	if selected != "" && !scheduler.ValidGPUId(selected) {
+		return
+	}
 	reason := pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
 	var deadline, grantStart time.Duration
-	for execution.Clock() < offerEnd && w.validJob(ctx, offer.Job) {
+	for execution.Clock() < offerEnd && w.refreshJob(ctx, offer.Job, selected) {
 		grantStart = execution.Clock()
 		call, cancel := rpcContext(ctx, offerEnd)
-		ack, err := w.Client.AcceptAttempt(call, &pb.AcceptAttemptRequest{Attempt: ref})
+		ack, err := w.Client.AcceptAttempt(call, &pb.AcceptAttemptRequest{Attempt: ref, SelectedGpuId: offer.SelectedGpuId})
 		cancel()
 		if err == nil {
 			deadline = grantDeadline(grantStart, ack.Grant, scheduler.LeaseDuration) - stopMargin
@@ -307,7 +418,12 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 			break
 		}
 	}
-	if deadline <= execution.Clock()+cleanupMargin || execution.Clock() >= offerEnd || !w.validJob(ctx, offer.Job) {
+	if deadline <= execution.Clock()+cleanupMargin || execution.Clock() >= offerEnd || !w.validJob(ctx, offer.Job, selected) {
+		if !w.idleAllowed() {
+			reason = pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
+		} else if selected != "" && !policy.Matches(offer.Job, w.capabilities(), selected) {
+			reason = pb.DeclineReason_DECLINE_REASON_RESOURCES_UNAVAILABLE
+		}
 		if w.remember(n) {
 			w.decline(ref, reason)
 		}
@@ -326,18 +442,54 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	allowed := func() bool {
 		return !w.blocked(ctx) && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
 	}
-	guard := execution.Guard{Launch: func() bool { return w.validJob(ctx, offer.Job) }, Continue: allowed}
-	outcome, err := w.Runner.Run(runCtx, offer.Job.Arguments, ref.AttemptId, time.Duration(offer.Job.TimeoutSeconds)*time.Second, guard)
+	var ownerInterrupted atomic.Bool
+	guard := execution.Guard{Launch: func() bool {
+		if !w.refreshActivity(ctx) {
+			ownerInterrupted.Store(true)
+			return false
+		}
+		valid := w.refreshJob(ctx, offer.Job, selected)
+		// A driver refresh may have taken time. Sample owner input again after
+		// that operation, before either CreateProcess or thread resume.
+		if valid && selected != "" {
+			valid = w.refreshActivity(ctx) && w.validJob(ctx, offer.Job, selected)
+		}
+		if !w.idleAllowed() {
+			ownerInterrupted.Store(true)
+		}
+		return valid
+	}, Continue: func() bool {
+		if !w.idleAllowed() {
+			ownerInterrupted.Store(true)
+		}
+		return allowed()
+	}}
+	runner, args := w.Runner, offer.Job.Arguments
+	if selected != "" {
+		runner = w.gpuRunner()
+		args = append(append([]string(nil), args...), selected, strconv.FormatUint(uint64(offer.Job.Requirements.Gpu.MinVramMib), 10))
+	}
+	outcome, err := runner.Run(runCtx, args, ref.AttemptId, time.Duration(offer.Job.TimeoutSeconds)*time.Second, guard)
+	if ownerInterrupted.Load() && w.Idle != nil {
+		w.Idle.Reset(execution.Clock())
+	}
 	cancel()
 	<-renewed
 	if errors.Is(err, execution.ErrNotLaunched) {
-		w.decline(ref, pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY)
+		reason := pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
+		if selected != "" && w.idleAllowed() {
+			reason = pb.DeclineReason_DECLINE_REASON_RESOURCES_UNAVAILABLE
+		}
+		w.decline(ref, reason)
 		return
 	}
 	if err != nil {
 		w.unsafe.Store(true)
 		slog.Error("process cleanup uncertain; admission blocked", "attempt", ref.AttemptId)
 		return
+	}
+	if ownerInterrupted.Load() && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
+		outcome.LocalStopReason = proto.String("OWNER_ACTIVITY")
 	}
 	report := &pb.ReportResultRequest{Attempt: ref, Result: outcome}
 	data, err := proto.Marshal(report)

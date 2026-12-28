@@ -51,7 +51,7 @@ func (w Worker) Heartbeat(ctx context.Context, r *pb.HeartbeatRequest) (*pb.Hear
 	return w.Store.Heartbeat(ctx, worker(ctx), r)
 }
 func (w Worker) ClaimWork(ctx context.Context, r *pb.ClaimWorkRequest) (*pb.ClaimWorkResponse, error) {
-	return w.Store.Claim(ctx, worker(ctx))
+	return w.Store.Claim(ctx, worker(ctx), r)
 }
 func (w Worker) AcceptAttempt(ctx context.Context, r *pb.AcceptAttemptRequest) (*pb.AcceptAttemptResponse, error) {
 	return w.Store.Accept(ctx, worker(ctx), r)

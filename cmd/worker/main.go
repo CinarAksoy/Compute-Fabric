@@ -19,6 +19,8 @@ import (
 	"github.com/CinarAksoy/Compute-Fabric/internal/client"
 	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
+	"github.com/CinarAksoy/Compute-Fabric/internal/policy"
+	"github.com/CinarAksoy/Compute-Fabric/internal/telemetry"
 	runtimeworker "github.com/CinarAksoy/Compute-Fabric/internal/worker"
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
 	"google.golang.org/grpc"
@@ -94,6 +96,29 @@ func run(args []string) error {
 		if !filepath.IsAbs(runner.Executable) || !filepath.IsAbs(runner.Workspace) {
 			return errors.New("absolute executable and workspace paths required")
 		}
+		var idle *policy.IdleGate
+		switch os.Getenv("FABRIC_IDLE_ONLY") {
+		case "", "false":
+		case "true":
+			threshold := 5 * time.Minute
+			if raw := os.Getenv("FABRIC_IDLE_THRESHOLD"); raw != "" {
+				threshold, err = time.ParseDuration(raw)
+				if err != nil || threshold < time.Second || threshold > 24*time.Hour {
+					return errors.New("FABRIC_IDLE_THRESHOLD must be between 1s and 24h")
+				}
+			}
+			idle = &policy.IdleGate{Threshold: threshold}
+		default:
+			return errors.New("FABRIC_IDLE_ONLY must be true or false")
+		}
+		gpuExecutable := os.Getenv("FABRIC_GPU_EXECUTABLE")
+		var gpu *telemetry.GPUInventory
+		if gpuExecutable != "" {
+			if idle == nil || !filepath.IsAbs(gpuExecutable) {
+				return errors.New("GPU requires FABRIC_IDLE_ONLY=true and an absolute FABRIC_GPU_EXECUTABLE")
+			}
+			gpu = telemetry.NewGPUInventory(execution.Clock, telemetry.ProbeNVIDIA)
+		}
 		identity, pair, err := client.LoadIdentity(dir, h.Roots)
 		if err != nil {
 			return err
@@ -114,7 +139,7 @@ func run(args []string) error {
 		if err = os.Remove(filepath.Join(dir, "stop")); err != nil && !os.IsNotExist(err) {
 			return errors.New("cannot clear owner stop")
 		}
-		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device}
+		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable}
 		return w.Run(ctx)
 	default:
 		return errors.New("unknown Worker command")

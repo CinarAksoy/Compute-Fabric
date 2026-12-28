@@ -22,7 +22,7 @@ Follow the [Controller Step 1 implementation plan](plans/controller-step-1.md) f
 
 Use the [Controller Step 2 implementation plan](plans/controller-step-2.md) to build and verify the local Controller core before the Oracle deployment in task 3.
 
-The [Step 3 Worker and CLI plan](plans/controller-step-3.md) records the local CPU workflow.
+The [Step 3 Worker and CLI plan](plans/controller-step-3.md) records the local CPU workflow. [Step 4](plans/controller-step-4.md) covers Oracle deployment and remote failure tests. [Step 5](plans/controller-step-5.md) begins intelligent compute with owner activity, GPU placement, and measured resource release. Step 6 adds cooperative checkpoint and resume.
 
 1. Review [ADR-001](adr/0001-controller-and-worker-boundaries.md) for controller, worker, transport, and deployment boundaries.
 2. Review [ADR-002](adr/0002-job-attempt-and-lease-protocol.md) for the job state machine, lease and fencing semantics, retry rules, and checkpoint protocol. Specify the versioned API and worker protocol before building the scheduler.

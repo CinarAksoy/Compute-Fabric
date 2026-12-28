@@ -29,9 +29,10 @@ type output struct {
 	Truncated bool   `json:"truncated"`
 }
 type result struct {
-	Outcome        string `json:"outcome"`
-	ExitCode       *int32 `json:"exit_code"`
-	Stdout, Stderr output
+	Outcome         string `json:"outcome"`
+	ExitCode        *int32 `json:"exit_code"`
+	LocalStopReason string `json:"local_stop_reason"`
+	Stdout, Stderr  output
 }
 type attempt struct {
 	ID            string `json:"attempt_id"`
@@ -39,6 +40,7 @@ type attempt struct {
 	State         string
 	Result        *result
 	DeclineReason string `json:"decline_reason"`
+	SelectedGPU   string `json:"selected_gpu_id"`
 }
 
 var errUsage = errors.New("invalid command arguments")
@@ -72,7 +74,7 @@ func main() {
 }
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("fabric devices | run sum <start> <end> | retry <submission-key> | job <id>")
+		fmt.Println("fabric devices | run sum <start> <end> | run gpu_demo <elements> <rounds> | retry <submission-key> | job <id>")
 		return nil
 	}
 	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
@@ -117,20 +119,30 @@ func run(args []string) error {
 		var job struct {
 			ID     string `json:"job_id"`
 			State  string
-			Latest *attempt `json:"latest_attempt"`
-			Used   int      `json:"execution_attempts_used"`
+			Latest *attempt       `json:"latest_attempt"`
+			Used   int            `json:"execution_attempts_used"`
+			Spec   scheduler.Spec `json:"spec"`
 		}
 		if err = h.Request(ctx, "GET", "/v1/jobs/"+args[1], token, "", nil, &job); err != nil {
 			return err
 		}
 		fmt.Printf("%s %s (execution attempts used: %d)\n", job.ID, job.State, job.Used)
+		if g := job.Spec.Requirements.GPU; g != nil {
+			fmt.Printf("GPU requirement: %s, %d MiB allocatable VRAM\n", g.Runtime, g.MinVRAM)
+		}
 		if a := job.Latest; a != nil {
 			fmt.Printf("Attempt %s %s on %s\n", a.ID, a.State, a.Worker)
+			if a.SelectedGPU != "" {
+				fmt.Println("Selected GPU:", a.SelectedGPU)
+			}
 			if a.DeclineReason != "" {
 				fmt.Println("Decline:", a.DeclineReason)
 			}
 			if r := a.Result; r != nil {
 				fmt.Println("Outcome:", r.Outcome)
+				if r.LocalStopReason != "" {
+					fmt.Println("Interruption:", r.LocalStopReason)
+				}
 				if r.ExitCode != nil {
 					fmt.Println("Exit code:", *r.ExitCode)
 				}
@@ -150,17 +162,25 @@ func run(args []string) error {
 		}
 		var pending submission
 		if args[0] == "run" {
-			if len(args) != 4 || args[1] != "sum" {
-				return fmt.Errorf("%w: fabric run sum <start> <end>", errUsage)
+			if len(args) != 4 || (args[1] != "sum" && args[1] != "gpu_demo") {
+				return fmt.Errorf("%w: fabric run sum <start> <end> | fabric run gpu_demo <elements> <rounds>", errUsage)
 			}
-			if _, err = demo.Sum(args[2:]); err != nil {
+			requirements := scheduler.Requirements{CPU: 1, Memory: 64, OS: "ANY", Arch: "ANY"}
+			if args[1] == "sum" {
+				_, err = demo.Sum(args[2:])
+			} else {
+				_, _, err = demo.GPUArguments(args[2:])
+				requirements.OS, requirements.Arch, requirements.Memory = "WINDOWS", "AMD64", 256
+				requirements.GPU = &scheduler.GPURequirements{Version: scheduler.GPUVersion, Runtime: scheduler.GPURuntime, MinVRAM: scheduler.MinGPUVRAM}
+			}
+			if err != nil {
 				return fmt.Errorf("%w: %v", errUsage, err)
 			}
 			key := make([]byte, 16)
 			if _, err = rand.Read(key); err != nil {
 				return err
 			}
-			body, err := json.Marshal(scheduler.Spec{Command: "sum", Workspace: "demo", Arguments: args[2:], Requirements: scheduler.Requirements{CPU: 1, Memory: 64, OS: "ANY", Arch: "ANY"}, Timeout: 60, Retry: scheduler.Retry{Max: 1}})
+			body, err := json.Marshal(scheduler.Spec{Command: args[1], Workspace: "demo", Arguments: args[2:], Requirements: requirements, Timeout: 60, Retry: scheduler.Retry{Max: 1}})
 			if err != nil {
 				return err
 			}

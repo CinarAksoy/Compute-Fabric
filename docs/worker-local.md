@@ -97,7 +97,7 @@ After stopping the Worker, restart the Controller using the original database. R
 
 ## 5. Runtime verification
 
-Use the disposable PostgreSQL cluster and test database from the [Controller guide](controller-local.md#1-database). The runtime tests create isolated schemas, temporary certificates, binaries and local workspaces. Long-running fixtures are used only inside tests, and the API command allowlist remains `sum`.
+Use the disposable PostgreSQL cluster and test database from the [Controller guide](controller-local.md#1-database). The runtime tests create isolated schemas, temporary certificates, binaries and local workspaces. Long-running fixtures are used only inside tests. The trusted executable allowlist includes `sum` and the separately opted-in GPU demo.
 
 ```powershell
 go build ./...
@@ -110,3 +110,32 @@ git diff --check
 ```
 
 The e2e and PostgreSQL integration tests require `FABRIC_TEST_DATABASE_URL` and skip when it is missing. To verify the two-machine workflow, use the Step 4 cases described in the [delivery plan](roadmap.md) and the [Step 3 verification record](plans/controller-step-3.md).
+
+## 6. Owner-idle mode and GPU demonstration
+
+CPU work retains the previous admission behavior by default. To enable owner-idle admission, run the Worker in the owner's unlocked, active Windows console session with a standard account. It requires valid, recent elapsed-input samples before it can claim work. A service session, disconnected session, secure desktop, other interactive user or unverified sample blocks work. The default idle interval is five minutes; a full interval of valid observation and a two-second cooldown are required after a relevant interruption. The configurable idle threshold is between one second and 24 hours. The Worker polls the activity signal independently of connectivity and terminates the job tree on activity. The manual stop marker continues to require an explicit restart.
+
+```powershell
+$env:FABRIC_IDLE_ONLY = 'true'
+$env:FABRIC_IDLE_THRESHOLD = '5m'
+```
+
+Owner-idle mode reserves 512 MiB RAM and one logical CPU when more than one CPU exists. On a Windows amd64 NVIDIA machine, install the NVIDIA driver including CUDA driver and NVML libraries, then build the trusted GPU demo executable. The GPU executable uses the driver's PTX JIT; the CUDA toolkit is unnecessary for building it. Keep the normal sum executable configured as well. GPU admission requires owner-idle mode and the opt-in GPU executable setting.
+
+```powershell
+go build -o "$bin/gpu_demo.exe" ./cmd/gpu_demo
+$env:FABRIC_GPU_EXECUTABLE = "$bin/gpu_demo.exe"
+& "$bin/worker.exe" start
+```
+
+On another terminal with the existing CLI configuration:
+
+```powershell
+& "$bin/fabric.exe" devices
+& "$bin/fabric.exe" run gpu_demo 1000000 10
+& "$bin/fabric.exe" job J1 # use the submitted job ID
+```
+
+`devices` displays GPU v1 capability snapshots, stable UUIDs, sample age, compatible runtime and allocatable VRAM after a 256 MiB reserve. A missing NVIDIA runtime produces an empty GPU array; eligible CPU work remains available during idle. GPU submissions request a single GPU, at least 256 MiB allocatable VRAM, and return a verified checksum and selected UUID. Use the job ID to retrieve the result or an interruption reason; retry a submission with its original key as before. With no compatible, fresh GPU the job remains queued. There is no automatic CPU fallback for GPU jobs.
+
+Stop and restart the Worker with `FABRIC_GPU_EXECUTABLE` removed and `FABRIC_IDLE_ONLY=false` to return to default CPU behavior, or keep idle-only mode enabled for CPU work. If the process outcome is uncertain, keep the Worker blocked until startup recovery confirms cleanup. See the [Step 5 record](plans/controller-step-5.md) for the actual platform matrix and outstanding NVIDIA workload, physical input, resource-release, and sleep/resume trials.

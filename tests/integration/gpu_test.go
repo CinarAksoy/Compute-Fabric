@@ -1,0 +1,120 @@
+package integration
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
+	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+const gpuSubmission = `{"command_id":"gpu_demo","arguments":["1000","10"],"workspace_id":"demo","requirements":{"logical_cpu_cores":1,"memory_mib":256,"os":"WINDOWS","architecture":"AMD64","gpu":{"version":1,"runtime":"CUDA_PTX_60","min_vram_mib":256}},"timeout_seconds":60}`
+
+func TestGPUPlacementReplayAndLegacyClaims(t *testing.T) {
+	h := newHarness(t)
+	for _, bad := range []string{strings.Replace(gpuSubmission, "CUDA_PTX_60", "OTHER_RUNTIME", 1), strings.Replace(gpuSubmission, `"min_vram_mib":256`, `"min_vram_mib":255`, 1), strings.Replace(gpuSubmission, `"version":1`, `"version":2`, 1)} {
+		code, _, _ := h.request(http.MethodPost, "/v1/jobs", token, "invalid-gpu", bad)
+		equal(t, code, 400)
+	}
+	first := h.submit("gpu-first", gpuSubmission)
+	second := h.submit("gpu-second", gpuSubmission)
+	cpu := h.submit("cpu", sum)
+	w := h.enroll("owner")
+	w.heartbeat(t)
+	offer := w.claim(t).GetOffer()
+	equal(t, offer.Attempt.JobId, cpu)
+	w.accept(t, offer.Attempt)
+	w.report(t, result(offer.Attempt, 0, "5050"))
+	equal(t, h.job(first)["state"], "QUEUED")
+	equal(t, w.claim(t).GetNoWork().Reason, pb.NoWorkReason_NO_WORK_REASON_NO_ELIGIBLE_JOB)
+	const a = "GPU-00000000-0000-0000-0000-000000000001"
+	const b = "GPU-00000000-0000-0000-0000-000000000002"
+	makeGPU := func(id string, free, age uint32) *pb.GpuDevice {
+		return &pb.GpuDevice{Id: id, Runtime: scheduler.GPURuntime, TotalVramMib: 8192, FreeVramMib: free, AvailableVramMib: free, SampleAgeMs: age, CudaDriverVersion: 12080}
+	}
+	caps := &pb.Capabilities{Os: 1, Architecture: 1, LogicalCpuCores: 4, MemoryMib: 4096, SupportedCommands: []*pb.CommandWorkspace{{CommandId: "sum", WorkspaceId: "demo"}, {CommandId: "gpu_demo", WorkspaceId: "demo"}}, Gpu: &pb.GpuCapabilities{Version: 1}}
+	heartbeat := func(gpus ...*pb.GpuDevice) {
+		caps.Gpu.Devices = gpus
+		_, err := w.client.Heartbeat(rpcContext(), &pb.HeartbeatRequest{Capabilities: caps, Availability: 1})
+		must(t, err)
+	}
+	claim := func() *pb.ClaimWorkResponse {
+		r, err := w.client.ClaimWork(rpcContext(), &pb.ClaimWorkRequest{GpuVersion: 1})
+		must(t, err)
+		return r
+	}
+	heartbeat()
+	equal(t, claim().GetNoWork().Reason, pb.NoWorkReason_NO_WORK_REASON_NO_ELIGIBLE_JOB)
+	heartbeat(makeGPU(a, 255, 0), makeGPU(b, 4096, 10000))
+	equal(t, claim().GetNoWork().Reason, pb.NoWorkReason_NO_WORK_REASON_NO_ELIGIBLE_JOB)
+	invalid := makeGPU(a, 4096, 0)
+	invalid.Runtime = "OTHER_RUNTIME"
+	caps.Gpu.Devices = []*pb.GpuDevice{invalid}
+	_, err := w.client.Heartbeat(rpcContext(), &pb.HeartbeatRequest{Capabilities: caps, Availability: 1})
+	equal(t, status.Code(err), codes.InvalidArgument)
+	heartbeat(makeGPU(b, 4096, 0), makeGPU(a, 4096, 0))
+	equal(t, w.claim(t).GetNoWork().Reason, pb.NoWorkReason_NO_WORK_REASON_NO_ELIGIBLE_JOB)
+	gpu := claim().GetOffer()
+	if gpu == nil {
+		t.Fatal("missing GPU assignment")
+	}
+	equal(t, gpu.Attempt.JobId, first)
+	equal(t, gpu.GetSelectedGpuId(), a)
+	equal(t, h.job(first)["latest_attempt"].(map[string]any)["selected_gpu_id"], a)
+	heartbeat(makeGPU(b, 4096, 0))
+	replayed := claim().GetOffer()
+	if !proto.Equal(replayed.Attempt, gpu.Attempt) || replayed.GetSelectedGpuId() != a {
+		t.Fatal("selection changed on replay")
+	}
+	equal(t, w.claim(t).GetNoWork().Reason, pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
+	_, err = w.client.AcceptAttempt(rpcContext(), &pb.AcceptAttemptRequest{Attempt: gpu.Attempt, SelectedGpuId: proto.String(b)})
+	equal(t, status.Code(err), codes.FailedPrecondition)
+	_, err = w.client.AcceptAttempt(rpcContext(), &pb.AcceptAttemptRequest{Attempt: gpu.Attempt})
+	equal(t, status.Code(err), codes.FailedPrecondition)
+	// The local Worker would confirm a decline for lost capacity before launch.
+	_, err = w.client.RejectAttempt(rpcContext(), &pb.RejectAttemptRequest{Attempt: gpu.Attempt, ConfirmedNeverLaunched: proto.Bool(true), Reason: pb.DeclineReason_DECLINE_REASON_RESOURCES_UNAVAILABLE})
+	must(t, err)
+	equal(t, h.job(first)["execution_attempts_used"], float64(0))
+	gpu = claim().GetOffer()
+	equal(t, gpu.Attempt.JobId, first)
+	equal(t, gpu.GetSelectedGpuId(), b)
+	_, err = w.client.AcceptAttempt(rpcContext(), &pb.AcceptAttemptRequest{Attempt: gpu.Attempt, SelectedGpuId: proto.String(b)})
+	must(t, err)
+	equal(t, claim().GetNoWork().Reason, pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
+	equal(t, h.job(second)["state"], "QUEUED")
+	w.report(t, result(gpu.Attempt, 0, "simulated GPU checksum"))
+	h.restart()
+	equal(t, h.job(first)["state"], "SUCCEEDED")
+	equal(t, h.job(first)["latest_attempt"].(map[string]any)["selected_gpu_id"], b)
+	code, out, _ := h.request(http.MethodPost, "/v1/jobs", token, "gpu-first", gpuSubmission)
+	equal(t, code, 200)
+	equal(t, out["job_id"], first)
+	code, out, _ = h.request(http.MethodPost, "/v1/jobs", token, "cpu", sum)
+	equal(t, code, 200)
+	equal(t, out["job_id"], cpu)
+}
+
+func TestGPUStorageUpgradePreservesCPUHistory(t *testing.T) {
+	h := newHarness(t)
+	id := h.submit("before-upgrade", sum)
+	w := h.enroll("owner")
+	w.heartbeat(t)
+	a := w.claim(t).GetOffer().Attempt
+	w.accept(t, a)
+	w.report(t, result(a, 0, "5050"))
+	before := h.job(id)
+	h.stop()
+	// Restore the exact v1 attempt layout while preserving old rows and bytes.
+	h.exec("ALTER TABLE attempts DROP COLUMN selected_gpu_id")
+	h.exec("DELETE FROM fabric_schema WHERE version=2")
+	h.start()
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 2)
+	equal(t, h.job(id), before)
+	code, out, _ := h.request(http.MethodPost, "/v1/jobs", token, "before-upgrade", sum)
+	equal(t, code, 200)
+	equal(t, out["job_id"], id)
+}

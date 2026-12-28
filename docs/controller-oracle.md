@@ -1,0 +1,79 @@
+# Dedicated Oracle Controller test deployment
+
+Use the files in `deploy/oracle-step4/` for the two-machine CPU test. The Compose project is named `compute-fabric-step4`. It owns its own containers, network, image and PostgreSQL volume. The existing Minecraft project requires no configuration changes.
+
+## Release and startup
+
+On the build machine, use the same source revision for all four programs. Record `git rev-parse HEAD`, `git status --short`, `go version`, and SHA-256 hashes of each program. For the verified Oracle ARM64 and Windows/amd64 hosts, build as follows in PowerShell.
+
+```powershell
+$release = Join-Path $env:LOCALAPPDATA 'ComputeFabric/step4'
+New-Item -ItemType Directory -Force $release | Out-Null
+$env:GOOS = 'linux'; $env:GOARCH = 'arm64'; $env:CGO_ENABLED = '0'
+go build -trimpath -buildvcs=true -o "$release/controller" ./cmd/controller
+Remove-Item Env:GOOS,Env:GOARCH,Env:CGO_ENABLED
+foreach ($name in 'worker','fabric','sum') {
+    go build -trimpath -buildvcs=true -o "$release/$name.exe" "./cmd/$name"
+}
+go build -trimpath -buildvcs=true -o "$release/process.exe" ./tests/helpers/process
+Get-FileHash "$release/controller","$release/worker.exe","$release/fabric.exe","$release/sum.exe","$release/process.exe"
+```
+
+Create `~/compute-fabric-step4` on the remote host with mode 0700. Upload the Linux Controller and the deployment files, including `.dockerignore`, into that directory. Transfer shell scripts with LF line endings. Compare `sha256sum controller` against the build record. All commands below run in this exact directory as the SSH user.
+
+```sh
+cd ~/compute-fabric-step4
+sh bootstrap.sh
+docker compose pull database
+docker compose build controller
+docker compose up -d --wait database
+docker compose up -d --wait controller
+docker compose logs --tail 30 controller
+docker compose ps
+```
+
+Run bootstrap once. The Controller runs as dedicated unprivileged container UID/GID 10001, with no Linux capabilities, a read-only filesystem and a read-only identity mount. Bootstrap needs `sudo -n chown` for the private files owned by that UID. PostgreSQL runs with its own service identity and stores data in `compute-fabric-step4_postgres-data`. The `fabric` database role is restricted to its own database and has no superuser, role-creation or database-creation privilege. Only the Compose network provides database access. CPU and memory limits bound the two services to 1.25 CPUs and 768 MiB combined. Restart on failure is limited to three attempts.
+
+The TLS signing key, database passwords and caller credentials are generated on the VM. Keep `identity/`, `secrets/`, `controller.env`, and `backups/` outside source control. `.dockerignore` excludes these files from the image build context. The public `ca.pem` can be copied directly to client machines. Docker administrators can access container configuration and mounts, so restrict access to the Docker socket. The certificate covers `127.0.0.1` and `localhost`, the addresses used by clients through SSH.
+
+## Connect a client
+
+Copy the public CA to `$release/ca.pem` via authenticated SSH. Open a dedicated SSH terminal on each authorized client. The SSH account must be allowed local port forwarding. Use the supplied key path privately.
+
+```powershell
+ssh -i $key -o ExitOnForwardFailure=yes -N -L 127.0.0.1:18443:127.0.0.1:18443 -L 127.0.0.1:18444:127.0.0.1:18444 ubuntu@51.170.38.26
+```
+
+Set `FABRIC_CONTROLLER_URL=https://127.0.0.1:18443`, `FABRIC_GRPC_ADDRESS=127.0.0.1:18444` and `FABRIC_TRUSTED_CA` to the copied CA file. Follow [the Worker and CLI guide](worker-local.md) for isolated state and executable configuration. Use a scoped owner and caller token. The bootstrap creates tokens for `step4-sum`, `step4-fault` and `step5-owner` under `secrets/`. Obtain the relevant token over SSH and keep it private. Issue a one-use enrollment token from the server with `docker compose exec -T controller /controller issue-token OWNER` and pipe it to `worker enroll`. The Worker needs no inbound listener. The host publishes only loopback Controller ports, so callers reach it through SSH without opening new Oracle firewall ports.
+
+The opt-in Windows remote tests use the release binaries and public CA, a private SSH key path and an already-running dedicated deployment. They create fresh Worker identities and temporary state. The fault scenarios close a separate local Worker gRPC tunnel while maintaining an independent administrative SSH path and CLI tunnel. No firewall changes are required.
+
+After the initial Step 4 acceptance, the two temporary test caller credentials were revoked. To repeat the suite, provision fresh scoped credentials for `step4-sum` and `step4-fault`, store their raw tokens in the corresponding private `secrets/` files, add their SHA-256 digests to `identity/callers.json` as described in the local guide, and restart the Controller.
+
+```powershell
+$env:FABRIC_STEP4_SSH_KEY = $key
+$env:FABRIC_STEP4_RELEASE = $release
+go test ./tests/e2e -run '^TestOracleStep4$' -count=1 -v -timeout 8m
+```
+
+## Maintenance and recovery
+
+Inspect `docker compose ps` and `docker compose logs --tail 50 controller database` in the dedicated directory. Before any upgrade, stop admission using each Worker’s local stop command, wait for work to finish or expire, and verify saved job state. Save the current Compose file, binary, checksum and immutable Controller image ID/tag. Take a PostgreSQL backup while using the service account's isolated database. For example, from the remote directory:
+
+```sh
+umask 077
+mkdir -p backups
+docker compose exec -T database pg_dump -U postgres -Fc fabric > backups/fabric.dump
+docker compose exec -T database createdb -U postgres fabric_restore_check
+docker compose exec -T database pg_restore -U postgres --exit-on-error -d fabric_restore_check < backups/fabric.dump
+docker compose exec -T database psql -U postgres -d fabric_restore_check -c 'SELECT id, state FROM jobs ORDER BY id;'
+docker compose exec -T database dropdb -U postgres fabric_restore_check
+```
+
+The isolated restore database has no Controller connected to it. Keep backup access restricted. Once the backup is verified, build the replacement binary from a recorded source revision, give the replacement image a new tag, and recreate only `controller` using `FABRIC_CONTROLLER_IMAGE` and `docker compose up -d --no-deps controller`. Check `docker compose logs controller` and retrieve a known completed job. To roll back, stop admission, restore the previous compatible binary/configuration/image tag, recreate only the Controller and verify lookup. A schema-changing release needs a compatible migration/restore plan before activation. Keep the live database volume and any isolated restored copy separate to avoid duplicate grants.
+
+For a planned shutdown run `docker compose stop controller database` in this directory. Preserve the persistent volume. Remove test Worker registrations with `docker compose exec -T controller /controller revoke-device WID` and revoke test caller access by removing their digest entries from `identity/callers.json` using the host administrator account and restarting the Controller. Keep the `step5-owner` credential for Step 5. Avoid global Docker cleanup or operations on the unrelated project.
+
+## Step 5 upgrade
+
+The GPU-aware Controller uses the same single-purpose Compose project and loopback listeners. Migration 002 adds a nullable GPU UUID to attempt records. A Step 4 Controller cannot open schema version 2. Before deployment, create a private pre-upgrade `pg_dump`, restore it into an isolated database and exercise the migration there. With no live attempts, recreate only the Controller using the new image. The tested backup is `backups/pre-step5.dump` and the previous image is `compute-fabric-step4-controller:step4-baseline`; `backups/controller.pre-step5` contains the old binary. Reverting to the baseline requires restoring the compatible pre-upgrade database after stopping admission and accounting for all later data. Avoid replacing the live database over active or newly submitted work. Preserve the newer database and its history before any authorized rollback. The installed image is `compute-fabric-step4-controller:step5`, also tagged `:local` for consistent Compose recreation. The new [Worker guide](worker-local.md#6-owner-idle-mode-and-gpu-demonstration) describes GPU opt-in and the existing CPU regression command.

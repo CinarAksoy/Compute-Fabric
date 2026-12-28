@@ -22,13 +22,16 @@ func offer(j Job, a Attempt, now time.Time) (*pb.ClaimWorkResponse, error) {
 	}
 	return &pb.ClaimWorkResponse{Assignment: &pb.ClaimWorkResponse_Offer{Offer: &pb.WorkOffer{
 		Attempt: &pb.AttemptRef{JobId: ID("J", j.ID), AttemptId: ID("A", a.ID), FencingToken: uint64(a.Fence)},
-		Job:     spec.Proto(), Offer: scheduler.Grant(a.Expires, now, scheduler.OfferDuration)}}}, nil
+		Job:     spec.Proto(), Offer: scheduler.Grant(a.Expires, now, scheduler.OfferDuration), SelectedGpuId: a.GPU}}}, nil
 }
-func (s *Store) Claim(ctx context.Context, w identity.Worker) (out *pb.ClaimWorkResponse, err error) {
+func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkRequest) (out *pb.ClaimWorkResponse, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		d, err := authorize(ctx, tx, now, w)
 		if err != nil {
 			return err
+		}
+		if r.GetGpuVersion() > scheduler.GPUVersion {
+			return scheduler.Invalid()
 		}
 		if !d.fresh(now) {
 			out = noWork(pb.NoWorkReason_NO_WORK_REASON_HEARTBEAT_STALE)
@@ -40,7 +43,7 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker) (out *pb.ClaimWork
 		}
 		a, err := scanAttempt(tx.QueryRow(ctx, "SELECT "+attemptFields+" FROM attempts WHERE device=$1 AND state IN ('OFFERED','RUNNING')", w.ID))
 		if err == nil {
-			if a.State == "RUNNING" {
+			if a.State == "RUNNING" || (a.GPU != nil && r.GetGpuVersion() != scheduler.GPUVersion) {
 				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
 				return nil
 			}
@@ -63,6 +66,7 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker) (out *pb.ClaimWork
 			return err
 		}
 		var chosen *Job
+		var selected *string
 		for rows.Next() {
 			j, err := scanJob(rows)
 			if err != nil {
@@ -74,8 +78,11 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker) (out *pb.ClaimWork
 				rows.Close()
 				return err
 			}
-			if scheduler.Eligible(spec, &caps) {
+			if gpu, eligible := scheduler.SelectDevice(spec.Proto(), &caps, r.GetGpuVersion(), now.Sub(*d.Heartbeat), ""); eligible {
 				chosen = &j
+				if gpu != "" {
+					selected = &gpu
+				}
 				break
 			}
 		}
@@ -91,8 +98,8 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker) (out *pb.ClaimWork
 		if j.Fence >= scheduler.MaxID {
 			return scheduler.Precondition()
 		}
-		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration)}
-		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires) VALUES($1,$2,$3,$4,$5) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires).Scan(&a.ID); err != nil {
+		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration), GPU: selected}
+		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU).Scan(&a.ID); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, "UPDATE jobs SET latest=$1,fence=$2,state='LEASED' WHERE id=$3", a.ID, a.Fence, j.ID); err != nil {
@@ -144,6 +151,9 @@ func (s *Store) Accept(ctx context.Context, w identity.Worker, r *pb.AcceptAttem
 		j, a, err := reference(ctx, tx, now, w, r.GetAttempt())
 		if err != nil {
 			return err
+		}
+		if (a.GPU == nil && r.SelectedGpuId != nil) || (a.GPU != nil && r.GetSelectedGpuId() != *a.GPU) {
+			return scheduler.Precondition()
 		}
 		if a.State == "RUNNING" {
 			out = &pb.AcceptAttemptResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), Replayed: true}

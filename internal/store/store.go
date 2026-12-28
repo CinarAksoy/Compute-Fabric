@@ -17,6 +17,9 @@ import (
 //go:embed 001.sql
 var migration string
 
+//go:embed 002.sql
+var gpuMigration string
+
 const lockID int64 = 60824101
 
 type Store struct {
@@ -77,7 +80,15 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (1)"); err != nil {
 			return err
 		}
+		fallthrough
 	case 1:
+		if _, err = tx.Exec(ctx, gpuMigration); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (2)"); err != nil {
+			return err
+		}
+	case 2:
 	default:
 		return errors.New("unsupported schema version")
 	}

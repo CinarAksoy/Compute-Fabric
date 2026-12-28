@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: Compute Fabric Controller API
-  version: 1.0.0
+  version: 1.1.0
   description: |
-    First CPU job contract. All requests use HTTPS. See
+    CPU and opt-in GPU v1 job contract. All requests use HTTPS. See
     ../../docs/contracts/controller-v1.md for transaction, normalization,
     enrollment recovery, and Worker protocol rules.
 servers:
@@ -23,29 +23,60 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DeviceList'
-              example:
-                devices:
-                  - device_id: W1
-                    display_name: home-worker
-                    registration_status: ACTIVE
-                    availability: READY
-                    last_heartbeat_at: '2026-12-27T10:00:00Z'
-                    fresh: true
-                    slot_reserved: false
-                    capabilities:
-                      os: WINDOWS
-                      architecture: AMD64
-                      logical_cpu_cores: 4
-                      memory_mib: 4096
-                      supported_commands:
-                        - {command_id: sum, workspace_id: demo}
+              examples:
+                cpu:
+                  value:
+                    devices:
+                      - device_id: W1
+                        display_name: home-worker
+                        registration_status: ACTIVE
+                        availability: READY
+                        last_heartbeat_at: '2026-12-27T10:00:00Z'
+                        fresh: true
+                        slot_reserved: false
+                        capabilities:
+                          os: WINDOWS
+                          architecture: AMD64
+                          logical_cpu_cores: 4
+                          memory_mib: 4096
+                          supported_commands:
+                            - {command_id: sum, workspace_id: demo}
+                gpu:
+                  value:
+                    devices:
+                      - device_id: W1
+                        display_name: home-worker
+                        registration_status: ACTIVE
+                        availability: READY
+                        last_heartbeat_at: '2026-12-27T10:00:00Z'
+                        fresh: true
+                        slot_reserved: false
+                        capabilities:
+                          os: WINDOWS
+                          architecture: AMD64
+                          logical_cpu_cores: 4
+                          memory_mib: 4096
+                          supported_commands:
+                            - {command_id: sum, workspace_id: demo}
+                            - {command_id: gpu_demo, workspace_id: demo}
+                          gpu:
+                            version: 1
+                            devices:
+                              - id: GPU-00000000-0000-0000-0000-000000000001
+                                runtime: CUDA_PTX_60
+                                total_vram_mib: 8192
+                                free_vram_mib: 4096
+                                available_vram_mib: 3840
+                                sample_age_ms: 200
+                                process_memory_query_available: false
+                                cuda_driver_version: 12080
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/jobs:
     post:
       operationId: submitJob
-      summary: Durably submit an asynchronous CPU job
+      summary: Durably submit an asynchronous CPU or GPU job
       description: |
         Requires jobs:submit. A key is scoped to the owner and stable caller
         subject. Compare normalized requests, including effective defaults.
@@ -69,12 +100,26 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/SubmitJob'
-            example:
-              command_id: sum
-              arguments: ['1', '100']
-              workspace_id: demo
-              requirements: {logical_cpu_cores: 1, memory_mib: 64}
-              timeout_seconds: 60
+            examples:
+              sum:
+                value:
+                  command_id: sum
+                  arguments: ['1', '100']
+                  workspace_id: demo
+                  requirements: {logical_cpu_cores: 1, memory_mib: 64}
+                  timeout_seconds: 60
+              gpuDemo:
+                value:
+                  command_id: gpu_demo
+                  arguments: ['1000000', '10']
+                  workspace_id: demo
+                  requirements:
+                    logical_cpu_cores: 1
+                    memory_mib: 256
+                    os: WINDOWS
+                    architecture: AMD64
+                    gpu: {version: 1, runtime: CUDA_PTX_60, min_vram_mib: 256}
+                  timeout_seconds: 60
       responses:
         '201':
           description: Newly committed job
@@ -167,6 +212,35 @@ paths:
                         outcome: EXITED
                         exit_code: 0
                         stdout: {data: NTA1MA==, truncated: false}
+                        stderr: {data: '', truncated: false}
+                gpuCompleted:
+                  value:
+                    job_id: J2
+                    state: SUCCEEDED
+                    spec:
+                      command_id: gpu_demo
+                      arguments: ['3', '1']
+                      workspace_id: demo
+                      requirements:
+                        logical_cpu_cores: 1
+                        memory_mib: 256
+                        os: WINDOWS
+                        architecture: AMD64
+                        gpu: {version: 1, runtime: CUDA_PTX_60, min_vram_mib: 256}
+                      timeout_seconds: 60
+                      retry_policy: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+                    execution_attempts_used: 1
+                    latest_attempt:
+                      attempt_id: A2
+                      worker_id: W1
+                      fencing_token: '1'
+                      state: SUCCEEDED
+                      lease_expires_at: '2026-12-27T10:00:32Z'
+                      selected_gpu_id: GPU-00000000-0000-0000-0000-000000000001
+                      result:
+                        outcome: EXITED
+                        exit_code: 0
+                        stdout: {data: eyJjaGVja3N1bSI6NTYsImVsZW1lbnRzIjozLCJncHVfaWQiOiJHUFUtMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwicm91bmRzIjoxfQo=, truncated: false}
                         stderr: {data: '', truncated: false}
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
@@ -275,7 +349,7 @@ components:
       additionalProperties: false
       required: [command_id, workspace_id]
       properties:
-        command_id: {type: string, const: sum}
+        command_id: {type: string, enum: [sum, gpu_demo]}
         workspace_id: {type: string, const: demo}
     Capabilities:
       type: object
@@ -288,9 +362,44 @@ components:
         memory_mib: {type: integer, minimum: 0, maximum: 1048576}
         supported_commands:
           type: array
-          maxItems: 1
+          maxItems: 2
           uniqueItems: true
           items: {$ref: '#/components/schemas/CommandWorkspace'}
+        gpu: {$ref: '#/components/schemas/GpuCapabilities'}
+    GpuID:
+      type: string
+      pattern: '^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    GpuCapabilities:
+      type: object
+      additionalProperties: false
+      required: [version, devices]
+      properties:
+        version: {type: integer, const: 1}
+        devices:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/GpuDevice'}
+    GpuDevice:
+      type: object
+      additionalProperties: false
+      required: [id, runtime, total_vram_mib, free_vram_mib, available_vram_mib, sample_age_ms, process_memory_query_available, cuda_driver_version]
+      properties:
+        id: {$ref: '#/components/schemas/GpuID'}
+        runtime: {type: string, const: CUDA_PTX_60}
+        total_vram_mib: {type: integer, minimum: 1, maximum: 1048576}
+        free_vram_mib: {type: integer, minimum: 0, maximum: 1048576}
+        available_vram_mib: {type: integer, minimum: 0, maximum: 1048576}
+        sample_age_ms: {type: integer, minimum: 0, maximum: 4294967295}
+        process_memory_query_available: {type: boolean}
+        cuda_driver_version: {type: integer, minimum: 9000, maximum: 999999}
+    GpuRequirements:
+      type: object
+      additionalProperties: false
+      required: [version, runtime, min_vram_mib]
+      properties:
+        version: {type: integer, const: 1}
+        runtime: {type: string, const: CUDA_PTX_60}
+        min_vram_mib: {type: integer, minimum: 256, maximum: 1048576}
     Device:
       type: object
       additionalProperties: false
@@ -327,6 +436,7 @@ components:
         memory_mib: {type: integer, minimum: 1, maximum: 1048576}
         os: {type: string, enum: [ANY, WINDOWS, LINUX], default: ANY}
         architecture: {type: string, enum: [ANY, AMD64, ARM64], default: ANY}
+        gpu: {$ref: '#/components/schemas/GpuRequirements'}
     RetryPolicy:
       type: object
       additionalProperties: false
@@ -340,9 +450,9 @@ components:
       additionalProperties: false
       required: [command_id, arguments, workspace_id, requirements, timeout_seconds]
       properties:
-        command_id: {type: string, const: sum}
+        command_id: {type: string, enum: [sum, gpu_demo]}
         arguments:
-          description: Inclusive endpoints, first <= last, each 1..1000000, canonical decimal strings.
+          description: Sum endpoints, first <= last, each 1..1000000; GPU demo element count (1..1000000) and rounds (1..1000). Canonical decimal strings.
           type: array
           minItems: 2
           maxItems: 2
@@ -353,6 +463,19 @@ components:
         retry_policy:
           $ref: '#/components/schemas/RetryPolicy'
           default: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+      allOf:
+        - if:
+            properties: {command_id: {const: gpu_demo}}
+          then:
+            properties:
+              requirements: {required: [gpu]}
+              arguments:
+                prefixItems:
+                  - {type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$'}
+                  - {type: string, pattern: '^(?:[1-9][0-9]{0,2}|1000)$'}
+          else:
+            properties:
+              requirements: {not: {required: [gpu]}}
     JobSpec:
       allOf:
         - {$ref: '#/components/schemas/SubmitJob'}
@@ -404,6 +527,7 @@ components:
       properties:
         outcome: {type: string, enum: [EXITED, START_FAILED, TIMED_OUT, LOCAL_STOP]}
         exit_code: {type: integer, minimum: -2147483648, maximum: 2147483647}
+        local_stop_reason: {type: string, const: OWNER_ACTIVITY}
         stdout: {$ref: '#/components/schemas/CapturedOutput'}
         stderr: {$ref: '#/components/schemas/CapturedOutput'}
       allOf:
@@ -415,6 +539,10 @@ components:
             properties: {outcome: {const: START_FAILED}}
           then:
             not: {required: [exit_code]}
+        - if:
+            required: [local_stop_reason]
+          then:
+            properties: {outcome: {const: LOCAL_STOP}}
     Attempt:
       type: object
       additionalProperties: false
@@ -425,6 +553,7 @@ components:
         fencing_token: {$ref: '#/components/schemas/FencingToken'}
         state: {$ref: '#/components/schemas/AttemptState'}
         lease_expires_at: {$ref: '#/components/schemas/Timestamp'}
+        selected_gpu_id: {$ref: '#/components/schemas/GpuID'}
         decline_reason: {$ref: '#/components/schemas/DeclineReason'}
         result: {$ref: '#/components/schemas/Result'}
       allOf:

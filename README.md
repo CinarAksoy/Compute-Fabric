@@ -29,7 +29,7 @@ One root `go.mod` gives the executables a shared dependency list. Each directory
 
 | Directory | What belongs here |
 | --- | --- |
-| `cmd/{fabric,controller,worker,sum}/` | CLI, Controller, Worker, and the standalone CPU demo executable. |
+| `cmd/{fabric,controller,worker,sum,gpu_demo}/` | CLI, Controller, Worker, standalone CPU demo and opt-in NVIDIA CUDA demo executable. |
 | `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, checkpoint, artifact, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
 | `proto/` and `api/` | Versioned Worker protocol definitions and HTTP API contracts, respectively. |
 | `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and MCP adapter. |
@@ -45,7 +45,7 @@ One root `go.mod` gives the executables a shared dependency list. Each directory
 | [Product design](docs/product.md) | Users, MVP, agent and desktop experiences, commercial hypotheses |
 | [System design](docs/architecture.md) | Device roles, scheduling, execution, data model, security boundaries |
 | [Proposed interfaces](docs/interfaces.md) | CLI examples, Python SDK sketch, REST and MCP operations |
-| [Controller v1 contract](docs/contracts/controller-v1.md) | First CPU job API, Worker messages, state transitions, failure cases and verification |
+| [Controller v1 contract](docs/contracts/controller-v1.md) | CPU and versioned GPU job API, Worker messages, state transitions, failure cases and verification |
 | [Worker and CLI local setup](docs/worker-local.md) | Enroll a Worker, submit `sum`, stop locally and retrieve results |
 | [Delivery and acceptance](docs/roadmap.md) | First demo, development order, open decisions, and measurable release gates |
 

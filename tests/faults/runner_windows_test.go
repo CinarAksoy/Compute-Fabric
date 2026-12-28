@@ -177,3 +177,18 @@ func TestElapsedGapCleanup(t *testing.T) {
 	assertExited(t, ids)
 	t.Logf("simulated elapsed-time jump to confirmed tree exit: %v", time.Since(start))
 }
+
+func TestActivityBetweenCreationAndResume(t *testing.T) {
+	r := execution.Runner{State: t.TempDir(), Workspace: t.TempDir(), Executable: helper(t)}
+	checks := 0
+	out, err := r.Run(context.Background(), []string{"3", "100"}, "A1", time.Minute, execution.Guard{Launch: func() bool { checks++; return checks == 1 }, Continue: allow})
+	if err != nil || out.GetOutcome() != pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP || checks != 2 {
+		t.Fatalf("unexpected post-create guard result %v %v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(r.Workspace, "launches")); !os.IsNotExist(err) {
+		t.Fatal("suspended process executed")
+	}
+	if _, err := os.Stat(filepath.Join(r.State, "active-job")); !os.IsNotExist(err) {
+		t.Fatal("suspended process cleanup not confirmed")
+	}
+}

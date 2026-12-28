@@ -1,11 +1,12 @@
 package policy
 
 import (
+	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
 )
 
 func Availability(connected, stopped, ready, busy bool, c *pb.Capabilities) pb.Availability {
-	if !connected || stopped || !ready || c == nil || c.LogicalCpuCores < 1 || c.MemoryMib < 64 || len(c.SupportedCommands) != 1 {
+	if !connected || stopped || !ready || c == nil || c.LogicalCpuCores < 1 || c.MemoryMib < 64 || len(c.SupportedCommands) == 0 {
 		return pb.Availability_AVAILABILITY_BLOCKED
 	}
 	if busy {
@@ -13,10 +14,10 @@ func Availability(connected, stopped, ready, busy bool, c *pb.Capabilities) pb.A
 	}
 	return pb.Availability_AVAILABILITY_READY
 }
-func Matches(job *pb.JobSpec, c *pb.Capabilities) bool {
-	if job == nil || c == nil || job.Requirements == nil || job.CommandId != "sum" || job.WorkspaceId != "demo" || len(c.SupportedCommands) != 1 {
+func Matches(job *pb.JobSpec, c *pb.Capabilities, selected string) bool {
+	if job == nil || (job.CommandId == "gpu_demo" && selected == "") {
 		return false
 	}
-	r := job.Requirements
-	return r.LogicalCpuCores > 0 && r.MemoryMib > 0 && r.LogicalCpuCores <= c.LogicalCpuCores && r.MemoryMib <= c.MemoryMib && (r.Os == pb.OperatingSystem_OPERATING_SYSTEM_ANY || r.Os == c.Os) && (r.Architecture == pb.Architecture_ARCHITECTURE_ANY || r.Architecture == c.Architecture)
+	_, ok := scheduler.SelectDevice(job, c, c.GetGpu().GetVersion(), 0, selected)
+	return ok
 }

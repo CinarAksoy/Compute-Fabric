@@ -30,9 +30,9 @@ func TestStartupAndIncompatibleSchema(t *testing.T) {
 	}
 	fail(append(append([]string{}, h.env...), "FABRIC_DATABASE_URL="))
 	fail(append(append([]string{}, h.env...), "FABRIC_DATABASE_URL=postgres://fabric@127.0.0.1:1/missing?sslmode=disable"))
-	h.exec("INSERT INTO fabric_schema VALUES(2)")
+	h.exec("INSERT INTO fabric_schema VALUES(3)")
 	fail(h.env)
-	h.exec("DELETE FROM fabric_schema WHERE version=2")
+	h.exec("DELETE FROM fabric_schema WHERE version=3")
 	h.exec("ALTER TABLE attempts RENAME TO unavailable_attempts")
 	fail(h.env)
 	h.exec("ALTER TABLE unavailable_attempts RENAME TO attempts")

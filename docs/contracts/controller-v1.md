@@ -1,4 +1,4 @@
-# Controller v1 · First CPU job contract
+# Controller v1 · CPU and GPU job contract
 
 The versioned [HTTP API](../../api/v1/openapi.yaml) and [Worker protocol](../../proto/fabric/worker/v1/worker.proto) are the interface definitions for [Controller Step 1](../plans/controller-step-1.md). This document supplies their state and failure semantics. Decisions are recorded in [ADR-001](../adr/0001-controller-and-worker-boundaries.md) and [ADR-002](../adr/0002-job-attempt-and-lease-protocol.md). The contract is ready for maintainer review and Step 2 implementation.
 
@@ -19,7 +19,7 @@ Job, attempt and device IDs are opaque, type-prefixed positive decimal identifie
 
 ### Submission, normalization and discovery
 
-Requests with bodies use `application/json` encoded as UTF-8 and a maximum of 16,384 raw bytes. Reject malformed JSON, duplicate property names, unknown fields, invalid types or out-of-range values. The idempotency header is case-insensitive by name and its 1–128 character value is case-sensitive. Reject absent or repeated header values. Validate before persisting. The only v1 command is `sum` in workspace `demo`. Its two arguments are inclusive endpoints between 1 and 1,000,000 represented as canonical decimal strings, with the first no greater than the second. Map these identifiers to a locally configured preinstalled executable and directory. Pass the arguments directly as an argument vector. Use integer arithmetic capable of representing the full sum of the supported range.
+Requests with bodies use `application/json` encoded as UTF-8 and a maximum of 16,384 raw bytes. Reject malformed JSON, duplicate property names, unknown fields, invalid types or out-of-range values. The idempotency header is case-insensitive by name and its 1–128 character value is case-sensitive. Reject absent or repeated header values. Validate before persisting. The CPU command `sum` in workspace `demo` takes two inclusive endpoints between 1 and 1,000,000 represented as canonical decimal strings, with the first no greater than the second. The Step 5 additive GPU extension defines `gpu_demo` and its required GPU capability below. Map these identifiers to locally configured preinstalled executables and a directory. Pass the arguments directly as an argument vector. Use integer arithmetic capable of representing the full sum of the supported range.
 
 Normalize valid submission bodies before checking the key. Fill omitted `requirements.os` and `requirements.architecture` with `ANY`, and omitted `retry_policy` with `{max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}`. Preserve argument strings and their order exactly. JSON member order, insignificant whitespace, equivalent string escapes, and equivalent integer number spellings have no effect. Explicit nulls and partial retry-policy objects are invalid. Compare the normalized typed fields, storing their canonical representation and a SHA-256 fingerprint. For byte-level reproducibility, the canonical representation is the following object serialized as compact UTF-8 JSON with members in the displayed order, canonical decimal integer numbers and no extra whitespace or trailing newline. All v1 strings are constrained ASCII.
 
@@ -321,3 +321,82 @@ The [validation script](../../tests/contracts/validate_step1.py) compiles descri
 | Go 1.27.5 build, test, vet | PASS; scaffold compiles and has no Go test files yet. |
 | Git diff check | PASS; no whitespace errors. |
 | PostgreSQL transactions, running Worker, two-machine demo | Pending in Step 2 and roadmap Phase 1. Runtime test cases above are design expectations. |
+
+## 8. Step 5 additive GPU contract
+
+The [owner idle and placement decision](../adr/0003-owner-idle-and-gpu-placement.md) defines the opt-in local policy and resource reserves. The wire service and HTTP paths stay at v1. The OpenAPI document version is 1.1.0. GPU jobs use the same owner, workspace, single slot, lease, fencing, retry, authorization and output semantics.
+
+- Optional `requirements.gpu` is a versioned object with `version: 1`, `runtime: CUDA_PTX_60`, and `min_vram_mib` from 256 to 1,048,576 (allocatable memory, MiB). A GPU demo requires it. A CPU sum forbids it. Unknown versions/runtimes, partial objects, nulls and out-of-bounds values produce HTTP 400. The normalized GPU object follows `architecture` in canonical JSON and contains these three members in the order listed. Absent GPU requirements produce the original byte-for-byte CPU canonical representation. Migration 002 adds a nullable stable GPU ID to attempts; existing CPU attempts retain null and unchanged result bytes.
+- `gpu_demo` takes exactly two canonical decimal strings, count 1–1,000,000 and rounds 1–1,000. One trusted NVIDIA device executes the bounded PTX 6.0 kernel. The Worker appends the immutable selected UUID and minimum VRAM to the local invocation, independently of user-supplied arguments. The program checks the CUDA driver, exact UUID and available memory including reserves before allocating or executing. It returns a JSON result on stdout with GPU ID, element count, rounds and checksum. The checksum sums the unsigned 32-bit values `i*i+17` modulo 2^32 for `i=0..count-1`. For count 3, the independently computed expected checksum is 56. A failure or unavailable runtime produces a nonzero exit or prelaunch decline, according to whether launch was attempted.
+- Optional `capabilities.gpu` contains version 1 and 0–16 unique GPU UUIDs. Every listed device is a CUDA-accessible Windows/amd64 NVIDIA GPU with compatible compute capability, driver API version 9000 or higher, and PTX runtime `CUDA_PTX_60`. UUIDs use canonical `GPU-` plus lowercase hexadecimal UUID. All memory fields are integer MiB, `0 <= available_vram_mib <= free_vram_mib <= total_vram_mib <= 1048576`, with positive total. Available memory accounts for the owner's reserve. `sample_age_ms` is milliseconds since the query began. At heartbeat it cannot exceed 10,000; in HTTP discovery it also includes elapsed database time since heartbeat and can exceed that bound when stale. Unknown driver/sample/device data is represented by omission from the device array. A query for per-process memory is marked available only when NVML reports a nonempty readable measurement; false indicates unverified or unavailable measurement. Two distinct command/workspace pairs (`sum`, `gpu_demo`) are supported. `gpu_demo` requires GPU v1 capabilities.
+- GPU scheduling requires `ClaimWorkRequest.gpu_version=1` in addition to heartbeat capability version 1, the required compatible runtime and resources, and sample age plus database time since heartbeat strictly below 10 seconds. The same oldest-eligible rule applies. Among eligible devices on a Worker, choose the lexicographically smallest stable UUID. The Controller records that UUID with the attempt and returns `selected_gpu_id` in the offer and job lookup. An offer replay has the same UUID even if a new heartbeat reports different capacity. A legacy claim (zero/absent version) cannot receive a GPU offer, including replay. `AcceptAttemptRequest.selected_gpu_id` must match the recorded UUID exactly, including replay; mismatch or omission for GPU work returns `FAILED_PRECONDITION`. CPU attempts require absence of the field. Unknown claim versions or malformed capabilities produce `INVALID_ARGUMENT`.
+- The Worker refreshes GPU capacity and rechecks local admission before acceptance, before process creation and before execution resumes. It cannot substitute a different device. A stale requirement or depleted VRAM before creation produces a confirmed decline and no execution charge. After creation, process exit is confirmed before reporting a result. Idle-policy preemption uses `LOCAL_STOP`; the optional result field `local_stop_reason: OWNER_ACTIVITY` identifies owner activity or an unavailable required activity signal. Legacy results omit it. Lost work remains governed by the original lease/retry rules.
+
+The following illustrative GPU heartbeat and offer correspond to the HTTP GPU examples. Their identifiers and capabilities are examples only.
+
+```textproto HeartbeatRequest
+capabilities {
+  os: OPERATING_SYSTEM_WINDOWS
+  architecture: ARCHITECTURE_AMD64
+  logical_cpu_cores: 4
+  memory_mib: 4096
+  supported_commands { command_id: "sum" workspace_id: "demo" }
+  supported_commands { command_id: "gpu_demo" workspace_id: "demo" }
+  gpu {
+    version: 1
+    devices {
+      id: "GPU-00000000-0000-0000-0000-000000000001"
+      runtime: "CUDA_PTX_60"
+      total_vram_mib: 8192
+      free_vram_mib: 4096
+      available_vram_mib: 3840
+      sample_age_ms: 200
+      process_memory_query_available: false
+      cuda_driver_version: 12080
+    }
+  }
+}
+availability: AVAILABILITY_READY
+```
+
+```textproto ClaimWorkRequest
+gpu_version: 1
+```
+
+```textproto ClaimWorkResponse
+offer {
+  attempt { job_id: "J2" attempt_id: "A2" fencing_token: 1 }
+  job {
+    command_id: "gpu_demo"
+    arguments: "3"
+    arguments: "1"
+    workspace_id: "demo"
+    requirements {
+      logical_cpu_cores: 1
+      memory_mib: 256
+      os: OPERATING_SYSTEM_WINDOWS
+      architecture: ARCHITECTURE_AMD64
+      gpu { version: 1 runtime: "CUDA_PTX_60" min_vram_mib: 256 }
+    }
+    timeout_seconds: 60
+    retry_policy { max_execution_attempts: 1 }
+  }
+  offer { expires_at { seconds: 1798365610 } remaining_ms: 10000 }
+  selected_gpu_id: "GPU-00000000-0000-0000-0000-000000000001"
+}
+```
+
+```textproto AcceptAttemptRequest
+attempt { job_id: "J2" attempt_id: "A2" fencing_token: 1 }
+selected_gpu_id: "GPU-00000000-0000-0000-0000-000000000001"
+```
+
+```textproto ReportResultRequest
+attempt { job_id: "J2" attempt_id: "A2" fencing_token: 1 }
+result {
+  outcome: RESULT_OUTCOME_EXITED
+  exit_code: 0
+  stdout { data: "{\"checksum\":56,\"elements\":3,\"gpu_id\":\"GPU-00000000-0000-0000-0000-000000000001\",\"rounds\":1}\n" truncated: false }
+  stderr { data: "" truncated: false }
+}
+```

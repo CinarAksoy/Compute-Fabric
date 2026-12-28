@@ -1,6 +1,7 @@
 """Validate the Step 1 schemas, published examples, and local Markdown links."""
 
 import base64
+import json
 import re
 import subprocess
 import sys
@@ -136,6 +137,34 @@ def validate_shared_examples(document, pool, examples):
     ):
         raise ValueError("Worked HTTP and protobuf sum examples disagree")
     print("Shared states, outcomes, identifiers, normalized job spec and sum output agree")
+
+    gpu = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["gpuCompleted"]["value"]
+    device = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["gpu"]["value"]["devices"][0]
+    gpu_offer = examples["ClaimWorkResponse"][-1].offer
+    gpu_accept = examples["AcceptAttemptRequest"][-1]
+    gpu_report = examples["ReportResultRequest"][-1]
+    gpu_caps = examples["HeartbeatRequest"][-1].capabilities.gpu
+    gpu_spec = MessageToDict(gpu_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    gpu_spec["requirements"]["os"] = gpu_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
+    gpu_spec["requirements"]["architecture"] = gpu_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
+    if gpu_spec != gpu["spec"] or MessageToDict(gpu_caps, preserving_proto_field_name=True, always_print_fields_with_no_presence=True) != device["capabilities"]["gpu"]:
+        raise ValueError("GPU normalized request or capability examples disagree")
+    gpu_result = gpu["latest_attempt"]["result"]
+    gpu_output = json.loads(gpu_report.result.stdout.data)
+    if not (
+        examples["ClaimWorkRequest"][-1].gpu_version == 1 == gpu_caps.version
+        and gpu_offer.attempt == gpu_accept.attempt == gpu_report.attempt
+        and gpu["job_id"] == gpu_offer.attempt.job_id
+        and gpu["latest_attempt"]["attempt_id"] == gpu_offer.attempt.attempt_id
+        and gpu["latest_attempt"]["fencing_token"] == str(gpu_offer.attempt.fencing_token)
+        and gpu["latest_attempt"]["selected_gpu_id"] == gpu_offer.selected_gpu_id == gpu_accept.selected_gpu_id == gpu_caps.devices[0].id == gpu_output["gpu_id"]
+        and gpu_result["exit_code"] == gpu_report.result.exit_code == 0
+        and base64.b64decode(gpu_result["stdout"]["data"], validate=True) == gpu_report.result.stdout.data
+        and base64.b64decode(gpu_result["stderr"]["data"], validate=True) == gpu_report.result.stderr.data
+        and gpu_output["checksum"] == sum((i*i+17) & 0xffffffff for i in range(gpu_output["elements"]))
+    ):
+        raise ValueError("Worked HTTP and protobuf GPU examples disagree")
+    print("GPU capability, version, selected UUID, normalized request and CPU-verified checksum examples agree")
 
 
 def validate_enrollment_example(document):

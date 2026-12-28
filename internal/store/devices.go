@@ -197,6 +197,14 @@ func (s *Store) Devices(ctx context.Context, owner string) (out []map[string]any
 				}
 				item["last_heartbeat_at"] = d.Heartbeat.UTC()
 				item["capabilities"] = map[string]any{"os": scheduler.OS(c.Os), "architecture": scheduler.Arch(c.Architecture), "logical_cpu_cores": c.LogicalCpuCores, "memory_mib": c.MemoryMib, "supported_commands": pairs}
+				if c.Gpu != nil {
+					gpus := []map[string]any{}
+					for _, g := range c.Gpu.Devices {
+						age := min(uint64(max(now.Sub(*d.Heartbeat), 0)/time.Millisecond)+uint64(g.SampleAgeMs), uint64(^uint32(0)))
+						gpus = append(gpus, map[string]any{"id": g.Id, "runtime": g.Runtime, "total_vram_mib": g.TotalVramMib, "free_vram_mib": g.FreeVramMib, "available_vram_mib": g.AvailableVramMib, "sample_age_ms": age, "process_memory_query_available": g.ProcessMemoryQueryAvailable, "cuda_driver_version": g.CudaDriverVersion})
+					}
+					item["capabilities"].(map[string]any)["gpu"] = map[string]any{"version": c.Gpu.Version, "devices": gpus}
+				}
 			}
 			out = append(out, item)
 		}

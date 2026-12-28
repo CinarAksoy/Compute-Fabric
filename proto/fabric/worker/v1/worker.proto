@@ -61,7 +61,7 @@ enum AttemptState {
 }
 
 message CommandWorkspace {
-  string command_id = 1;   // v1: "sum".
+  string command_id = 1;   // "sum" or "gpu_demo" with GPU v1.
   string workspace_id = 2; // v1: "demo".
 }
 
@@ -70,7 +70,24 @@ message Capabilities {
   Architecture architecture = 2;
   uint32 logical_cpu_cores = 3; // Allocatable, 0..64.
   uint32 memory_mib = 4;        // Allocatable, 0..1048576 MiB.
-  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..1 in v1.
+  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..2.
+  GpuCapabilities gpu = 6; // Absent for legacy CPU-only Workers.
+}
+
+message GpuCapabilities {
+  uint32 version = 1; // Exactly 1.
+  repeated GpuDevice devices = 2; // 0..16 stable NVIDIA GPU UUIDs.
+}
+
+message GpuDevice {
+  string id = 1;
+  string runtime = 2; // CUDA_PTX_60.
+  uint32 total_vram_mib = 3;
+  uint32 free_vram_mib = 4;
+  uint32 available_vram_mib = 5; // After owner reserve.
+  uint32 sample_age_ms = 6;
+  bool process_memory_query_available = 7;
+  uint32 cuda_driver_version = 8; // CUDA driver API integer version, e.g. 12080.
 }
 
 message CpuRequirements {
@@ -78,6 +95,13 @@ message CpuRequirements {
   uint32 memory_mib = 2;        // 1..1048576 MiB.
   OperatingSystem os = 3;      // Explicit ANY permitted.
   Architecture architecture = 4;
+  GpuRequirements gpu = 5; // Required for gpu_demo, absent for sum.
+}
+
+message GpuRequirements {
+  uint32 version = 1; // Exactly 1, one GPU.
+  string runtime = 2; // CUDA_PTX_60.
+  uint32 min_vram_mib = 3; // 256..1048576 allocatable MiB.
 }
 
 message RetryPolicy {
@@ -121,12 +145,15 @@ message HeartbeatResponse {
 }
 
 // A Worker calls only when locally ready with no unresolved launch/process.
-message ClaimWorkRequest {}
+message ClaimWorkRequest {
+  uint32 gpu_version = 1; // 0 for legacy/CPU-only; 1 for GPU v1.
+}
 
 message WorkOffer {
   AttemptRef attempt = 1;
   JobSpec job = 2;
   LeaseGrant offer = 3;
+  optional string selected_gpu_id = 4; // Immutable for an attempt; absent for CPU.
 }
 
 enum NoWorkReason {
@@ -151,6 +178,7 @@ message ClaimWorkResponse {
 
 message AcceptAttemptRequest {
   AttemptRef attempt = 1;
+  optional string selected_gpu_id = 2;
 }
 
 message AcceptAttemptResponse {
@@ -210,6 +238,7 @@ message Result {
   optional int32 exit_code = 2; // Required for EXITED, absent for START_FAILED.
   CapturedOutput stdout = 3;
   CapturedOutput stderr = 4;
+  optional string local_stop_reason = 5; // OWNER_ACTIVITY for idle-priority stop.
 }
 
 message ReportResultRequest {

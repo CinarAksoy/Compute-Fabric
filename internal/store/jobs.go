@@ -30,10 +30,11 @@ type Attempt struct {
 	Decline                *int32
 	Result                 []byte
 	AckJob                 *string
+	GPU                    *string
 }
 
 const jobFields = "id,state,spec,used,latest,fence"
-const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job"
+const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id"
 
 func scanJob(row pgx.Row) (Job, error) {
 	var j Job
@@ -42,7 +43,7 @@ func scanJob(row pgx.Row) (Job, error) {
 }
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
-	err := row.Scan(&a.ID, &a.Job, &a.Device, &a.Fence, &a.State, &a.Expires, &a.Renewal, &a.Decline, &a.Result, &a.AckJob)
+	err := row.Scan(&a.ID, &a.Job, &a.Device, &a.Fence, &a.State, &a.Expires, &a.Renewal, &a.Decline, &a.Result, &a.AckJob, &a.GPU)
 	return a, err
 }
 func (s *Store) Submit(ctx context.Context, owner, subject, key string, canonical []byte) (id string, replay bool, err error) {
@@ -82,6 +83,9 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 			return err
 		}
 		attempt := map[string]any{"attempt_id": ID("A", a.ID), "worker_id": ID("W", a.Device), "fencing_token": strconv.FormatInt(a.Fence, 10), "state": a.State, "lease_expires_at": a.Expires.UTC()}
+		if a.GPU != nil {
+			attempt["selected_gpu_id"] = *a.GPU
+		}
 		if a.Decline != nil {
 			attempt["decline_reason"] = pb.DeclineReason(*a.Decline).String()[len("DECLINE_REASON_"):]
 		}
@@ -100,6 +104,9 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 			result := map[string]any{"outcome": r.Outcome.String()[len("RESULT_OUTCOME_"):], "stdout": stream(r.Stdout), "stderr": stream(r.Stderr)}
 			if r.ExitCode != nil {
 				result["exit_code"] = *r.ExitCode
+			}
+			if r.LocalStopReason != nil {
+				result["local_stop_reason"] = *r.LocalStopReason
 			}
 			attempt["result"] = result
 		}

@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/store"
@@ -230,9 +231,10 @@ var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
 func normalize(m map[string]any) (scheduler.Spec, error) {
 	s := scheduler.Spec{Command: "sum", Workspace: "demo", Requirements: scheduler.Requirements{OS: "ANY", Arch: "ANY"}, Retry: scheduler.Retry{Max: 1}}
 	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy"}) ||
-		m["command_id"] != "sum" || m["workspace_id"] != "demo" {
+		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo") || m["workspace_id"] != "demo" {
 		return s, scheduler.Invalid()
 	}
+	s.Command = m["command_id"].(string)
 	a, ok := m["arguments"].([]any)
 	if !ok || len(a) != 2 {
 		return s, scheduler.Invalid()
@@ -244,13 +246,15 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 		}
 		s.Arguments = append(s.Arguments, arg)
 	}
-	first, _ := strconv.Atoi(s.Arguments[0])
-	last, _ := strconv.Atoi(s.Arguments[1])
-	if first > last {
+	if s.Command == "sum" {
+		if _, err := demo.Sum(s.Arguments); err != nil {
+			return s, scheduler.Invalid()
+		}
+	} else if _, _, err := demo.GPUArguments(s.Arguments); err != nil {
 		return s, scheduler.Invalid()
 	}
 	r, ok := m["requirements"].(map[string]any)
-	if !ok || !fields(r, []string{"logical_cpu_cores", "memory_mib"}, []string{"os", "architecture"}) {
+	if !ok || !fields(r, []string{"logical_cpu_cores", "memory_mib"}, []string{"os", "architecture", "gpu"}) {
 		return s, scheduler.Invalid()
 	}
 	var valid bool
@@ -275,6 +279,23 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 			return s, scheduler.Invalid()
 		}
 		s.Requirements.Arch = arch
+	}
+	if raw, exists := r["gpu"]; exists {
+		gpu, ok := raw.(map[string]any)
+		if s.Command != "gpu_demo" || !ok || !fields(gpu, []string{"version", "runtime", "min_vram_mib"}, nil) || gpu["runtime"] != scheduler.GPURuntime {
+			return s, scheduler.Invalid()
+		}
+		version, ok := integer(gpu["version"], scheduler.GPUVersion, scheduler.GPUVersion)
+		if !ok {
+			return s, scheduler.Invalid()
+		}
+		vram, ok := integer(gpu["min_vram_mib"], scheduler.MinGPUVRAM, scheduler.MaxMemoryMiB)
+		if !ok {
+			return s, scheduler.Invalid()
+		}
+		s.Requirements.GPU = &scheduler.GPURequirements{Version: version, Runtime: scheduler.GPURuntime, MinVRAM: vram}
+	} else if s.Command == "gpu_demo" {
+		return s, scheduler.Invalid()
 	}
 	s.Timeout, valid = integer(m["timeout_seconds"], 1, 300)
 	if !valid {
