@@ -400,3 +400,116 @@ result {
   stderr { data: "" truncated: false }
 }
 ```
+
+## 9. Step 6 additive cooperative checkpoint and resume contract
+
+The [cooperative checkpoint and resume decision](../adr/0004-cooperative-checkpoint-and-resume.md) extends v1 additively for the opt-in CPU `batch` command in workspace `demo`. The OpenAPI document version is 1.2.0. Existing `sum` and `gpu_demo` canonical JSON representations, SHA-256 fingerprints, results, and stop behavior are unchanged.
+
+- **Submission and capability gating.** `batch` accepts one canonical decimal string (`1..1000000`, record count) and requires `checkpoint_policy: {version: 1, format_version: 1, runtime_version: 1}` while forbidding `requirements.gpu`. `sum` and `gpu_demo` forbid `checkpoint_policy`. Workers advertise `capabilities.checkpoint: {version: 1, format_version: 1, runtime_version: 1}` and `{command_id: "batch", workspace_id: "demo"}` only when the trusted batch executable is installed. Scheduling requires `ClaimWorkRequest.checkpoint_version = 1` and matching checkpoint capabilities; legacy Workers (`checkpoint_version = 0`) never receive `batch` offers or resume replays.
+- **State transitions and fencing.** `JobState` adds `CHECKPOINTING` and `PAUSED`; `AttemptState` adds `CHECKPOINTING` and `CHECKPOINTED`. `CHECKPOINTING` holds the live job and device slot reservations, allows `RenewLease`, appears as `slot_reserved: true` in device discovery, and reconciles on expiry under the usual loss policy without promoting uncommitted files.
+
+| Before job / latest attempt | Event and condition | After job / latest attempt | Response / next Worker action |
+| --- | --- | --- | --- |
+| `RUNNING` / `RUNNING` | `BeginCheckpoint` before expiry (`pause_count < 20`) | `CHECKPOINTING` / `CHECKPOINTING` | Remaining grant (no extension); save and exit within bounded deadline. |
+| `CHECKPOINTING` / `CHECKPOINTING` | Duplicate `BeginCheckpoint` | `CHECKPOINTING` / `CHECKPOINTING` | Remaining grant with `replayed: true`. |
+| `CHECKPOINTING` / `CHECKPOINTING` | Valid `RenewLease` (when permitted) | `CHECKPOINTING` / `CHECKPOINTING` | New 30 s grant; manual pause flag echoed. |
+| `RUNNING` or `CHECKPOINTING` / same | Valid `CommitCheckpoint` before expiry (`confirmed_process_exited: true`, `confirmed_files_verified: true`, monotonic progress, bounds respected) | `PAUSED` / `CHECKPOINTED` | Commit metadata, refund execution charge once (`used - 1`), release slot; acknowledge. |
+| `PAUSED` / `CHECKPOINTED` | Identical `CommitCheckpoint` replay, still latest | Same | Acknowledge with `replayed: true`; no budget or pointer change. |
+| `PAUSED` / `CHECKPOINTED` | Conflicting `CommitCheckpoint` replay, still latest | Same | `ALREADY_EXISTS`; retain original checkpoint. |
+| `CHECKPOINTING` / `CHECKPOINTING` | Valid `ReportResult` (completion or failure won before commit) | `SUCCEEDED`, `FAILED`, or `QUEUED` / `SUCCEEDED` or `FAILED` | Commit result, release slot; subsequent `CommitCheckpoint` fails `FAILED_PRECONDITION`. |
+| `CHECKPOINTING` / `CHECKPOINTING` | Time >= lease expiry | `LOST` (or `QUEUED` if `retry_on_loss` and budget) / `LOST` | Release slot; retain prior committed checkpoint; late commit fails `FAILED_PRECONDITION`. |
+| `PAUSED` (`OWNER_ACTIVITY`, available) / `CHECKPOINTED` | Bound device sends fresh `READY` heartbeat (checkpoint v1) or eligible claim | `QUEUED` then `LEASED` / new `OFFERED` (higher fence, `resume_checkpoint`) | Revalidate local bytes and policy; accept with matching `resume_checkpoint_id`. |
+| `PAUSED` (`MANUAL`, available) / any | Explicit `POST /v1/jobs/{id}/resume` (`jobs:control`, owner+subject, idempotent) | `QUEUED` / same latest | Ready for bound device claim carrying exact `resume_checkpoint`. |
+| `LEASED` or `RUNNING` / resume attempt | Pre-launch `RejectAttempt` with `DECLINE_REASON_CHECKPOINT_UNAVAILABLE` | `PAUSED` (`unavailable_reason` set) / `DECLINED` | Refund if `RUNNING`; leave paused with visible reason; never silently restart at record 1. |
+| `QUEUED`, `LEASED`, `RUNNING`, or `CHECKPOINTING` | Explicit `POST /v1/jobs/{id}/pause` (`mode: CHECKPOINT`, `jobs:control`, idempotent) | `PAUSED` (if `QUEUED`) or `pause_pending: true` (if live) | Delivered via `HeartbeatResponse` (5 s bound), `RenewLeaseResponse`, and `AcceptAttemptResponse`. |
+
+- **Accounting and loop bounds.** A committed cooperative pause refunds the accepted execution attempt charge once, so a default `max_execution_attempts: 1` job can pause and finish. Attempt IDs and fencing tokens always increase. At most 20 committed pauses per job and at most 2 consecutive zero-progress pauses are permitted.
+- **Control idempotency and authorization.** `POST /v1/jobs/{id}/pause` and `POST /v1/jobs/{id}/resume` require caller scope `jobs:control`, matching owner and subject (404 for foreign callers, 403 for missing scope), and an `Idempotency-Key` header persisted per `(owner, subject, job_id, operation, idempotency_key)` so replays across lost responses or later attempts never re-pause or double-resume.
+
+The following illustrative batch checkpoint messages correspond to the OpenAPI `batch` and `batchPaused` examples.
+
+```textproto HeartbeatRequest
+capabilities {
+  os: OPERATING_SYSTEM_WINDOWS
+  architecture: ARCHITECTURE_AMD64
+  logical_cpu_cores: 4
+  memory_mib: 4096
+  supported_commands { command_id: "sum" workspace_id: "demo" }
+  supported_commands { command_id: "batch" workspace_id: "demo" }
+  checkpoint { version: 1 format_version: 1 runtime_version: 1 }
+}
+availability: AVAILABILITY_READY
+```
+
+```textproto ClaimWorkRequest
+checkpoint_version: 1
+```
+
+```textproto ClaimWorkResponse
+offer {
+  attempt { job_id: "J3" attempt_id: "A3" fencing_token: 1 }
+  job {
+    command_id: "batch"
+    arguments: "10000"
+    workspace_id: "demo"
+    requirements {
+      logical_cpu_cores: 1
+      memory_mib: 64
+      os: OPERATING_SYSTEM_ANY
+      architecture: ARCHITECTURE_ANY
+    }
+    timeout_seconds: 300
+    retry_policy { max_execution_attempts: 1 }
+    checkpoint_policy { version: 1 format_version: 1 runtime_version: 1 }
+  }
+  offer { expires_at { seconds: 1798452010 } remaining_ms: 10000 }
+}
+```
+
+```textproto BeginCheckpointRequest
+attempt { job_id: "J3" attempt_id: "A3" fencing_token: 1 }
+reason: PAUSE_REASON_OWNER_ACTIVITY
+```
+
+```textproto BeginCheckpointResponse
+grant { expires_at { seconds: 1798452032 } remaining_ms: 22000 }
+job_state: JOB_STATE_CHECKPOINTING
+attempt_state: ATTEMPT_STATE_CHECKPOINTING
+replayed: false
+```
+
+```textproto CommitCheckpointRequest
+attempt { job_id: "J3" attempt_id: "A3" fencing_token: 1 }
+reason: PAUSE_REASON_OWNER_ACTIVITY
+confirmed_process_exited: true
+confirmed_files_verified: true
+manifest {
+  format_version: 1
+  runtime_version: 1
+  processed_records: 4500
+  total_records: 10000
+  input_digest: "3ac8d6f9ee8b4c9896592f8bc40eb0574cd9d70d1ee652822ca99d3d3ab08c8f"
+  manifest_digest: "1111111111111111111111111111111111111111111111111111111111111111"
+  segment_count: 1
+  total_bytes: 103500
+}
+```
+
+```textproto CommitCheckpointResponse
+replayed: false
+job_state: JOB_STATE_PAUSED
+attempt_state: ATTEMPT_STATE_CHECKPOINTED
+checkpoint {
+  checkpoint_id: "C1"
+  job_id: "J3"
+  source_attempt_id: "A3"
+  device_id: "W1"
+  format_version: 1
+  runtime_version: 1
+  processed_records: 4500
+  total_records: 10000
+  input_digest: "3ac8d6f9ee8b4c9896592f8bc40eb0574cd9d70d1ee652822ca99d3d3ab08c8f"
+  manifest_digest: "1111111111111111111111111111111111111111111111111111111111111111"
+  generation: 1
+}
+```

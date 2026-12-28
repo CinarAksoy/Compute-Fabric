@@ -125,11 +125,12 @@ func newHarness(t *testing.T) *harness {
 	dir := t.TempDir()
 	roots := makePKI(t, dir)
 	callers := []map[string]any{
-		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest(token)), "scopes": []string{"jobs:submit", "jobs:read", "devices:read"}},
-		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("rotated")), "scopes": []string{"jobs:read", "jobs:submit"}},
-		{"owner": "owner", "subject": "other", "sha256": hex.EncodeToString(store.Digest("foreign")), "scopes": []string{"jobs:read"}},
-		{"owner": "other", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("other-owner")), "scopes": []string{"jobs:read", "devices:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest(token)), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("rotated")), "scopes": []string{"jobs:read", "jobs:submit", "jobs:control"}},
+		{"owner": "owner", "subject": "other", "sha256": hex.EncodeToString(store.Digest("foreign")), "scopes": []string{"jobs:read", "jobs:control"}},
+		{"owner": "other", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("other-owner")), "scopes": []string{"jobs:read", "jobs:control", "devices:read"}},
 		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("limited")), "scopes": []string{"devices:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("no-control")), "scopes": []string{"jobs:submit", "jobs:read", "devices:read"}},
 	}
 	data, err := json.Marshal(callers)
 	must(t, err)

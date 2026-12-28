@@ -34,6 +34,8 @@ func (h HTTP) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/jobs", h.submit)
 	mux.HandleFunc("GET /v1/jobs/{id}", h.getJob)
+	mux.HandleFunc("POST /v1/jobs/{id}/pause", h.pauseJob)
+	mux.HandleFunc("POST /v1/jobs/{id}/resume", h.resumeJob)
 	mux.HandleFunc("GET /v1/devices", h.devices)
 	mux.HandleFunc("POST /v1/enrollments", h.enroll)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +68,8 @@ func handleError(w http.ResponseWriter, err error) {
 		failure(w, 404, "NOT_FOUND", "Job not found.")
 	case codes.AlreadyExists:
 		failure(w, 409, "IDEMPOTENCY_CONFLICT", "Submission key is already in use.")
+	case codes.FailedPrecondition:
+		failure(w, 409, "STATE_CONFLICT", "Job cannot perform the requested transition in its current state.")
 	default:
 		failure(w, 503, "UNAVAILABLE", "Controller temporarily unavailable.")
 	}
@@ -230,13 +234,17 @@ var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
 
 func normalize(m map[string]any) (scheduler.Spec, error) {
 	s := scheduler.Spec{Command: "sum", Workspace: "demo", Requirements: scheduler.Requirements{OS: "ANY", Arch: "ANY"}, Retry: scheduler.Retry{Max: 1}}
-	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy"}) ||
-		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo") || m["workspace_id"] != "demo" {
+	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy", "checkpoint_policy"}) ||
+		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo" && m["command_id"] != "batch") || m["workspace_id"] != "demo" {
 		return s, scheduler.Invalid()
 	}
 	s.Command = m["command_id"].(string)
 	a, ok := m["arguments"].([]any)
-	if !ok || len(a) != 2 {
+	expectedArgs := 2
+	if s.Command == "batch" {
+		expectedArgs = 1
+	}
+	if !ok || len(a) != expectedArgs {
 		return s, scheduler.Invalid()
 	}
 	for _, v := range a {
@@ -246,12 +254,19 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 		}
 		s.Arguments = append(s.Arguments, arg)
 	}
-	if s.Command == "sum" {
+	switch s.Command {
+	case "sum":
 		if _, err := demo.Sum(s.Arguments); err != nil {
 			return s, scheduler.Invalid()
 		}
-	} else if _, _, err := demo.GPUArguments(s.Arguments); err != nil {
-		return s, scheduler.Invalid()
+	case "gpu_demo":
+		if _, _, err := demo.GPUArguments(s.Arguments); err != nil {
+			return s, scheduler.Invalid()
+		}
+	case "batch":
+		if _, err := demo.BatchArguments(s.Arguments); err != nil {
+			return s, scheduler.Invalid()
+		}
 	}
 	r, ok := m["requirements"].(map[string]any)
 	if !ok || !fields(r, []string{"logical_cpu_cores", "memory_mib"}, []string{"os", "architecture", "gpu"}) {
@@ -295,6 +310,21 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 		}
 		s.Requirements.GPU = &scheduler.GPURequirements{Version: version, Runtime: scheduler.GPURuntime, MinVRAM: vram}
 	} else if s.Command == "gpu_demo" {
+		return s, scheduler.Invalid()
+	}
+	if raw, exists := m["checkpoint_policy"]; exists {
+		cp, ok := raw.(map[string]any)
+		if s.Command != "batch" || !ok || !fields(cp, []string{"version", "format_version", "runtime_version"}, nil) {
+			return s, scheduler.Invalid()
+		}
+		v, ok1 := integer(cp["version"], scheduler.CheckpointVersion, scheduler.CheckpointVersion)
+		fv, ok2 := integer(cp["format_version"], scheduler.CheckpointFormatVersion, scheduler.CheckpointFormatVersion)
+		rv, ok3 := integer(cp["runtime_version"], scheduler.CheckpointRuntimeVersion, scheduler.CheckpointRuntimeVersion)
+		if !ok1 || !ok2 || !ok3 {
+			return s, scheduler.Invalid()
+		}
+		s.Checkpoint = &scheduler.CheckpointPolicy{Version: v, FormatVersion: fv, RuntimeVersion: rv}
+	} else if s.Command == "batch" {
 		return s, scheduler.Invalid()
 	}
 	s.Timeout, valid = integer(m["timeout_seconds"], 1, 300)
@@ -368,6 +398,66 @@ func (h HTTP) getJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := h.Store.GetJob(r.Context(), c.Owner, c.Subject, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) pauseJob(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "jobs:control")
+	if !ok {
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
+		invalid(w)
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	if !fields(m, []string{"mode"}, nil) || m["mode"] != "CHECKPOINT" {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.PauseJob(r.Context(), c.Owner, c.Subject, id, keys[0], []byte(`{"mode":"CHECKPOINT"}`))
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) resumeJob(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "jobs:control")
+	if !ok {
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
+		invalid(w)
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	if !fields(m, nil, nil) {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.ResumeJob(r.Context(), c.Owner, c.Subject, id, keys[0], []byte(`{}`))
 	if err != nil {
 		handleError(w, err)
 		return

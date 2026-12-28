@@ -41,9 +41,25 @@ const MinGPUDriver = 9000
 const MinGPUVRAM = 256
 const MaxMemoryMiB = 1048576
 
-var gpuIDPattern = regexp.MustCompile(`^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+const CheckpointVersion uint32 = 1
+const CheckpointFormatVersion uint32 = 1
+const CheckpointRuntimeVersion uint32 = 1
+const MaxPauseCycles = 20
+const MaxZeroProgressPauses = 2
+const MaxCheckpointSegments = 1000
+const MaxCheckpointTotalBytes uint64 = 256 << 20
 
-func ValidGPUId(id string) bool { return gpuIDPattern.MatchString(id) }
+var gpuIDPattern = regexp.MustCompile(`^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func ValidGPUId(id string) bool  { return gpuIDPattern.MatchString(id) }
+func ValidSHA256(id string) bool { return sha256Pattern.MatchString(id) }
+
+type CheckpointPolicy struct {
+	Version        uint32 `json:"version"`
+	FormatVersion  uint32 `json:"format_version"`
+	RuntimeVersion uint32 `json:"runtime_version"`
+}
 
 type Retry struct {
 	Max     uint32 `json:"max_execution_attempts"`
@@ -51,12 +67,13 @@ type Retry struct {
 	Loss    bool   `json:"retry_on_loss"`
 }
 type Spec struct {
-	Command      string       `json:"command_id"`
-	Arguments    []string     `json:"arguments"`
-	Workspace    string       `json:"workspace_id"`
-	Requirements Requirements `json:"requirements"`
-	Timeout      uint32       `json:"timeout_seconds"`
-	Retry        Retry        `json:"retry_policy"`
+	Command      string            `json:"command_id"`
+	Arguments    []string          `json:"arguments"`
+	Workspace    string            `json:"workspace_id"`
+	Requirements Requirements      `json:"requirements"`
+	Timeout      uint32            `json:"timeout_seconds"`
+	Retry        Retry             `json:"retry_policy"`
+	Checkpoint   *CheckpointPolicy `json:"checkpoint_policy,omitempty"`
 }
 
 func ParseSpec(data []byte) (Spec, error) {
@@ -71,6 +88,7 @@ func enumName(value fmt.Stringer, prefix string) string {
 func OS(v pb.OperatingSystem) string        { return enumName(v, "OPERATING_SYSTEM_") }
 func Arch(v pb.Architecture) string         { return enumName(v, "ARCHITECTURE_") }
 func Availability(v pb.Availability) string { return enumName(v, "AVAILABILITY_") }
+func PauseReason(v pb.PauseReason) string   { return enumName(v, "PAUSE_REASON_") }
 func JobState(s string) pb.JobState         { return pb.JobState(pb.JobState_value["JOB_STATE_"+s]) }
 func AttemptState(s string) pb.AttemptState {
 	return pb.AttemptState(pb.AttemptState_value["ATTEMPT_STATE_"+s])
@@ -83,6 +101,9 @@ func (s Spec) Proto() *pb.JobSpec {
 		RetryPolicy:  &pb.RetryPolicy{MaxExecutionAttempts: s.Retry.Max, RetryOnFailure: s.Retry.Failure, RetryOnLoss: s.Retry.Loss}}
 	if r.GPU != nil {
 		job.Requirements.Gpu = &pb.GpuRequirements{Version: r.GPU.Version, Runtime: r.GPU.Runtime, MinVramMib: r.GPU.MinVRAM}
+	}
+	if s.Checkpoint != nil {
+		job.CheckpointPolicy = &pb.CheckpointPolicy{Version: s.Checkpoint.Version, FormatVersion: s.Checkpoint.FormatVersion, RuntimeVersion: s.Checkpoint.RuntimeVersion}
 	}
 	return job
 }
@@ -106,15 +127,29 @@ func MatchesResources(job *pb.JobSpec, c *pb.Capabilities) bool {
 
 // SelectDevice returns one stable GPU UUID for a GPU job, or an empty ID for
 // CPU work. Age is the elapsed time since the capability heartbeat committed.
-func SelectDevice(job *pb.JobSpec, c *pb.Capabilities, version uint32, age time.Duration, selected string) (string, bool) {
+func SelectDevice(job *pb.JobSpec, c *pb.Capabilities, gpuVersion uint32, age time.Duration, selected string) (string, bool) {
+	return SelectDeviceWithCheckpoint(job, c, gpuVersion, c.GetCheckpoint().GetVersion(), age, selected)
+}
+
+// SelectDeviceWithCheckpoint enforces both GPU and cooperative checkpoint
+// version compatibility so legacy Workers never receive checkpoint assignments.
+func SelectDeviceWithCheckpoint(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, checkpointVersion uint32, age time.Duration, selected string) (string, bool) {
 	if !MatchesResources(job, c) {
 		return "", false
 	}
 	r := job.Requirements.Gpu
 	if job.CommandId == "sum" {
-		return "", r == nil && selected == ""
+		return "", r == nil && job.CheckpointPolicy == nil && selected == ""
 	}
-	if job.CommandId != "gpu_demo" || r == nil || r.Version != GPUVersion || r.Runtime != GPURuntime || r.MinVramMib < MinGPUVRAM || r.MinVramMib > MaxMemoryMiB || version != GPUVersion || c.GetGpu().GetVersion() != GPUVersion || age < 0 || c.Os != pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS || c.Architecture != pb.Architecture_ARCHITECTURE_AMD64 {
+	if job.CommandId == "batch" {
+		cp := job.CheckpointPolicy
+		cc := c.GetCheckpoint()
+		return "", r == nil && selected == "" && cp != nil &&
+			cp.Version == CheckpointVersion && cp.FormatVersion == CheckpointFormatVersion && cp.RuntimeVersion == CheckpointRuntimeVersion &&
+			checkpointVersion == CheckpointVersion && cc != nil &&
+			cc.Version == CheckpointVersion && cc.FormatVersion == cp.FormatVersion && cc.RuntimeVersion == cp.RuntimeVersion
+	}
+	if job.CommandId != "gpu_demo" || job.CheckpointPolicy != nil || r == nil || r.Version != GPUVersion || r.Runtime != GPURuntime || r.MinVramMib < MinGPUVRAM || r.MinVramMib > MaxMemoryMiB || gpuVersion != GPUVersion || c.GetGpu().GetVersion() != GPUVersion || age < 0 || c.Os != pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS || c.Architecture != pb.Architecture_ARCHITECTURE_AMD64 {
 		return "", false
 	}
 	chosen := ""
@@ -178,18 +213,24 @@ func Unauthenticated() error {
 func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 	c := r.GetCapabilities()
 	if c == nil || c.Os < 1 || c.Os > 2 || c.Architecture < 1 || c.Architecture > 2 ||
-		c.LogicalCpuCores > 64 || c.MemoryMib > 1048576 || len(c.SupportedCommands) > 2 ||
+		c.LogicalCpuCores > 64 || c.MemoryMib > 1048576 || len(c.SupportedCommands) > 3 ||
 		r.Availability < 1 || r.Availability > 3 {
 		return Invalid()
 	}
 	commands := map[string]bool{}
 	for _, p := range c.SupportedCommands {
-		if p == nil || (p.CommandId != "sum" && p.CommandId != "gpu_demo") || p.WorkspaceId != "demo" || commands[p.CommandId] {
+		if p == nil || (p.CommandId != "sum" && p.CommandId != "gpu_demo" && p.CommandId != "batch") || p.WorkspaceId != "demo" || commands[p.CommandId] {
 			return Invalid()
 		}
 		commands[p.CommandId] = true
 	}
 	if commands["gpu_demo"] && (c.GetGpu().GetVersion() != GPUVersion || c.Os != pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS || c.Architecture != pb.Architecture_ARCHITECTURE_AMD64) {
+		return Invalid()
+	}
+	if commands["batch"] && (c.Checkpoint == nil || c.Checkpoint.Version != CheckpointVersion || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
+		return Invalid()
+	}
+	if c.Checkpoint != nil && (c.Checkpoint.Version != CheckpointVersion || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
 		return Invalid()
 	}
 	if c.Gpu != nil {
@@ -203,6 +244,38 @@ func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 			}
 			ids[g.Id] = true
 		}
+	}
+	return nil
+}
+
+func ValidPauseReason(r pb.PauseReason) bool {
+	return r == pb.PauseReason_PAUSE_REASON_OWNER_ACTIVITY || r == pb.PauseReason_PAUSE_REASON_MANUAL
+}
+
+func ValidDetail(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func ValidateCheckpointManifest(m *pb.CheckpointManifest, expectedTotal uint64, expectedInputDigest string) error {
+	if m == nil || m.FormatVersion != CheckpointFormatVersion || m.RuntimeVersion != CheckpointRuntimeVersion ||
+		m.TotalRecords != expectedTotal || m.ProcessedRecords > m.TotalRecords ||
+		m.InputDigest != expectedInputDigest || !ValidSHA256(m.InputDigest) || !ValidSHA256(m.ManifestDigest) ||
+		m.SegmentCount > MaxCheckpointSegments || m.TotalBytes > MaxCheckpointTotalBytes {
+		return Invalid()
+	}
+	if m.ProcessedRecords == 0 && (m.SegmentCount != 0 || m.TotalBytes != 0) {
+		return Invalid()
+	}
+	if m.ProcessedRecords > 0 && (m.SegmentCount == 0 || m.TotalBytes == 0) {
+		return Invalid()
 	}
 	return nil
 }

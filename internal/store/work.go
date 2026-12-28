@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
@@ -15,22 +16,36 @@ import (
 func noWork(reason pb.NoWorkReason) *pb.ClaimWorkResponse {
 	return &pb.ClaimWorkResponse{Assignment: &pb.ClaimWorkResponse_NoWork{NoWork: &pb.NoWork{Reason: reason, RetryAfterMs: 2000}}}
 }
-func offer(j Job, a Attempt, now time.Time) (*pb.ClaimWorkResponse, error) {
+
+func offer(ctx context.Context, tx pgx.Tx, j Job, a Attempt, now time.Time) (*pb.ClaimWorkResponse, error) {
 	spec, err := scheduler.ParseSpec(j.Spec)
 	if err != nil {
 		return nil, err
 	}
+	var resume *pb.CheckpointRef
+	if a.ResumeCheckpoint != nil {
+		cp, err := loadCheckpoint(ctx, tx, *a.ResumeCheckpoint)
+		if err != nil {
+			return nil, err
+		}
+		resume = cp.Proto()
+	}
 	return &pb.ClaimWorkResponse{Assignment: &pb.ClaimWorkResponse_Offer{Offer: &pb.WorkOffer{
-		Attempt: &pb.AttemptRef{JobId: ID("J", j.ID), AttemptId: ID("A", a.ID), FencingToken: uint64(a.Fence)},
-		Job:     spec.Proto(), Offer: scheduler.Grant(a.Expires, now, scheduler.OfferDuration), SelectedGpuId: a.GPU}}}, nil
+		Attempt:          &pb.AttemptRef{JobId: ID("J", j.ID), AttemptId: ID("A", a.ID), FencingToken: uint64(a.Fence)},
+		Job:              spec.Proto(),
+		Offer:            scheduler.Grant(a.Expires, now, scheduler.OfferDuration),
+		SelectedGpuId:    a.GPU,
+		ResumeCheckpoint: resume,
+	}}}, nil
 }
+
 func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkRequest) (out *pb.ClaimWorkResponse, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		d, err := authorize(ctx, tx, now, w)
 		if err != nil {
 			return err
 		}
-		if r.GetGpuVersion() > scheduler.GPUVersion {
+		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointVersion {
 			return scheduler.Invalid()
 		}
 		if !d.fresh(now) {
@@ -41,9 +56,9 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			out = noWork(pb.NoWorkReason_NO_WORK_REASON_NOT_READY)
 			return nil
 		}
-		a, err := scanAttempt(tx.QueryRow(ctx, "SELECT "+attemptFields+" FROM attempts WHERE device=$1 AND state IN ('OFFERED','RUNNING')", w.ID))
+		a, err := scanAttempt(tx.QueryRow(ctx, "SELECT "+attemptFields+" FROM attempts WHERE device=$1 AND state IN ('OFFERED','RUNNING','CHECKPOINTING')", w.ID))
 		if err == nil {
-			if a.State == "RUNNING" || (a.GPU != nil && r.GetGpuVersion() != scheduler.GPUVersion) {
+			if a.State == "RUNNING" || a.State == "CHECKPOINTING" || (a.GPU != nil && r.GetGpuVersion() != scheduler.GPUVersion) {
 				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
 				return nil
 			}
@@ -51,7 +66,15 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			if err != nil {
 				return err
 			}
-			out, err = offer(j, a, now)
+			spec, err := scheduler.ParseSpec(j.Spec)
+			if err != nil {
+				return err
+			}
+			if spec.Checkpoint != nil && r.GetCheckpointVersion() != scheduler.CheckpointVersion {
+				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
+				return nil
+			}
+			out, err = offer(ctx, tx, j, a, now)
 			return err
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -61,34 +84,44 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		if err = proto.Unmarshal(d.Capabilities, &caps); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, "SELECT "+jobFields+" FROM jobs WHERE owner=$1 AND state='QUEUED' ORDER BY id", d.Owner)
+		rows, err := tx.Query(ctx, "SELECT "+jobFields+" FROM jobs WHERE owner=$1 AND (state='QUEUED' OR (state='PAUSED' AND pause_reason='OWNER_ACTIVITY' AND unavailable_reason IS NULL)) ORDER BY id", d.Owner)
+		if err != nil {
+			return err
+		}
+		candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Job, error) { return scanJob(row) })
 		if err != nil {
 			return err
 		}
 		var chosen *Job
 		var selected *string
-		for rows.Next() {
-			j, err := scanJob(rows)
-			if err != nil {
-				rows.Close()
-				return err
+		for _, j := range candidates {
+			if j.State == "PAUSED" && j.CurrentCheckpoint == nil {
+				continue
 			}
 			spec, err := scheduler.ParseSpec(j.Spec)
 			if err != nil {
-				rows.Close()
 				return err
 			}
-			if gpu, eligible := scheduler.SelectDevice(spec.Proto(), &caps, r.GetGpuVersion(), now.Sub(*d.Heartbeat), ""); eligible {
-				chosen = &j
-				if gpu != "" {
-					selected = &gpu
-				}
-				break
+			gpu, eligible := scheduler.SelectDeviceWithCheckpoint(spec.Proto(), &caps, r.GetGpuVersion(), r.GetCheckpointVersion(), now.Sub(*d.Heartbeat), "")
+			if !eligible {
+				continue
 			}
-		}
-		rows.Close()
-		if err = rows.Err(); err != nil {
-			return err
+			if j.CurrentCheckpoint != nil {
+				cp, err := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint)
+				if err != nil {
+					return err
+				}
+				cc := caps.GetCheckpoint()
+				if cp.Device != w.ID || cc == nil || cc.FormatVersion != cp.FormatVersion || cc.RuntimeVersion != cp.RuntimeVersion {
+					continue
+				}
+			}
+			candidate := j
+			chosen = &candidate
+			if gpu != "" {
+				selected = &gpu
+			}
+			break
 		}
 		if chosen == nil {
 			out = noWork(pb.NoWorkReason_NO_WORK_REASON_NO_ELIGIBLE_JOB)
@@ -98,14 +131,14 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		if j.Fence >= scheduler.MaxID {
 			return scheduler.Precondition()
 		}
-		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration), GPU: selected}
-		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU).Scan(&a.ID); err != nil {
+		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration), GPU: selected, ResumeCheckpoint: j.CurrentCheckpoint}
+		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id,resume_checkpoint) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU, a.ResumeCheckpoint).Scan(&a.ID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET latest=$1,fence=$2,state='LEASED' WHERE id=$3", a.ID, a.Fence, j.ID); err != nil {
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET latest=$1,fence=$2,state='LEASED',pause_reason=NULL,unavailable_reason=NULL WHERE id=$3", a.ID, a.Fence, j.ID); err != nil {
 			return err
 		}
-		out, err = offer(j, a, now)
+		out, err = offer(ctx, tx, j, a, now)
 		return err
 	})
 	return
@@ -146,6 +179,7 @@ func reference(ctx context.Context, tx pgx.Tx, now time.Time, w identity.Worker,
 	}
 	return j, a, nil
 }
+
 func (s *Store) Accept(ctx context.Context, w identity.Worker, r *pb.AcceptAttemptRequest) (out *pb.AcceptAttemptResponse, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		j, a, err := reference(ctx, tx, now, w, r.GetAttempt())
@@ -155,8 +189,11 @@ func (s *Store) Accept(ctx context.Context, w identity.Worker, r *pb.AcceptAttem
 		if (a.GPU == nil && r.SelectedGpuId != nil) || (a.GPU != nil && r.GetSelectedGpuId() != *a.GPU) {
 			return scheduler.Precondition()
 		}
+		if (a.ResumeCheckpoint == nil && r.ResumeCheckpointId != nil) || (a.ResumeCheckpoint != nil && r.GetResumeCheckpointId() != ID("C", *a.ResumeCheckpoint)) {
+			return scheduler.Precondition()
+		}
 		if a.State == "RUNNING" {
-			out = &pb.AcceptAttemptResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), Replayed: true}
+			out = &pb.AcceptAttemptResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), Replayed: true, PauseRequested: j.PauseRequested}
 			return nil
 		}
 		if a.State != "OFFERED" {
@@ -176,26 +213,37 @@ func (s *Store) Accept(ctx context.Context, w identity.Worker, r *pb.AcceptAttem
 		if _, err = tx.Exec(ctx, "UPDATE jobs SET state='RUNNING',used=used+1 WHERE id=$1", j.ID); err != nil {
 			return err
 		}
-		out = &pb.AcceptAttemptResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration)}
+		out = &pb.AcceptAttemptResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), PauseRequested: j.PauseRequested}
 		return nil
 	})
 	return
 }
+
 func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttemptRequest) (out *pb.RejectAttemptResponse, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		j, a, err := reference(ctx, tx, now, w, r.GetAttempt())
 		if err != nil {
 			return err
 		}
-		if !r.GetConfirmedNeverLaunched() || r.Reason < 1 || r.Reason > 5 {
+		if !r.GetConfirmedNeverLaunched() || r.Reason < 1 || r.Reason > 6 {
 			return scheduler.Invalid()
 		}
-		out = &pb.RejectAttemptResponse{JobState: scheduler.JobState("QUEUED"), AttemptState: scheduler.AttemptState("DECLINED")}
+		if r.Detail != nil && !scheduler.ValidDetail(*r.Detail) {
+			return scheduler.Invalid()
+		}
+		if r.Reason == pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE && a.ResumeCheckpoint == nil {
+			return scheduler.Invalid()
+		}
 		if a.State == "DECLINED" {
-			if a.Decline == nil || *a.Decline != int32(r.Reason) {
+			sameDetail := (a.DeclineDetail == nil && r.Detail == nil) || (a.DeclineDetail != nil && r.Detail != nil && *a.DeclineDetail == *r.Detail)
+			if a.Decline == nil || *a.Decline != int32(r.Reason) || !sameDetail {
 				return scheduler.Conflict()
 			}
-			out.Replayed = true
+			ackJob := "QUEUED"
+			if a.AckJob != nil {
+				ackJob = *a.AckJob
+			}
+			out = &pb.RejectAttemptResponse{Replayed: true, JobState: scheduler.JobState(ackJob), AttemptState: scheduler.AttemptState("DECLINED")}
 			return nil
 		}
 		if a.State != "OFFERED" && a.State != "RUNNING" {
@@ -204,26 +252,52 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		if a.State == "RUNNING" {
 			j.Used--
 		}
-		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='DECLINED',decline=$1,ack_job='QUEUED' WHERE id=$2", int32(r.Reason), a.ID); err != nil {
+		nextJobState := "QUEUED"
+		var pauseReason *string
+		var unavailable *string
+		if r.Reason == pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE {
+			nextJobState = "PAUSED"
+			reason := "MANUAL"
+			pauseReason = &reason
+			detail := "CHECKPOINT_UNAVAILABLE"
+			if r.Detail != nil {
+				detail = *r.Detail
+			}
+			unavailable = &detail
+		} else if j.PauseRequested {
+			nextJobState = "PAUSED"
+			reason := "MANUAL"
+			pauseReason = &reason
+		}
+		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='DECLINED',decline=$1,decline_detail=$2,ack_job=$3 WHERE id=$4", int32(r.Reason), r.Detail, nextJobState, a.ID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, "UPDATE jobs SET state='QUEUED',used=$1 WHERE id=$2", j.Used, j.ID)
-		return err
+		if nextJobState == "PAUSED" {
+			_, err = tx.Exec(ctx, "UPDATE jobs SET state='PAUSED',used=$1,pause_reason=$2,unavailable_reason=$3,pause_requested=false,pause_requested_attempt=NULL WHERE id=$4", j.Used, pauseReason, unavailable, j.ID)
+		} else {
+			_, err = tx.Exec(ctx, "UPDATE jobs SET state='QUEUED',used=$1 WHERE id=$2", j.Used, j.ID)
+		}
+		if err != nil {
+			return err
+		}
+		out = &pb.RejectAttemptResponse{JobState: scheduler.JobState(nextJobState), AttemptState: scheduler.AttemptState("DECLINED")}
+		return nil
 	})
 	return
 }
+
 func (s *Store) Renew(ctx context.Context, w identity.Worker, r *pb.RenewLeaseRequest) (out *pb.RenewLeaseResponse, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
-		_, a, err := reference(ctx, tx, now, w, r.GetAttempt())
+		j, a, err := reference(ctx, tx, now, w, r.GetAttempt())
 		if err != nil {
 			return err
 		}
 		sequence := r.RenewalSequence
-		if a.State != "RUNNING" || sequence == 0 {
+		if (a.State != "RUNNING" && a.State != "CHECKPOINTING") || sequence == 0 {
 			return scheduler.Precondition()
 		}
 		if sequence == a.Renewal {
-			out = &pb.RenewLeaseResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), RenewalSequence: sequence, Replayed: true}
+			out = &pb.RenewLeaseResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), RenewalSequence: sequence, Replayed: true, PauseRequested: j.PauseRequested}
 			return nil
 		}
 		if uint64(sequence) != uint64(a.Renewal)+1 {
@@ -233,11 +307,205 @@ func (s *Store) Renew(ctx context.Context, w identity.Worker, r *pb.RenewLeaseRe
 		if _, err = tx.Exec(ctx, "UPDATE attempts SET expires=$1,renewal=$2 WHERE id=$3", a.Expires, sequence, a.ID); err != nil {
 			return err
 		}
-		out = &pb.RenewLeaseResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), RenewalSequence: sequence}
+		out = &pb.RenewLeaseResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), RenewalSequence: sequence, PauseRequested: j.PauseRequested}
 		return nil
 	})
 	return
 }
+
+func (s *Store) BeginCheckpoint(ctx context.Context, w identity.Worker, r *pb.BeginCheckpointRequest) (out *pb.BeginCheckpointResponse, err error) {
+	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
+		j, a, err := reference(ctx, tx, now, w, r.GetAttempt())
+		if err != nil {
+			return err
+		}
+		if !scheduler.ValidPauseReason(r.Reason) {
+			return scheduler.Invalid()
+		}
+		spec, err := scheduler.ParseSpec(j.Spec)
+		if err != nil {
+			return err
+		}
+		if spec.Checkpoint == nil {
+			return scheduler.Precondition()
+		}
+		reason := scheduler.PauseReason(r.Reason)
+		if j.PauseRequested {
+			reason = "MANUAL"
+		}
+		if a.State == "CHECKPOINTING" {
+			if reason == "MANUAL" && (a.PauseReason == nil || *a.PauseReason != "MANUAL") {
+				if _, err = tx.Exec(ctx, "UPDATE attempts SET pause_reason='MANUAL' WHERE id=$1", a.ID); err != nil {
+					return err
+				}
+				if _, err = tx.Exec(ctx, "UPDATE jobs SET pause_reason='MANUAL' WHERE id=$1", j.ID); err != nil {
+					return err
+				}
+			}
+			out = &pb.BeginCheckpointResponse{
+				Grant:        scheduler.Grant(a.Expires, now, scheduler.LeaseDuration),
+				JobState:     pb.JobState_JOB_STATE_CHECKPOINTING,
+				AttemptState: pb.AttemptState_ATTEMPT_STATE_CHECKPOINTING,
+				Replayed:     true,
+			}
+			return nil
+		}
+		if a.State != "RUNNING" || j.PauseCount >= scheduler.MaxPauseCycles {
+			return scheduler.Precondition()
+		}
+		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='CHECKPOINTING', pause_reason=$1 WHERE id=$2", reason, a.ID); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET state='CHECKPOINTING', pause_reason=$1 WHERE id=$2", reason, j.ID); err != nil {
+			return err
+		}
+		out = &pb.BeginCheckpointResponse{
+			Grant:        scheduler.Grant(a.Expires, now, scheduler.LeaseDuration),
+			JobState:     pb.JobState_JOB_STATE_CHECKPOINTING,
+			AttemptState: pb.AttemptState_ATTEMPT_STATE_CHECKPOINTING,
+			Replayed:     false,
+		}
+		return nil
+	})
+	return
+}
+
+func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.CommitCheckpointRequest) (out *pb.CommitCheckpointResponse, err error) {
+	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
+		j, a, err := reference(ctx, tx, now, w, r.GetAttempt())
+		if err != nil {
+			return err
+		}
+		if !r.GetConfirmedProcessExited() || !r.GetConfirmedFilesVerified() || !scheduler.ValidPauseReason(r.Reason) {
+			return scheduler.Invalid()
+		}
+		spec, err := scheduler.ParseSpec(j.Spec)
+		if err != nil {
+			return err
+		}
+		if spec.Checkpoint == nil {
+			return scheduler.Precondition()
+		}
+		total, err := demo.BatchArguments(spec.Arguments)
+		if err != nil {
+			return err
+		}
+		if err = scheduler.ValidateCheckpointManifest(r.Manifest, total, demo.BatchInputDigest(total)); err != nil {
+			return err
+		}
+		canonical := proto.CloneOf(r)
+		canonical.ProtoReflect().SetUnknown(nil)
+		canonical.Attempt.ProtoReflect().SetUnknown(nil)
+		canonical.Manifest.ProtoReflect().SetUnknown(nil)
+		if a.State == "CHECKPOINTED" {
+			var saved pb.CommitCheckpointRequest
+			if err = proto.Unmarshal(a.CheckpointPayload, &saved); err != nil {
+				return err
+			}
+			if !proto.Equal(&saved, canonical) {
+				return scheduler.Conflict()
+			}
+			cp, err := loadCheckpoint(ctx, tx, *a.CommittedCheckpoint)
+			if err != nil {
+				return err
+			}
+			out = &pb.CommitCheckpointResponse{
+				Replayed:     true,
+				JobState:     pb.JobState_JOB_STATE_PAUSED,
+				AttemptState: pb.AttemptState_ATTEMPT_STATE_CHECKPOINTED,
+				Checkpoint:   cp.Proto(),
+			}
+			return nil
+		}
+		if a.State != "RUNNING" && a.State != "CHECKPOINTING" {
+			return scheduler.Precondition()
+		}
+		if j.PauseCount >= scheduler.MaxPauseCycles || j.Used < 1 {
+			return scheduler.Precondition()
+		}
+		nextGen := uint32(1)
+		var prevProcessed uint64
+		if j.CurrentCheckpoint != nil {
+			prev, err := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint)
+			if err != nil {
+				return err
+			}
+			if prev.Device != w.ID || r.Manifest.ProcessedRecords < prev.ProcessedRecords {
+				return scheduler.Precondition()
+			}
+			nextGen = prev.Generation + 1
+			prevProcessed = prev.ProcessedRecords
+		}
+		if nextGen > scheduler.MaxPauseCycles {
+			return scheduler.Precondition()
+		}
+		zeroProgress := 0
+		if r.Manifest.ProcessedRecords == prevProcessed {
+			zeroProgress = j.ZeroProgressPauses + 1
+		}
+		if zeroProgress > scheduler.MaxZeroProgressPauses {
+			return scheduler.Precondition()
+		}
+		effectiveReason := scheduler.PauseReason(r.Reason)
+		if j.PauseRequested || (a.PauseReason != nil && *a.PauseReason == "MANUAL") {
+			effectiveReason = "MANUAL"
+		}
+		payload, err := proto.Marshal(canonical)
+		if err != nil {
+			return err
+		}
+		cp := Checkpoint{
+			Job:              j.ID,
+			Attempt:          a.ID,
+			Device:           w.ID,
+			Generation:       nextGen,
+			FormatVersion:    r.Manifest.FormatVersion,
+			RuntimeVersion:   r.Manifest.RuntimeVersion,
+			ProcessedRecords: r.Manifest.ProcessedRecords,
+			TotalRecords:     r.Manifest.TotalRecords,
+			InputDigest:      r.Manifest.InputDigest,
+			ManifestDigest:   r.Manifest.ManifestDigest,
+			SegmentCount:     r.Manifest.SegmentCount,
+			TotalBytes:       r.Manifest.TotalBytes,
+			PauseReason:      effectiveReason,
+			CreatedAt:        now,
+		}
+		err = tx.QueryRow(ctx, `INSERT INTO checkpoints(
+			job,attempt,device,generation,format_version,runtime_version,
+			processed_records,total_records,input_digest,manifest_digest,
+			segment_count,total_bytes,pause_reason,created_at
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+			cp.Job, cp.Attempt, cp.Device, cp.Generation, cp.FormatVersion, cp.RuntimeVersion,
+			cp.ProcessedRecords, cp.TotalRecords, cp.InputDigest, cp.ManifestDigest,
+			cp.SegmentCount, cp.TotalBytes, cp.PauseReason, cp.CreatedAt,
+		).Scan(&cp.ID)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='CHECKPOINTED', committed_checkpoint=$1, pause_reason=$2, checkpoint_payload=$3, ack_job='PAUSED' WHERE id=$4",
+			cp.ID, effectiveReason, payload, a.ID); err != nil {
+			return err
+		}
+		// Atomically update checkpoint pointer, refund current execution charge once,
+		// clear pending pause flag, and release live slot indexes.
+		if _, err = tx.Exec(ctx, `UPDATE jobs SET state='PAUSED', used=used-1, current_checkpoint=$1,
+			pause_reason=$2, pause_requested=false, pause_requested_attempt=NULL,
+			pause_count=pause_count+1, zero_progress_pauses=$3, unavailable_reason=NULL
+			WHERE id=$4`,
+			cp.ID, effectiveReason, zeroProgress, j.ID); err != nil {
+			return err
+		}
+		out = &pb.CommitCheckpointResponse{
+			Replayed:     false,
+			JobState:     pb.JobState_JOB_STATE_PAUSED,
+			AttemptState: pb.AttemptState_ATTEMPT_STATE_CHECKPOINTED,
+			Checkpoint:   cp.Proto(),
+		}
+		return nil
+	})
+	return
+}
+
 func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResultRequest) (out *pb.ReportResultResponse, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		j, a, err := reference(ctx, tx, now, w, r.GetAttempt())
@@ -264,7 +532,7 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 			out = &pb.ReportResultResponse{Replayed: true, JobState: scheduler.JobState(*a.AckJob), AttemptState: scheduler.AttemptState(a.State)}
 			return nil
 		}
-		if a.State != "RUNNING" {
+		if a.State != "RUNNING" && a.State != "CHECKPOINTING" {
 			return scheduler.Precondition()
 		}
 		jobState, attemptState := "SUCCEEDED", "SUCCEEDED"
@@ -282,7 +550,7 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		if _, err = tx.Exec(ctx, "UPDATE attempts SET state=$1,result=$2,ack_job=$3 WHERE id=$4", attemptState, payload, jobState, a.ID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1 WHERE id=$2", jobState, j.ID); err != nil {
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL WHERE id=$2", jobState, j.ID); err != nil {
 			return err
 		}
 		out = &pb.ReportResultResponse{JobState: scheduler.JobState(jobState), AttemptState: scheduler.AttemptState(attemptState)}

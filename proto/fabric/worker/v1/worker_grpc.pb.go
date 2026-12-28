@@ -19,12 +19,14 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	WorkerService_Heartbeat_FullMethodName     = "/fabric.worker.v1.WorkerService/Heartbeat"
-	WorkerService_ClaimWork_FullMethodName     = "/fabric.worker.v1.WorkerService/ClaimWork"
-	WorkerService_AcceptAttempt_FullMethodName = "/fabric.worker.v1.WorkerService/AcceptAttempt"
-	WorkerService_RejectAttempt_FullMethodName = "/fabric.worker.v1.WorkerService/RejectAttempt"
-	WorkerService_RenewLease_FullMethodName    = "/fabric.worker.v1.WorkerService/RenewLease"
-	WorkerService_ReportResult_FullMethodName  = "/fabric.worker.v1.WorkerService/ReportResult"
+	WorkerService_Heartbeat_FullMethodName        = "/fabric.worker.v1.WorkerService/Heartbeat"
+	WorkerService_ClaimWork_FullMethodName        = "/fabric.worker.v1.WorkerService/ClaimWork"
+	WorkerService_AcceptAttempt_FullMethodName    = "/fabric.worker.v1.WorkerService/AcceptAttempt"
+	WorkerService_RejectAttempt_FullMethodName    = "/fabric.worker.v1.WorkerService/RejectAttempt"
+	WorkerService_RenewLease_FullMethodName       = "/fabric.worker.v1.WorkerService/RenewLease"
+	WorkerService_ReportResult_FullMethodName     = "/fabric.worker.v1.WorkerService/ReportResult"
+	WorkerService_BeginCheckpoint_FullMethodName  = "/fabric.worker.v1.WorkerService/BeginCheckpoint"
+	WorkerService_CommitCheckpoint_FullMethodName = "/fabric.worker.v1.WorkerService/CommitCheckpoint"
 )
 
 // WorkerServiceClient is the client API for WorkerService service.
@@ -41,6 +43,8 @@ type WorkerServiceClient interface {
 	RejectAttempt(ctx context.Context, in *RejectAttemptRequest, opts ...grpc.CallOption) (*RejectAttemptResponse, error)
 	RenewLease(ctx context.Context, in *RenewLeaseRequest, opts ...grpc.CallOption) (*RenewLeaseResponse, error)
 	ReportResult(ctx context.Context, in *ReportResultRequest, opts ...grpc.CallOption) (*ReportResultResponse, error)
+	BeginCheckpoint(ctx context.Context, in *BeginCheckpointRequest, opts ...grpc.CallOption) (*BeginCheckpointResponse, error)
+	CommitCheckpoint(ctx context.Context, in *CommitCheckpointRequest, opts ...grpc.CallOption) (*CommitCheckpointResponse, error)
 }
 
 type workerServiceClient struct {
@@ -111,6 +115,26 @@ func (c *workerServiceClient) ReportResult(ctx context.Context, in *ReportResult
 	return out, nil
 }
 
+func (c *workerServiceClient) BeginCheckpoint(ctx context.Context, in *BeginCheckpointRequest, opts ...grpc.CallOption) (*BeginCheckpointResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BeginCheckpointResponse)
+	err := c.cc.Invoke(ctx, WorkerService_BeginCheckpoint_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerServiceClient) CommitCheckpoint(ctx context.Context, in *CommitCheckpointRequest, opts ...grpc.CallOption) (*CommitCheckpointResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CommitCheckpointResponse)
+	err := c.cc.Invoke(ctx, WorkerService_CommitCheckpoint_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WorkerServiceServer is the server API for WorkerService service.
 // All implementations must embed UnimplementedWorkerServiceServer
 // for forward compatibility.
@@ -125,6 +149,8 @@ type WorkerServiceServer interface {
 	RejectAttempt(context.Context, *RejectAttemptRequest) (*RejectAttemptResponse, error)
 	RenewLease(context.Context, *RenewLeaseRequest) (*RenewLeaseResponse, error)
 	ReportResult(context.Context, *ReportResultRequest) (*ReportResultResponse, error)
+	BeginCheckpoint(context.Context, *BeginCheckpointRequest) (*BeginCheckpointResponse, error)
+	CommitCheckpoint(context.Context, *CommitCheckpointRequest) (*CommitCheckpointResponse, error)
 	mustEmbedUnimplementedWorkerServiceServer()
 }
 
@@ -152,6 +178,12 @@ func (UnimplementedWorkerServiceServer) RenewLease(context.Context, *RenewLeaseR
 }
 func (UnimplementedWorkerServiceServer) ReportResult(context.Context, *ReportResultRequest) (*ReportResultResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportResult not implemented")
+}
+func (UnimplementedWorkerServiceServer) BeginCheckpoint(context.Context, *BeginCheckpointRequest) (*BeginCheckpointResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method BeginCheckpoint not implemented")
+}
+func (UnimplementedWorkerServiceServer) CommitCheckpoint(context.Context, *CommitCheckpointRequest) (*CommitCheckpointResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CommitCheckpoint not implemented")
 }
 func (UnimplementedWorkerServiceServer) mustEmbedUnimplementedWorkerServiceServer() {}
 func (UnimplementedWorkerServiceServer) testEmbeddedByValue()                       {}
@@ -282,6 +314,42 @@ func _WorkerService_ReportResult_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _WorkerService_BeginCheckpoint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BeginCheckpointRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).BeginCheckpoint(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_BeginCheckpoint_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).BeginCheckpoint(ctx, req.(*BeginCheckpointRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerService_CommitCheckpoint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CommitCheckpointRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).CommitCheckpoint(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_CommitCheckpoint_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).CommitCheckpoint(ctx, req.(*CommitCheckpointRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // WorkerService_ServiceDesc is the grpc.ServiceDesc for WorkerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -312,6 +380,14 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReportResult",
 			Handler:    _WorkerService_ReportResult_Handler,
+		},
+		{
+			MethodName: "BeginCheckpoint",
+			Handler:    _WorkerService_BeginCheckpoint_Handler,
+		},
+		{
+			MethodName: "CommitCheckpoint",
+			Handler:    _WorkerService_CommitCheckpoint_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

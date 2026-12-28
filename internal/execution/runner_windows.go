@@ -243,13 +243,46 @@ func (r Runner) run(ctx context.Context, args []string, attempt string, timeout 
 	if e == nil && outcome != pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
 		slog.Info("process launched", "attempt", attempt, "pid", pi.ProcessId)
 		outcome = pb.ResultOutcome_RESULT_OUTCOME_EXITED
+		var checkpointSignaled bool
+		var checkpointDeadline time.Duration
+		var checkpointReason string
 		for {
 			if ctx.Err() != nil || !guard.Continue() {
 				outcome = pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP
 				break
 			}
-			if Clock() >= started+timeout {
+			now := Clock()
+			if now >= started+timeout {
 				outcome = pb.ResultOutcome_RESULT_OUTCOME_TIMED_OUT
+				break
+			}
+			if !checkpointSignaled && guard.CheckpointRequested != nil && guard.CheckpointFile != "" {
+				if reason, grace, ok := guard.CheckpointRequested(); ok {
+					checkpointSignaled = true
+					checkpointReason = reason
+					checkpointDeadline = min(now+grace, started+timeout-time.Second)
+					reqFile := guard.CheckpointFile
+					onSignal := guard.OnCheckpointSignal
+					go func() {
+						if err := localstate.Write(reqFile, []byte(reason)); err != nil {
+							slog.Warn("checkpoint signal write failed", "attempt", attempt, "error", err.Error())
+						}
+						if onSignal != nil {
+							onSignal(reason)
+						}
+					}()
+					slog.Info("checkpoint signaled", "attempt", attempt, "reason", reason, "grace_ms", grace.Milliseconds())
+				}
+			}
+			if checkpointSignaled && checkpointReason == "MANUAL" && guard.CheckpointRequested != nil {
+				if reason, grace, ok := guard.CheckpointRequested(); ok && reason == "OWNER_ACTIVITY" {
+					checkpointReason = reason
+					checkpointDeadline = min(checkpointDeadline, now+grace)
+				}
+			}
+			if checkpointSignaled && now >= checkpointDeadline {
+				slog.Warn("checkpoint save deadline exceeded; terminating process tree", "attempt", attempt, "reason", checkpointReason)
+				outcome = pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP
 				break
 			}
 			event, e := windows.WaitForSingleObject(pi.Process, 25)

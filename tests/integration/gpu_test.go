@@ -109,10 +109,24 @@ func TestGPUStorageUpgradePreservesCPUHistory(t *testing.T) {
 	before := h.job(id)
 	h.stop()
 	// Restore the exact v1 attempt layout while preserving old rows and bytes.
-	h.exec("ALTER TABLE attempts DROP COLUMN selected_gpu_id")
-	h.exec("DELETE FROM fabric_schema WHERE version=2")
+	h.exec(`
+		DROP TABLE job_controls;
+		ALTER TABLE attempts DROP COLUMN selected_gpu_id, DROP COLUMN resume_checkpoint, DROP COLUMN committed_checkpoint, DROP COLUMN pause_reason, DROP COLUMN checkpoint_payload, DROP COLUMN decline_detail;
+		ALTER TABLE jobs DROP COLUMN current_checkpoint, DROP COLUMN pause_reason, DROP COLUMN pause_requested, DROP COLUMN pause_requested_attempt, DROP COLUMN pause_count, DROP COLUMN zero_progress_pauses, DROP COLUMN unavailable_reason;
+		DROP TABLE checkpoints;
+		DROP SEQUENCE checkpoint_ids;
+		DROP INDEX live_job;
+		DROP INDEX live_device;
+		CREATE UNIQUE INDEX live_job ON attempts(job) WHERE state IN ('OFFERED','RUNNING');
+		CREATE UNIQUE INDEX live_device ON attempts(device) WHERE state IN ('OFFERED','RUNNING');
+		ALTER TABLE jobs DROP CONSTRAINT jobs_state_check;
+		ALTER TABLE jobs ADD CONSTRAINT jobs_state_check CHECK (state IN ('QUEUED','LEASED','RUNNING','SUCCEEDED','FAILED','LOST'));
+		ALTER TABLE attempts DROP CONSTRAINT attempts_state_check;
+		ALTER TABLE attempts ADD CONSTRAINT attempts_state_check CHECK (state IN ('OFFERED','RUNNING','DECLINED','EXPIRED','SUCCEEDED','FAILED','LOST'));
+		DELETE FROM fabric_schema WHERE version >= 2;
+	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 2)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 3)
 	equal(t, h.job(id), before)
 	code, out, _ := h.request(http.MethodPost, "/v1/jobs", token, "before-upgrade", sum)
 	equal(t, code, 200)

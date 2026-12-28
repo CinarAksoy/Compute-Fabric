@@ -105,6 +105,7 @@ def validate_shared_examples(document, pool, examples):
         "JobState": "JOB_STATE_",
         "AttemptState": "ATTEMPT_STATE_",
         "DeclineReason": "DECLINE_REASON_",
+        "PauseReason": "PAUSE_REASON_",
     }
     for name, prefix in enum_prefixes.items():
         descriptor = pool.FindEnumTypeByName(f"fabric.worker.v1.{name}")
@@ -140,10 +141,10 @@ def validate_shared_examples(document, pool, examples):
 
     gpu = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["gpuCompleted"]["value"]
     device = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["gpu"]["value"]["devices"][0]
-    gpu_offer = examples["ClaimWorkResponse"][-1].offer
+    gpu_offer = examples["ClaimWorkResponse"][2].offer
     gpu_accept = examples["AcceptAttemptRequest"][-1]
     gpu_report = examples["ReportResultRequest"][-1]
-    gpu_caps = examples["HeartbeatRequest"][-1].capabilities.gpu
+    gpu_caps = examples["HeartbeatRequest"][1].capabilities.gpu
     gpu_spec = MessageToDict(gpu_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
     gpu_spec["requirements"]["os"] = gpu_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
     gpu_spec["requirements"]["architecture"] = gpu_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
@@ -152,7 +153,7 @@ def validate_shared_examples(document, pool, examples):
     gpu_result = gpu["latest_attempt"]["result"]
     gpu_output = json.loads(gpu_report.result.stdout.data)
     if not (
-        examples["ClaimWorkRequest"][-1].gpu_version == 1 == gpu_caps.version
+        examples["ClaimWorkRequest"][1].gpu_version == 1 == gpu_caps.version
         and gpu_offer.attempt == gpu_accept.attempt == gpu_report.attempt
         and gpu["job_id"] == gpu_offer.attempt.job_id
         and gpu["latest_attempt"]["attempt_id"] == gpu_offer.attempt.attempt_id
@@ -165,6 +166,35 @@ def validate_shared_examples(document, pool, examples):
     ):
         raise ValueError("Worked HTTP and protobuf GPU examples disagree")
     print("GPU capability, version, selected UUID, normalized request and CPU-verified checksum examples agree")
+
+    batch = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batchPaused"]["value"]
+    batch_device = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batch"]["value"]["devices"][0]
+    batch_offer = examples["ClaimWorkResponse"][-1].offer
+    batch_begin = examples["BeginCheckpointRequest"][-1]
+    batch_commit = examples["CommitCheckpointRequest"][-1]
+    batch_commit_resp = examples["CommitCheckpointResponse"][-1]
+    batch_caps = examples["HeartbeatRequest"][-1].capabilities.checkpoint
+    batch_spec = MessageToDict(batch_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    batch_spec["requirements"]["os"] = batch_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
+    batch_spec["requirements"]["architecture"] = batch_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
+    cp_dict = MessageToDict(batch_commit_resp.checkpoint, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    cp_dict["processed_records"] = int(cp_dict["processed_records"])
+    cp_dict["total_records"] = int(cp_dict["total_records"])
+    if batch_spec != batch["spec"] or MessageToDict(batch_caps, preserving_proto_field_name=True, always_print_fields_with_no_presence=True) != batch_device["capabilities"]["checkpoint"]:
+        raise ValueError("Batch normalized request or checkpoint capability examples disagree")
+    if not (
+        examples["ClaimWorkRequest"][-1].checkpoint_version == 1 == batch_caps.version
+        and batch_offer.attempt == batch_begin.attempt == batch_commit.attempt
+        and batch["job_id"] == batch_offer.attempt.job_id
+        and batch["latest_attempt"]["attempt_id"] == batch_offer.attempt.attempt_id
+        and batch["latest_attempt"]["state"] == "CHECKPOINTED"
+        and batch["latest_attempt"]["committed_checkpoint_id"] == batch_commit_resp.checkpoint.checkpoint_id
+        and batch["current_checkpoint"] == cp_dict
+        and batch_commit.HasField("confirmed_process_exited") and batch_commit.confirmed_process_exited
+        and batch_commit.HasField("confirmed_files_verified") and batch_commit.confirmed_files_verified
+    ):
+        raise ValueError("Worked HTTP and protobuf batch checkpoint examples disagree")
+    print("Batch checkpoint capability, version, normalized request, manifest, and commit examples agree")
 
 
 def validate_enrollment_example(document):

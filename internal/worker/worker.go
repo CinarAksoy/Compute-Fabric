@@ -2,14 +2,18 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/checkpoint"
 	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
@@ -23,10 +27,12 @@ import (
 )
 
 const (
-	rpcTimeout    = 3 * time.Second
-	cooldown      = 2 * time.Second
-	stopMargin    = 5 * time.Second
-	cleanupMargin = time.Second
+	rpcTimeout                   = 3 * time.Second
+	cooldown                     = 2 * time.Second
+	stopMargin                   = 5 * time.Second
+	cleanupMargin                = time.Second
+	defaultOwnerCheckpointGrace  = 4 * time.Second
+	defaultManualCheckpointGrace = 15 * time.Second
 )
 
 type Worker struct {
@@ -38,19 +44,35 @@ type Worker struct {
 	ActivityProbe                                   func() telemetry.Activity
 	GPU                                             *telemetry.GPUInventory
 	GPUExecutable                                   string
+	BatchExecutable                                 string
+	BatchExtraArgs                                  []string // Test-only pacing/barrier flags; never populated from job args.
+	CheckpointGrace                                 time.Duration
+	ManualCheckpointGrace                           time.Duration
 	activityRefresh                                 chan chan bool
 	connected, announcedReady, busy, denied, unsafe atomic.Bool
 	lastHeartbeat                                   atomic.Int64
+	pauseTarget                                     atomic.Value
 	kick                                            chan struct{}
 	lastAttempt                                     int64
+}
+
+type pendingCheckpoint struct {
+	Request      []byte `json:"request"`
+	JobID        string `json:"job_id"`
+	AttemptID    string `json:"attempt_id"`
+	NewManifest  string `json:"new_manifest"`
+	PrevManifest string `json:"prev_manifest"`
 }
 
 func Stopped(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, "stop"))
 	return !os.IsNotExist(err)
 }
+func (w *Worker) hardBlocked(ctx context.Context) bool {
+	return ctx.Err() != nil || Stopped(w.Runner.State) || w.denied.Load() || w.unsafe.Load() || !time.Now().Before(w.Expires)
+}
 func (w *Worker) blocked(ctx context.Context) bool {
-	return ctx.Err() != nil || Stopped(w.Runner.State) || w.denied.Load() || w.unsafe.Load() || !time.Now().Before(w.Expires) || !w.idleAllowed()
+	return w.hardBlocked(ctx) || !w.idleAllowed()
 }
 func (w *Worker) idleAllowed() bool { return w.Idle == nil || w.Idle.Allowed(execution.Clock()) }
 func (w *Worker) observeActivity() {
@@ -127,11 +149,24 @@ func (w *Worker) capabilities() *pb.Capabilities {
 			c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: "gpu_demo", WorkspaceId: "demo"})
 		}
 	}
+	if w.BatchExecutable != "" && w.batchRunner().Configured() {
+		c.Checkpoint = &pb.CheckpointCapabilities{
+			Version:        scheduler.CheckpointVersion,
+			FormatVersion:  scheduler.CheckpointFormatVersion,
+			RuntimeVersion: scheduler.CheckpointRuntimeVersion,
+		}
+		c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: "batch", WorkspaceId: "demo"})
+	}
 	return c
 }
 func (w *Worker) gpuRunner() execution.Runner {
 	runner := w.Runner
 	runner.Executable = w.GPUExecutable
+	return runner
+}
+func (w *Worker) batchRunner() execution.Runner {
+	runner := w.Runner
+	runner.Executable = w.BatchExecutable
 	return runner
 }
 func (w *Worker) available(ctx context.Context, busy bool) pb.Availability {
@@ -146,6 +181,16 @@ func (w *Worker) notify() {
 	case w.kick <- struct{}{}:
 	default:
 	}
+}
+func attemptKey(ref *pb.AttemptRef) string {
+	if ref == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s:%s:%d", ref.JobId, ref.AttemptId, ref.FencingToken)
+}
+func (w *Worker) isPauseRequested(ref *pb.AttemptRef) bool {
+	v, ok := w.pauseTarget.Load().(string)
+	return ok && v != "" && v == attemptKey(ref)
 }
 func (w *Worker) rpcError(err error) {
 	if err == nil {
@@ -189,7 +234,7 @@ func (w *Worker) heartbeat(ctx, ownerCtx context.Context) {
 		availability := w.availability(ownerCtx, w.busy.Load(), caps)
 		start := execution.Clock()
 		call, cancel := context.WithTimeout(ctx, rpcTimeout)
-		_, err := w.Client.Heartbeat(call, &pb.HeartbeatRequest{Capabilities: caps, Availability: availability})
+		reply, err := w.Client.Heartbeat(call, &pb.HeartbeatRequest{Capabilities: caps, Availability: availability})
 		cancel()
 		if err != nil {
 			// Heartbeat failures are retried at the bounded cadence; avoid a tight loop.
@@ -202,6 +247,11 @@ func (w *Worker) heartbeat(ctx, ownerCtx context.Context) {
 			w.announcedReady.Store(false)
 		} else {
 			w.lastHeartbeat.Store(int64(start))
+			if target := reply.GetPauseRequestedAttempt(); target != nil {
+				w.pauseTarget.Store(attemptKey(target))
+			} else {
+				w.pauseTarget.Store("")
+			}
 			wasConnected := w.connected.Swap(true)
 			w.announcedReady.Store(availability == pb.Availability_AVAILABILITY_READY)
 			if !wasConnected {
@@ -231,8 +281,13 @@ func (w *Worker) heartbeat(ctx, ownerCtx context.Context) {
 }
 func (w *Worker) attemptPath() string { return filepath.Join(w.Runner.State, "last-"+w.Device) }
 func (w *Worker) pendingPath() string { return filepath.Join(w.Runner.State, "result-"+w.Device) }
+func (w *Worker) pendingCheckpointPath() string {
+	return filepath.Join(w.Runner.State, "checkpoint-"+w.Device)
+}
+
 func (w *Worker) Run(ctx context.Context) error {
 	w.kick = make(chan struct{}, 1)
+	w.pauseTarget.Store("")
 	if err := w.Runner.Recover(); err != nil {
 		w.unsafe.Store(true)
 		slog.Error("startup cleanup unavailable; admission blocked")
@@ -255,7 +310,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		go w.monitorActivity(hbCtx)
 	}
 	done := make(chan struct{})
-	// An outstanding report is replayed before admission is enabled.
+	// Outstanding reports or checkpoint commits are reconciled before admission is enabled.
 	w.busy.Store(true)
 	go func() { defer close(done); w.heartbeat(hbCtx, ctx) }()
 	defer func() { cancel(); <-done }()
@@ -278,6 +333,22 @@ func (w *Worker) Run(ctx context.Context) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	if data, err := os.ReadFile(w.pendingCheckpointPath()); err == nil {
+		var pending pendingCheckpoint
+		if json.Unmarshal(data, &pending) != nil || len(pending.Request) == 0 {
+			return errors.New("invalid pending checkpoint journal")
+		}
+		var req pb.CommitCheckpointRequest
+		if proto.Unmarshal(pending.Request, &req) != nil || req.Attempt == nil || req.Manifest == nil {
+			return errors.New("invalid pending checkpoint request")
+		}
+		if !w.unsafe.Load() && !w.sendCheckpoint(&pending, &req, ctx) {
+			w.unsafe.Store(true)
+			slog.Warn("pending checkpoint unresolved; restart to retry")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	w.busy.Store(false)
 	w.notify()
 	slog.Info("worker started", "device", w.Device)
@@ -288,9 +359,13 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			continue
 		}
+		caps := w.capabilities()
 		start := execution.Clock()
 		call, cancel := context.WithTimeout(ctx, rpcTimeout)
-		reply, err := w.Client.ClaimWork(call, &pb.ClaimWorkRequest{GpuVersion: w.capabilities().GetGpu().GetVersion()})
+		reply, err := w.Client.ClaimWork(call, &pb.ClaimWorkRequest{
+			GpuVersion:        caps.GetGpu().GetVersion(),
+			CheckpointVersion: caps.GetCheckpoint().GetVersion(),
+		})
 		cancel()
 		if err != nil {
 			w.rpcError(err)
@@ -328,8 +403,17 @@ func (w *Worker) remember(n int64) bool {
 	return true
 }
 func (w *Worker) decline(ref *pb.AttemptRef, reason pb.DeclineReason) {
+	w.declineWithDetail(ref, reason, "")
+}
+func (w *Worker) declineWithDetail(ref *pb.AttemptRef, reason pb.DeclineReason, detail string) {
 	confirmed := true
 	request := &pb.RejectAttemptRequest{Attempt: ref, ConfirmedNeverLaunched: &confirmed, Reason: reason}
+	if detail != "" {
+		if len(detail) > 128 {
+			detail = detail[:128]
+		}
+		request.Detail = &detail
+	}
 	deadline := execution.Clock() + 10*time.Second
 	for execution.Clock() < deadline {
 		call, cancel := rpcContext(context.Background(), deadline)
@@ -356,15 +440,23 @@ func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) b
 	if w.available(ctx, false) != pb.Availability_AVAILABILITY_READY || !policy.Matches(j, w.capabilities(), selected) || j.TimeoutSeconds < 1 || j.TimeoutSeconds > 300 {
 		return false
 	}
-	if j.CommandId == "gpu_demo" {
+	switch j.CommandId {
+	case "gpu_demo":
 		if w.Idle == nil || w.GPU == nil || !w.gpuRunner().Ready() {
 			return false
 		}
 		_, _, err := demo.GPUArguments(j.Arguments)
 		return err == nil
+	case "batch":
+		if w.BatchExecutable == "" || !w.batchRunner().Ready() || j.CheckpointPolicy == nil {
+			return false
+		}
+		_, err := demo.BatchArguments(j.Arguments)
+		return err == nil
+	default:
+		_, err := demo.Sum(j.Arguments)
+		return err == nil
 	}
-	_, err := demo.Sum(j.Arguments)
-	return err == nil
 }
 func (w *Worker) refreshJob(ctx context.Context, j *pb.JobSpec, selected string) bool {
 	if !w.validJob(ctx, j, selected) {
@@ -375,6 +467,65 @@ func (w *Worker) refreshJob(ctx context.Context, j *pb.JobSpec, selected string)
 	}
 	return w.validJob(ctx, j, selected)
 }
+
+func (w *Worker) verifyResumeCheckpoint(j *pb.JobSpec, cp *pb.CheckpointRef) (string, error) {
+	if cp == nil {
+		return "", nil
+	}
+	if cp.DeviceId != w.Device {
+		return "", errors.New("checkpoint belongs to different device")
+	}
+	total, err := demo.BatchArguments(j.Arguments)
+	if err != nil {
+		return "", err
+	}
+	if cp.TotalRecords != total || cp.InputDigest != demo.BatchInputDigest(total) {
+		return "", errors.New("checkpoint input mismatch")
+	}
+	jobDir, err := checkpoint.JobDir(w.Runner.Workspace, cp.JobId)
+	if err != nil {
+		return "", errors.New("checkpoint workspace missing")
+	}
+	manifestName := checkpoint.ManifestFilename(cp.Generation)
+	processed := cp.ProcessedRecords
+	_, _, _, err = checkpoint.VerifyManifest(jobDir, "manifests", manifestName, checkpoint.Binding{
+		FormatVersion:    cp.FormatVersion,
+		RuntimeVersion:   cp.RuntimeVersion,
+		JobID:            cp.JobId,
+		SourceAttemptID:  cp.SourceAttemptId,
+		DeviceID:         w.Device,
+		TotalRecords:     total,
+		InputDigest:      cp.InputDigest,
+		ManifestDigest:   cp.ManifestDigest,
+		Generation:       cp.Generation,
+		ProcessedRecords: &processed,
+	})
+	if err != nil {
+		return "", err
+	}
+	return manifestName, nil
+}
+
+func sanitizeDetail(err error) string {
+	if err == nil {
+		return "CHECKPOINT_UNAVAILABLE"
+	}
+	s := strings.Map(func(r rune) rune {
+		if r >= 0x20 && r <= 0x7e {
+			return r
+		}
+		return ' '
+	}, err.Error())
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "CHECKPOINT_UNAVAILABLE"
+	}
+	if len(s) > 128 {
+		s = s[:128]
+	}
+	return s
+}
+
 func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Duration) {
 	ref := offer.Attempt
 	if ref == nil || ref.FencingToken < 1 || ref.FencingToken > scheduler.MaxID {
@@ -396,15 +547,38 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	if selected != "" && !scheduler.ValidGPUId(selected) {
 		return
 	}
+	resume := offer.GetResumeCheckpoint()
+	var resumeManifest string
+	var resumeID *string
+	if resume != nil {
+		if offer.Job.GetCommandId() != "batch" {
+			return
+		}
+		name, verifyErr := w.verifyResumeCheckpoint(offer.Job, resume)
+		if verifyErr != nil {
+			slog.Warn("resume checkpoint unavailable before accept", "attempt", ref.AttemptId, "checkpoint", resume.CheckpointId, "error", verifyErr.Error())
+			if w.remember(n) {
+				w.declineWithDetail(ref, pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE, sanitizeDetail(verifyErr))
+			}
+			return
+		}
+		resumeManifest = name
+		id := resume.CheckpointId
+		resumeID = &id
+	}
 	reason := pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
 	var deadline, grantStart time.Duration
+	var manualPause atomic.Bool
 	for execution.Clock() < offerEnd && w.refreshJob(ctx, offer.Job, selected) {
 		grantStart = execution.Clock()
 		call, cancel := rpcContext(ctx, offerEnd)
-		ack, err := w.Client.AcceptAttempt(call, &pb.AcceptAttemptRequest{Attempt: ref, SelectedGpuId: offer.SelectedGpuId})
+		ack, err := w.Client.AcceptAttempt(call, &pb.AcceptAttemptRequest{Attempt: ref, SelectedGpuId: offer.SelectedGpuId, ResumeCheckpointId: resumeID})
 		cancel()
 		if err == nil {
 			deadline = grantDeadline(grantStart, ack.Grant, scheduler.LeaseDuration) - stopMargin
+			if ack.GetPauseRequested() {
+				manualPause.Store(true)
+			}
 			reason = pb.DeclineReason_DECLINE_REASON_GRANT_TOO_LATE
 			break
 		}
@@ -438,37 +612,130 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	slog.Info("lease accepted", "attempt", ref.AttemptId, "safe_ms", (deadline - execution.Clock()).Milliseconds())
 	runCtx, cancel := context.WithCancel(ctx)
 	renewed := make(chan struct{})
-	go func() { defer close(renewed); w.renew(runCtx, ref, grantStart, &liveUntil) }()
-	allowed := func() bool {
-		return !w.blocked(ctx) && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
-	}
+	isBatch := offer.Job.GetCommandId() == "batch"
+	go func() { defer close(renewed); w.renew(runCtx, ref, grantStart, &liveUntil, &manualPause) }()
+
 	var ownerInterrupted atomic.Bool
-	guard := execution.Guard{Launch: func() bool {
-		if !w.refreshActivity(ctx) {
-			ownerInterrupted.Store(true)
-			return false
+	var checkpointUnavailable atomic.Bool
+	var checkpointUnavailableDetail atomic.Value
+	checkpointUnavailableDetail.Store("")
+	var pauseCause atomic.Value
+	pauseCause.Store("")
+
+	var runner execution.Runner
+	var args []string
+	var layout checkpoint.Layout
+	if isBatch {
+		var layoutErr error
+		layout, layoutErr = checkpoint.PrepareLayout(w.Runner.Workspace, ref.JobId, ref.AttemptId)
+		if layoutErr != nil {
+			cancel()
+			<-renewed
+			w.decline(ref, pb.DeclineReason_DECLINE_REASON_OTHER)
+			return
 		}
-		valid := w.refreshJob(ctx, offer.Job, selected)
-		// A driver refresh may have taken time. Sample owner input again after
-		// that operation, before either CreateProcess or thread resume.
-		if valid && selected != "" {
-			valid = w.refreshActivity(ctx) && w.validJob(ctx, offer.Job, selected)
+		runner = w.batchRunner()
+		runner.Workspace = layout.StageDir
+		args = []string{
+			"--total", offer.Job.Arguments[0],
+			"--job-id", ref.JobId,
+			"--attempt-id", ref.AttemptId,
+			"--device-id", w.Device,
+			"--job-dir", layout.JobDir,
+			"--request-file", layout.RequestFile,
+			"--stage-dir", layout.StageDir,
 		}
-		if !w.idleAllowed() {
-			ownerInterrupted.Store(true)
+		if resume != nil {
+			args = append(args,
+				"--resume-manifest", resumeManifest,
+				"--resume-digest", resume.ManifestDigest,
+				"--resume-generation", strconv.FormatUint(uint64(resume.Generation), 10),
+			)
 		}
-		return valid
-	}, Continue: func() bool {
-		if !w.idleAllowed() {
-			ownerInterrupted.Store(true)
+		if len(w.BatchExtraArgs) > 0 {
+			args = append(args, w.BatchExtraArgs...)
 		}
-		return allowed()
-	}}
-	runner, args := w.Runner, offer.Job.Arguments
-	if selected != "" {
-		runner = w.gpuRunner()
-		args = append(append([]string(nil), args...), selected, strconv.FormatUint(uint64(offer.Job.Requirements.Gpu.MinVramMib), 10))
+	} else {
+		runner, args = w.Runner, offer.Job.Arguments
+		if selected != "" {
+			runner = w.gpuRunner()
+			args = append(append([]string(nil), args...), selected, strconv.FormatUint(uint64(offer.Job.Requirements.Gpu.MinVramMib), 10))
+		}
 	}
+
+	guard := execution.Guard{
+		Launch: func() bool {
+			if !w.refreshActivity(ctx) {
+				ownerInterrupted.Store(true)
+				return false
+			}
+			valid := w.refreshJob(ctx, offer.Job, selected)
+			if valid && selected != "" {
+				valid = w.refreshActivity(ctx) && w.validJob(ctx, offer.Job, selected)
+			}
+			if valid && isBatch && resume != nil {
+				if _, err := w.verifyResumeCheckpoint(offer.Job, resume); err != nil {
+					checkpointUnavailable.Store(true)
+					checkpointUnavailableDetail.Store(sanitizeDetail(err))
+					return false
+				}
+			}
+			if !w.idleAllowed() {
+				ownerInterrupted.Store(true)
+			}
+			return valid
+		},
+		Continue: func() bool {
+			if isBatch {
+				// Hard stops (emergency stop, auth denial, cert expiry, lease deadline)
+				// immediately terminate even during a cooperative save.
+				return !w.hardBlocked(ctx) && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
+			}
+			if !w.idleAllowed() {
+				ownerInterrupted.Store(true)
+			}
+			return !w.blocked(ctx) && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
+		},
+	}
+
+	if isBatch {
+		ownerGrace := w.CheckpointGrace
+		if ownerGrace <= 0 {
+			ownerGrace = defaultOwnerCheckpointGrace
+		}
+		manualGrace := w.ManualCheckpointGrace
+		if manualGrace <= 0 {
+			manualGrace = defaultManualCheckpointGrace
+		}
+		guard.CheckpointFile = layout.RequestFile
+		guard.CheckpointRequested = func() (string, time.Duration, bool) {
+			if !w.idleAllowed() {
+				ownerInterrupted.Store(true)
+				pauseCause.Store("OWNER_ACTIVITY")
+				return "OWNER_ACTIVITY", ownerGrace, true
+			}
+			if manualPause.Load() || w.isPauseRequested(ref) {
+				pauseCause.Store("MANUAL")
+				return "MANUAL", manualGrace, true
+			}
+			return "", 0, false
+		}
+		guard.OnCheckpointSignal = func(reason string) {
+			pr := pb.PauseReason_PAUSE_REASON_OWNER_ACTIVITY
+			if reason == "MANUAL" {
+				pr = pb.PauseReason_PAUSE_REASON_MANUAL
+			}
+			call, stopCall := context.WithTimeout(runCtx, rpcTimeout)
+			defer stopCall()
+			_, err := w.Client.BeginCheckpoint(call, &pb.BeginCheckpointRequest{Attempt: ref, Reason: pr})
+			if err != nil {
+				slog.Warn("begin checkpoint RPC failed; continuing local save", "attempt", ref.AttemptId, "code", status.Code(err).String())
+			} else {
+				slog.Info("checkpoint acknowledged by controller", "attempt", ref.AttemptId, "reason", reason)
+			}
+		}
+	}
+
 	outcome, err := runner.Run(runCtx, args, ref.AttemptId, time.Duration(offer.Job.TimeoutSeconds)*time.Second, guard)
 	if ownerInterrupted.Load() && w.Idle != nil {
 		w.Idle.Reset(execution.Clock())
@@ -476,6 +743,14 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	cancel()
 	<-renewed
 	if errors.Is(err, execution.ErrNotLaunched) {
+		if isBatch {
+			checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
+		}
+		if checkpointUnavailable.Load() {
+			detail, _ := checkpointUnavailableDetail.Load().(string)
+			w.declineWithDetail(ref, pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE, detail)
+			return
+		}
 		reason := pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
 		if selected != "" && w.idleAllowed() {
 			reason = pb.DeclineReason_DECLINE_REASON_RESOURCES_UNAVAILABLE
@@ -488,6 +763,42 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		slog.Error("process cleanup uncertain; admission blocked", "attempt", ref.AttemptId)
 		return
 	}
+
+	// Cooperative checkpoint path for batch jobs.
+	if isBatch && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == int32(checkpoint.ExitCodeCheckpointed) {
+		w.handleCheckpointExit(ctx, ref, offer.Job, layout, resumeManifest, outcome, pauseCause.Load().(string))
+		return
+	}
+
+	if isBatch {
+		// On normal completion or failure, clean up unreferenced attempt files
+		// while preserving either output/final-manifest.json or the last committed generation.
+		keep := []string{}
+		if resumeManifest != "" {
+			keep = append(keep, resumeManifest)
+		}
+		if outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == 0 {
+			total, _ := demo.BatchArguments(offer.Job.Arguments)
+			if _, _, verifyErr := checkpoint.VerifyFinalOutput(layout.JobDir, checkpoint.Binding{
+				FormatVersion:  checkpoint.FormatVersion,
+				RuntimeVersion: checkpoint.RuntimeVersion,
+				JobID:          ref.JobId,
+				DeviceID:       w.Device,
+				TotalRecords:   total,
+				InputDigest:    demo.BatchInputDigest(total),
+			}); verifyErr != nil {
+				slog.Error("final batch output verification failed", "attempt", ref.AttemptId, "error", verifyErr.Error())
+				code := int32(1)
+				outcome.ExitCode = &code
+			} else {
+				// Final output verified; older checkpoint manifests can be pruned after completion.
+				keep = nil
+			}
+		}
+		_ = checkpoint.PruneUnreferenced(layout.JobDir, keep)
+		checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
+	}
+
 	if ownerInterrupted.Load() && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
 		outcome.LocalStopReason = proto.String("OWNER_ACTIVITY")
 	}
@@ -503,7 +814,143 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		slog.Warn("result remains pending; restart to retry")
 	}
 }
-func (w *Worker) renew(ctx context.Context, ref *pb.AttemptRef, previous time.Duration, deadline *atomic.Int64) {
+
+func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, job *pb.JobSpec, layout checkpoint.Layout, prevManifest string, outcome *pb.Result, cause string) {
+	var summary checkpoint.Summary
+	if err := json.Unmarshal(outcome.Stdout.Data, &summary); err != nil || summary.Status != "CHECKPOINTED" || summary.ManifestFile == "" {
+		slog.Error("invalid checkpoint summary from batch process", "attempt", ref.AttemptId)
+		w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, prevManifest)
+		w.failAttempt(ctx, ref, outcome, cause == "OWNER_ACTIVITY")
+		return
+	}
+	total, err := demo.BatchArguments(job.Arguments)
+	if err != nil {
+		w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, prevManifest)
+		w.failAttempt(ctx, ref, outcome, cause == "OWNER_ACTIVITY")
+		return
+	}
+	processed := summary.ProcessedRecords
+	manifest, digest, totalBytes, err := checkpoint.VerifyManifest(layout.JobDir, "manifests", summary.ManifestFile, checkpoint.Binding{
+		FormatVersion:    checkpoint.FormatVersion,
+		RuntimeVersion:   checkpoint.RuntimeVersion,
+		JobID:            ref.JobId,
+		SourceAttemptID:  ref.AttemptId,
+		DeviceID:         w.Device,
+		TotalRecords:     total,
+		InputDigest:      demo.BatchInputDigest(total),
+		ManifestDigest:   summary.ManifestDigest,
+		Generation:       summary.Generation,
+		ProcessedRecords: &processed,
+	})
+	if err != nil {
+		slog.Error("checkpoint verification failed before commit", "attempt", ref.AttemptId, "error", err.Error())
+		w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, prevManifest)
+		w.failAttempt(ctx, ref, outcome, cause == "OWNER_ACTIVITY")
+		return
+	}
+	slog.Info("checkpoint verified", "attempt", ref.AttemptId, "generation", manifest.Generation, "processed_records", manifest.ProcessedRecords)
+	pr := pb.PauseReason_PAUSE_REASON_OWNER_ACTIVITY
+	if cause == "MANUAL" {
+		pr = pb.PauseReason_PAUSE_REASON_MANUAL
+	}
+	exited, verified := true, true
+	req := &pb.CommitCheckpointRequest{
+		Attempt:                ref,
+		Reason:                 pr,
+		ConfirmedProcessExited: &exited,
+		ConfirmedFilesVerified: &verified,
+		Manifest: &pb.CheckpointManifest{
+			FormatVersion:    manifest.FormatVersion,
+			RuntimeVersion:   manifest.RuntimeVersion,
+			ProcessedRecords: manifest.ProcessedRecords,
+			TotalRecords:     manifest.TotalRecords,
+			InputDigest:      manifest.InputDigest,
+			ManifestDigest:   digest,
+			SegmentCount:     uint32(len(manifest.Segments)),
+			TotalBytes:       uint64(totalBytes),
+		},
+	}
+	rawReq, err := proto.Marshal(req)
+	if err != nil {
+		w.unsafe.Store(true)
+		return
+	}
+	pending := pendingCheckpoint{
+		Request:      rawReq,
+		JobID:        ref.JobId,
+		AttemptID:    ref.AttemptId,
+		NewManifest:  summary.ManifestFile,
+		PrevManifest: prevManifest,
+	}
+	journalData, err := json.Marshal(pending)
+	if err != nil || localstate.Write(w.pendingCheckpointPath(), journalData) != nil {
+		w.unsafe.Store(true)
+		slog.Error("checkpoint journal unavailable")
+		return
+	}
+	if !w.sendCheckpoint(&pending, req, ctx) {
+		w.unsafe.Store(true)
+		slog.Warn("checkpoint commit remains pending; restart to reconcile")
+	}
+}
+
+func (w *Worker) discardUncommittedCheckpoint(jobDir, attemptID, prevManifest string) {
+	keep := []string{}
+	if prevManifest != "" {
+		keep = append(keep, prevManifest)
+	}
+	_ = checkpoint.PruneUnreferenced(jobDir, keep)
+	checkpoint.RemoveAttemptDir(jobDir, attemptID)
+}
+
+func (w *Worker) failAttempt(ctx context.Context, ref *pb.AttemptRef, outcome *pb.Result, owner bool) {
+	outcome.Outcome = pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP
+	outcome.ExitCode = nil
+	if owner {
+		outcome.LocalStopReason = proto.String("OWNER_ACTIVITY")
+	}
+	report := &pb.ReportResultRequest{Attempt: ref, Result: outcome}
+	data, err := proto.Marshal(report)
+	if err != nil || localstate.Write(w.pendingPath(), data) != nil {
+		w.unsafe.Store(true)
+		return
+	}
+	if !w.sendResult(report, ctx) {
+		w.unsafe.Store(true)
+	}
+}
+
+func (w *Worker) sendCheckpoint(pending *pendingCheckpoint, req *pb.CommitCheckpointRequest, ctx context.Context) bool {
+	for {
+		call, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		ack, err := w.Client.CommitCheckpoint(call, req)
+		cancel()
+		if err == nil {
+			slog.Info("checkpoint committed", "attempt", req.Attempt.AttemptId, "checkpoint", ack.GetCheckpoint().GetCheckpointId(), "replayed", ack.Replayed)
+			if jobDir, dirErr := checkpoint.JobDir(w.Runner.Workspace, pending.JobID); dirErr == nil {
+				_ = checkpoint.PruneUnreferenced(jobDir, []string{pending.NewManifest})
+				checkpoint.RemoveAttemptDir(jobDir, pending.AttemptID)
+			}
+			return os.Remove(w.pendingCheckpointPath()) == nil
+		}
+		w.rpcError(err)
+		if !transient(err) {
+			slog.Warn("checkpoint commit rejected; retaining previous generation", "attempt", req.Attempt.AttemptId, "code", status.Code(err).String())
+			if jobDir, dirErr := checkpoint.JobDir(w.Runner.Workspace, pending.JobID); dirErr == nil {
+				w.discardUncommittedCheckpoint(jobDir, pending.AttemptID, pending.PrevManifest)
+			}
+			return os.Remove(w.pendingCheckpointPath()) == nil
+		}
+		if ctx.Err() != nil || Stopped(w.Runner.State) {
+			return false
+		}
+		if !sleep(ctx, time.Second) {
+			return false
+		}
+	}
+}
+
+func (w *Worker) renew(ctx context.Context, ref *pb.AttemptRef, previous time.Duration, deadline *atomic.Int64, manualPause *atomic.Bool) {
 	sequence := uint32(1)
 	next := previous + 10*time.Second
 	for ctx.Err() == nil {
@@ -526,6 +973,9 @@ func (w *Worker) renew(ctx context.Context, ref *pb.AttemptRef, previous time.Du
 			return
 		}
 		if err == nil {
+			if reply.GetPauseRequested() && manualPause != nil {
+				manualPause.Store(true)
+			}
 			updated := grantDeadline(start, reply.Grant, scheduler.LeaseDuration) - stopMargin
 			if reply.RenewalSequence != sequence || execution.Clock()+cleanupMargin >= old || updated <= execution.Clock()+cleanupMargin {
 				return

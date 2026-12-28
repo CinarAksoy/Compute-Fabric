@@ -1,11 +1,11 @@
 openapi: 3.1.0
 info:
   title: Compute Fabric Controller API
-  version: 1.1.0
+  version: 1.2.0
   description: |
-    CPU and opt-in GPU v1 job contract. All requests use HTTPS. See
+    CPU, opt-in GPU, and cooperative checkpointing v1 job contract. All requests use HTTPS. See
     ../../docs/contracts/controller-v1.md for transaction, normalization,
-    enrollment recovery, and Worker protocol rules.
+    enrollment recovery, checkpointing, and Worker protocol rules.
 servers:
   - url: https://fabric.example.net
 paths:
@@ -70,6 +70,28 @@ paths:
                                 sample_age_ms: 200
                                 process_memory_query_available: false
                                 cuda_driver_version: 12080
+                batch:
+                  value:
+                    devices:
+                      - device_id: W1
+                        display_name: home-worker
+                        registration_status: ACTIVE
+                        availability: READY
+                        last_heartbeat_at: '2026-12-28T10:00:00Z'
+                        fresh: true
+                        slot_reserved: false
+                        capabilities:
+                          os: WINDOWS
+                          architecture: AMD64
+                          logical_cpu_cores: 4
+                          memory_mib: 4096
+                          supported_commands:
+                            - {command_id: sum, workspace_id: demo}
+                            - {command_id: batch, workspace_id: demo}
+                          checkpoint:
+                            version: 1
+                            format_version: 1
+                            runtime_version: 1
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -120,6 +142,14 @@ paths:
                     architecture: AMD64
                     gpu: {version: 1, runtime: CUDA_PTX_60, min_vram_mib: 256}
                   timeout_seconds: 60
+              batch:
+                value:
+                  command_id: batch
+                  arguments: ['10000']
+                  workspace_id: demo
+                  requirements: {logical_cpu_cores: 1, memory_mib: 64}
+                  timeout_seconds: 300
+                  checkpoint_policy: {version: 1, format_version: 1, runtime_version: 1}
       responses:
         '201':
           description: Newly committed job
@@ -242,6 +272,40 @@ paths:
                         exit_code: 0
                         stdout: {data: eyJjaGVja3N1bSI6NTYsImVsZW1lbnRzIjozLCJncHVfaWQiOiJHUFUtMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwicm91bmRzIjoxfQo=, truncated: false}
                         stderr: {data: '', truncated: false}
+                batchPaused:
+                  value:
+                    job_id: J3
+                    state: PAUSED
+                    spec:
+                      command_id: batch
+                      arguments: ['10000']
+                      workspace_id: demo
+                      requirements: {logical_cpu_cores: 1, memory_mib: 64, os: ANY, architecture: ANY}
+                      timeout_seconds: 300
+                      retry_policy: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+                      checkpoint_policy: {version: 1, format_version: 1, runtime_version: 1}
+                    execution_attempts_used: 0
+                    pause_reason: OWNER_ACTIVITY
+                    resume_eligible: true
+                    current_checkpoint:
+                      checkpoint_id: C1
+                      job_id: J3
+                      source_attempt_id: A3
+                      device_id: W1
+                      format_version: 1
+                      runtime_version: 1
+                      processed_records: 4500
+                      total_records: 10000
+                      input_digest: '3ac8d6f9ee8b4c9896592f8bc40eb0574cd9d70d1ee652822ca99d3d3ab08c8f'
+                      manifest_digest: '1111111111111111111111111111111111111111111111111111111111111111'
+                      generation: 1
+                    latest_attempt:
+                      attempt_id: A3
+                      worker_id: W1
+                      fencing_token: '1'
+                      state: CHECKPOINTED
+                      lease_expires_at: '2026-12-28T10:00:32Z'
+                      committed_checkpoint_id: C1
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -251,6 +315,116 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
               example: {code: NOT_FOUND, message: Job not found.}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/jobs/{id}/pause:
+    post:
+      operationId: pauseJob
+      summary: Request a cooperative checkpoint pause for a caller-owned batch job
+      description: |
+        Requires jobs:control. Scoped to the submitting subject within the owner.
+        Idempotent via Idempotency-Key across lost responses and later attempts.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/JobID'}
+          example: J3
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._~-]+$'
+          example: pause-01
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PauseJobRequest'}
+            example: {mode: CHECKPOINT}
+      responses:
+        '200':
+          description: Pause recorded or replayed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PauseJobResponse'}
+              example: {job_id: J3, state: RUNNING, pause_pending: true, replayed: false}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: Unknown job or job invisible to the caller
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: NOT_FOUND, message: Job not found.}
+        '409':
+          description: Idempotency conflict or invalid job state for pause
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: STATE_CONFLICT, message: Job cannot be paused in its current state.}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/jobs/{id}/resume:
+    post:
+      operationId: resumeJob
+      summary: Resume a paused checkpointable job owned by the caller
+      description: |
+        Requires jobs:control. Scoped to the submitting subject within the owner.
+        Idempotent via Idempotency-Key across lost responses and later attempts.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/JobID'}
+          example: J3
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._~-]+$'
+          example: resume-01
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResumeJobRequest'}
+            example: {}
+      responses:
+        '200':
+          description: Resume committed or replayed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ResumeJobResponse'}
+              example: {job_id: J3, state: QUEUED, replayed: false}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: Unknown job or job invisible to the caller
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: NOT_FOUND, message: Job not found.}
+        '409':
+          description: Idempotency conflict, unavailable checkpoint, or job not paused
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: STATE_CONFLICT, message: Job cannot be resumed in its current state.}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/enrollments:
     post:
@@ -331,6 +505,15 @@ components:
     DeviceID:
       type: string
       pattern: '^W[1-9][0-9]{0,17}$'
+    CheckpointID:
+      type: string
+      pattern: '^C[1-9][0-9]{0,17}$'
+    SHA256Hex:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    PauseReason:
+      type: string
+      enum: [OWNER_ACTIVITY, MANUAL]
     FencingToken:
       type: string
       pattern: '^[1-9][0-9]{0,17}$'
@@ -349,8 +532,40 @@ components:
       additionalProperties: false
       required: [command_id, workspace_id]
       properties:
-        command_id: {type: string, enum: [sum, gpu_demo]}
+        command_id: {type: string, enum: [sum, gpu_demo, batch]}
         workspace_id: {type: string, const: demo}
+    CheckpointCapabilities:
+      type: object
+      additionalProperties: false
+      required: [version, format_version, runtime_version]
+      properties:
+        version: {type: integer, const: 1}
+        format_version: {type: integer, const: 1}
+        runtime_version: {type: integer, const: 1}
+    CheckpointPolicy:
+      type: object
+      additionalProperties: false
+      required: [version, format_version, runtime_version]
+      properties:
+        version: {type: integer, const: 1}
+        format_version: {type: integer, const: 1}
+        runtime_version: {type: integer, const: 1}
+    CheckpointRef:
+      type: object
+      additionalProperties: false
+      required: [checkpoint_id, job_id, source_attempt_id, device_id, format_version, runtime_version, processed_records, total_records, input_digest, manifest_digest, generation]
+      properties:
+        checkpoint_id: {$ref: '#/components/schemas/CheckpointID'}
+        job_id: {$ref: '#/components/schemas/JobID'}
+        source_attempt_id: {$ref: '#/components/schemas/AttemptID'}
+        device_id: {$ref: '#/components/schemas/DeviceID'}
+        format_version: {type: integer, const: 1}
+        runtime_version: {type: integer, const: 1}
+        processed_records: {type: integer, minimum: 0, maximum: 1000000}
+        total_records: {type: integer, minimum: 1, maximum: 1000000}
+        input_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        generation: {type: integer, minimum: 1, maximum: 20}
     Capabilities:
       type: object
       additionalProperties: false
@@ -362,10 +577,11 @@ components:
         memory_mib: {type: integer, minimum: 0, maximum: 1048576}
         supported_commands:
           type: array
-          maxItems: 2
+          maxItems: 3
           uniqueItems: true
           items: {$ref: '#/components/schemas/CommandWorkspace'}
         gpu: {$ref: '#/components/schemas/GpuCapabilities'}
+        checkpoint: {$ref: '#/components/schemas/CheckpointCapabilities'}
     GpuID:
       type: string
       pattern: '^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -450,11 +666,11 @@ components:
       additionalProperties: false
       required: [command_id, arguments, workspace_id, requirements, timeout_seconds]
       properties:
-        command_id: {type: string, enum: [sum, gpu_demo]}
+        command_id: {type: string, enum: [sum, gpu_demo, batch]}
         arguments:
-          description: Sum endpoints, first <= last, each 1..1000000; GPU demo element count (1..1000000) and rounds (1..1000). Canonical decimal strings.
+          description: Sum endpoints (2 ints 1..1000000); GPU demo count (1..1000000) and rounds (1..1000); batch record count (1 int 1..1000000). Canonical decimal strings.
           type: array
-          minItems: 2
+          minItems: 1
           maxItems: 2
           items: {type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$'}
         workspace_id: {type: string, const: demo}
@@ -463,19 +679,38 @@ components:
         retry_policy:
           $ref: '#/components/schemas/RetryPolicy'
           default: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+        checkpoint_policy: {$ref: '#/components/schemas/CheckpointPolicy'}
       allOf:
         - if:
             properties: {command_id: {const: gpu_demo}}
           then:
+            not: {required: [checkpoint_policy]}
             properties:
               requirements: {required: [gpu]}
               arguments:
+                minItems: 2
+                maxItems: 2
                 prefixItems:
                   - {type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$'}
                   - {type: string, pattern: '^(?:[1-9][0-9]{0,2}|1000)$'}
-          else:
+        - if:
+            properties: {command_id: {const: batch}}
+          then:
+            required: [checkpoint_policy]
             properties:
               requirements: {not: {required: [gpu]}}
+              arguments:
+                minItems: 1
+                maxItems: 1
+        - if:
+            properties: {command_id: {const: sum}}
+          then:
+            not: {required: [checkpoint_policy]}
+            properties:
+              requirements: {not: {required: [gpu]}}
+              arguments:
+                minItems: 2
+                maxItems: 2
     JobSpec:
       allOf:
         - {$ref: '#/components/schemas/SubmitJob'}
@@ -483,6 +718,32 @@ components:
           properties:
             requirements:
               required: [os, architecture]
+    PauseJobRequest:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode: {type: string, const: CHECKPOINT}
+    PauseJobResponse:
+      type: object
+      additionalProperties: false
+      required: [job_id, state, pause_pending, replayed]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobID'}
+        state: {$ref: '#/components/schemas/JobState'}
+        pause_pending: {type: boolean}
+        replayed: {type: boolean}
+    ResumeJobRequest:
+      type: object
+      additionalProperties: false
+    ResumeJobResponse:
+      type: object
+      additionalProperties: false
+      required: [job_id, state, replayed]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobID'}
+        state: {$ref: '#/components/schemas/JobState'}
+        replayed: {type: boolean}
     NewSubmission:
       type: object
       additionalProperties: false
@@ -499,13 +760,13 @@ components:
         replayed: {type: boolean, const: true}
     JobState:
       type: string
-      enum: [QUEUED, LEASED, RUNNING, SUCCEEDED, FAILED, LOST]
+      enum: [QUEUED, LEASED, RUNNING, CHECKPOINTING, PAUSED, SUCCEEDED, FAILED, LOST]
     AttemptState:
       type: string
-      enum: [OFFERED, RUNNING, DECLINED, EXPIRED, SUCCEEDED, FAILED, LOST]
+      enum: [OFFERED, RUNNING, CHECKPOINTING, CHECKPOINTED, DECLINED, EXPIRED, SUCCEEDED, FAILED, LOST]
     DeclineReason:
       type: string
-      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER]
+      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER, CHECKPOINT_UNAVAILABLE]
     CapturedOutput:
       type: object
       additionalProperties: false
@@ -554,7 +815,10 @@ components:
         state: {$ref: '#/components/schemas/AttemptState'}
         lease_expires_at: {$ref: '#/components/schemas/Timestamp'}
         selected_gpu_id: {$ref: '#/components/schemas/GpuID'}
+        resume_checkpoint_id: {$ref: '#/components/schemas/CheckpointID'}
+        committed_checkpoint_id: {$ref: '#/components/schemas/CheckpointID'}
         decline_reason: {$ref: '#/components/schemas/DeclineReason'}
+        decline_detail: {type: string, minLength: 1, maxLength: 128}
         result: {$ref: '#/components/schemas/Result'}
       allOf:
         - if:
@@ -565,6 +829,10 @@ components:
             properties: {state: {enum: [SUCCEEDED, FAILED]}}
           then: {required: [result]}
           else: {not: {required: [result]}}
+        - if:
+            properties: {state: {const: CHECKPOINTED}}
+          then: {required: [committed_checkpoint_id]}
+          else: {not: {required: [committed_checkpoint_id]}}
     Job:
       type: object
       additionalProperties: false
@@ -574,6 +842,11 @@ components:
         state: {$ref: '#/components/schemas/JobState'}
         spec: {$ref: '#/components/schemas/JobSpec'}
         execution_attempts_used: {type: integer, minimum: 0, maximum: 3}
+        pause_reason: {$ref: '#/components/schemas/PauseReason'}
+        pause_pending: {type: boolean}
+        resume_eligible: {type: boolean}
+        unavailable_reason: {type: string, minLength: 1, maxLength: 128}
+        current_checkpoint: {$ref: '#/components/schemas/CheckpointRef'}
         latest_attempt:
           oneOf:
             - {$ref: '#/components/schemas/Attempt'}
@@ -614,7 +887,7 @@ components:
       properties:
         code:
           type: string
-          enum: [INVALID_ARGUMENT, UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, IDEMPOTENCY_CONFLICT, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, UNAVAILABLE]
+          enum: [INVALID_ARGUMENT, UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, IDEMPOTENCY_CONFLICT, STATE_CONFLICT, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, UNAVAILABLE]
         message: {type: string, minLength: 1, maxLength: 256}
   responses:
     InvalidRequest:

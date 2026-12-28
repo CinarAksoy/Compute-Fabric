@@ -14,8 +14,11 @@ type Runner struct{ State, Executable, Workspace string }
 
 // Guard separates admission checks from the authority needed by running work.
 type Guard struct {
-	Launch   func() bool
-	Continue func() bool
+	Launch              func() bool
+	Continue            func() bool
+	CheckpointRequested func() (reason string, grace time.Duration, ok bool)
+	CheckpointFile      string
+	OnCheckpointSignal  func(reason string)
 }
 
 func (r Runner) Configured() bool {

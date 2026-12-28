@@ -171,7 +171,11 @@ func newHarness(t *testing.T) *harness {
 	must(t, os.Mkdir(h.workspace, 0700))
 	h.roots, h.pair = pki(t, dir)
 	digest := sha256.Sum256([]byte(callerToken))
-	callers, _ := json.Marshal([]map[string]any{{"owner": "runtime-owner", "subject": "runtime-cli", "sha256": hex.EncodeToString(digest[:]), "scopes": []string{"jobs:submit", "jobs:read", "devices:read"}}})
+	foreignDigest := sha256.Sum256([]byte("runtime-foreign-caller"))
+	callers, _ := json.Marshal([]map[string]any{
+		{"owner": "runtime-owner", "subject": "runtime-cli", "sha256": hex.EncodeToString(digest[:]), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read"}},
+		{"owner": "runtime-owner", "subject": "foreign-cli", "sha256": hex.EncodeToString(foreignDigest[:]), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read"}},
+	})
 	must(t, os.WriteFile(filepath.Join(dir, "callers.json"), callers, 0600))
 	h.controllerEnv = append(os.Environ(), "FABRIC_DATABASE_URL="+u.String(), "FABRIC_HTTP_ADDR="+h.httpAddr, "FABRIC_GRPC_ADDR="+h.grpcAddr, "FABRIC_TLS_CERT="+filepath.Join(dir, "server.pem"), "FABRIC_TLS_KEY="+filepath.Join(dir, "server.key"), "FABRIC_CA_CERT="+filepath.Join(dir, "ca.pem"), "FABRIC_CA_KEY="+filepath.Join(dir, "ca.key"), "FABRIC_CALLERS_FILE="+filepath.Join(dir, "callers.json"))
 	h.http, err = client.NewHTTP("https://"+h.httpAddr, filepath.Join(dir, "ca.pem"))

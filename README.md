@@ -29,7 +29,7 @@ One root `go.mod` gives the executables a shared dependency list. Each directory
 
 | Directory | What belongs here |
 | --- | --- |
-| `cmd/{fabric,controller,worker,sum,gpu_demo}/` | CLI, Controller, Worker, standalone CPU demo and opt-in NVIDIA CUDA demo executable. |
+| `cmd/{fabric,controller,worker,sum,gpu_demo,batch}/` | CLI, Controller, Worker, standalone CPU demo, opt-in NVIDIA CUDA demo, and cooperative checkpoint batch executable. |
 | `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, checkpoint, artifact, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
 | `proto/` and `api/` | Versioned Worker protocol definitions and HTTP API contracts, respectively. |
 | `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and MCP adapter. |

@@ -16,6 +16,8 @@ service WorkerService {
   rpc RejectAttempt(RejectAttemptRequest) returns (RejectAttemptResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
   rpc ReportResult(ReportResultRequest) returns (ReportResultResponse);
+  rpc BeginCheckpoint(BeginCheckpointRequest) returns (BeginCheckpointResponse);
+  rpc CommitCheckpoint(CommitCheckpointRequest) returns (CommitCheckpointResponse);
 }
 
 enum OperatingSystem {
@@ -47,6 +49,8 @@ enum JobState {
   JOB_STATE_SUCCEEDED = 4;
   JOB_STATE_FAILED = 5;
   JOB_STATE_LOST = 6;
+  JOB_STATE_CHECKPOINTING = 7;
+  JOB_STATE_PAUSED = 8;
 }
 
 enum AttemptState {
@@ -58,10 +62,18 @@ enum AttemptState {
   ATTEMPT_STATE_SUCCEEDED = 5;
   ATTEMPT_STATE_FAILED = 6;
   ATTEMPT_STATE_LOST = 7;
+  ATTEMPT_STATE_CHECKPOINTING = 8;
+  ATTEMPT_STATE_CHECKPOINTED = 9;
+}
+
+enum PauseReason {
+  PAUSE_REASON_UNSPECIFIED = 0;
+  PAUSE_REASON_OWNER_ACTIVITY = 1;
+  PAUSE_REASON_MANUAL = 2;
 }
 
 message CommandWorkspace {
-  string command_id = 1;   // "sum" or "gpu_demo" with GPU v1.
+  string command_id = 1;   // "sum", "gpu_demo" with GPU v1, or "batch" with checkpoint v1.
   string workspace_id = 2; // v1: "demo".
 }
 
@@ -70,8 +82,15 @@ message Capabilities {
   Architecture architecture = 2;
   uint32 logical_cpu_cores = 3; // Allocatable, 0..64.
   uint32 memory_mib = 4;        // Allocatable, 0..1048576 MiB.
-  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..2.
+  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..3.
   GpuCapabilities gpu = 6; // Absent for legacy CPU-only Workers.
+  CheckpointCapabilities checkpoint = 7; // Absent for legacy Workers.
+}
+
+message CheckpointCapabilities {
+  uint32 version = 1; // Exactly 1.
+  uint32 format_version = 2; // Exactly 1.
+  uint32 runtime_version = 3; // Exactly 1.
 }
 
 message GpuCapabilities {
@@ -110,13 +129,34 @@ message RetryPolicy {
   bool retry_on_loss = 3;
 }
 
+message CheckpointPolicy {
+  uint32 version = 1; // Exactly 1.
+  uint32 format_version = 2; // Exactly 1.
+  uint32 runtime_version = 3; // Exactly 1.
+}
+
 message JobSpec {
   string command_id = 1;
-  repeated string arguments = 2; // sum: exactly two canonical decimal integers.
+  repeated string arguments = 2; // sum: two ints; gpu_demo: count, rounds; batch: record count.
   string workspace_id = 3;
   CpuRequirements requirements = 4;
   uint32 timeout_seconds = 5; // 1..300, elapsed time from launch.
   RetryPolicy retry_policy = 6;
+  CheckpointPolicy checkpoint_policy = 7; // Required for batch; absent for sum and gpu_demo.
+}
+
+message CheckpointRef {
+  string checkpoint_id = 1; // ^C[1-9][0-9]{0,17}$
+  string job_id = 2;
+  string source_attempt_id = 3;
+  string device_id = 4;
+  uint32 format_version = 5;
+  uint32 runtime_version = 6;
+  uint64 processed_records = 7;
+  uint64 total_records = 8;
+  string input_digest = 9; // 64 lowercase hex SHA-256.
+  string manifest_digest = 10; // 64 lowercase hex SHA-256.
+  uint32 generation = 11; // 1..20.
 }
 
 message AttemptRef {
@@ -142,11 +182,13 @@ message HeartbeatRequest {
 message HeartbeatResponse {
   google.protobuf.Timestamp recorded_at = 1;
   uint32 next_heartbeat_ms = 2; // 5000.
+  AttemptRef pause_requested_attempt = 3; // Present when a manual pause is pending for an active attempt.
 }
 
 // A Worker calls only when locally ready with no unresolved launch/process.
 message ClaimWorkRequest {
   uint32 gpu_version = 1; // 0 for legacy/CPU-only; 1 for GPU v1.
+  uint32 checkpoint_version = 2; // 0 for legacy; 1 for cooperative checkpoint v1.
 }
 
 message WorkOffer {
@@ -154,6 +196,7 @@ message WorkOffer {
   JobSpec job = 2;
   LeaseGrant offer = 3;
   optional string selected_gpu_id = 4; // Immutable for an attempt; absent for CPU.
+  CheckpointRef resume_checkpoint = 5; // Present when resuming from a committed checkpoint.
 }
 
 enum NoWorkReason {
@@ -179,11 +222,13 @@ message ClaimWorkResponse {
 message AcceptAttemptRequest {
   AttemptRef attempt = 1;
   optional string selected_gpu_id = 2;
+  optional string resume_checkpoint_id = 3; // Required when offer carries resume_checkpoint; absent otherwise.
 }
 
 message AcceptAttemptResponse {
   LeaseGrant grant = 1;
   bool replayed = 2;
+  bool pause_requested = 3; // True if a manual pause is already pending.
 }
 
 enum DeclineReason {
@@ -193,6 +238,7 @@ enum DeclineReason {
   DECLINE_REASON_COMMAND_UNAVAILABLE = 3;
   DECLINE_REASON_GRANT_TOO_LATE = 4;
   DECLINE_REASON_OTHER = 5;
+  DECLINE_REASON_CHECKPOINT_UNAVAILABLE = 6;
 }
 
 message RejectAttemptRequest {
@@ -201,11 +247,12 @@ message RejectAttemptRequest {
   // uncertain, this RPC cannot release/refund the execution attempt.
   optional bool confirmed_never_launched = 2;
   DeclineReason reason = 3;
+  optional string detail = 4; // Optional bounded ASCII diagnostic, max 128 chars.
 }
 
 message RejectAttemptResponse {
   bool replayed = 1;
-  JobState job_state = 2; // QUEUED.
+  JobState job_state = 2; // QUEUED or PAUSED.
   AttemptState attempt_state = 3; // DECLINED.
 }
 
@@ -218,6 +265,7 @@ message RenewLeaseResponse {
   LeaseGrant grant = 1;
   uint32 renewal_sequence = 2;
   bool replayed = 3;
+  bool pause_requested = 4; // True if a manual pause is pending for this attempt.
 }
 
 enum ResultOutcome {
@@ -250,4 +298,42 @@ message ReportResultResponse {
   bool replayed = 1;
   JobState job_state = 2; // SUCCEEDED, FAILED or QUEUED.
   AttemptState attempt_state = 3; // SUCCEEDED or FAILED.
+}
+
+message BeginCheckpointRequest {
+  AttemptRef attempt = 1;
+  PauseReason reason = 2;
+}
+
+message BeginCheckpointResponse {
+  LeaseGrant grant = 1;
+  JobState job_state = 2; // CHECKPOINTING.
+  AttemptState attempt_state = 3; // CHECKPOINTING.
+  bool replayed = 4;
+}
+
+message CheckpointManifest {
+  uint32 format_version = 1; // 1.
+  uint32 runtime_version = 2; // 1.
+  uint64 processed_records = 3; // 0..total_records.
+  uint64 total_records = 4; // 1..1000000.
+  string input_digest = 5; // 64 lowercase hex SHA-256.
+  string manifest_digest = 6; // 64 lowercase hex SHA-256 of canonical manifest JSON.
+  uint32 segment_count = 7; // 0..1000.
+  uint64 total_bytes = 8; // Total committed segment bytes.
+}
+
+message CommitCheckpointRequest {
+  AttemptRef attempt = 1;
+  PauseReason reason = 2;
+  optional bool confirmed_process_exited = 3; // Must be explicitly true.
+  optional bool confirmed_files_verified = 4; // Must be explicitly true.
+  CheckpointManifest manifest = 5;
+}
+
+message CommitCheckpointResponse {
+  bool replayed = 1;
+  JobState job_state = 2; // PAUSED.
+  AttemptState attempt_state = 3; // CHECKPOINTED.
+  CheckpointRef checkpoint = 4;
 }

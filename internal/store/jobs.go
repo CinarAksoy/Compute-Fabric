@@ -15,13 +15,21 @@ import (
 )
 
 type Job struct {
-	ID     int64
-	State  string
-	Spec   []byte
-	Used   int
-	Latest *int64
-	Fence  int64
+	ID                 int64
+	State              string
+	Spec               []byte
+	Used               int
+	Latest             *int64
+	Fence              int64
+	CurrentCheckpoint  *int64
+	PauseReason        *string
+	PauseRequested     bool
+	PauseRequestedAtt  *int64
+	PauseCount         int
+	ZeroProgressPauses int
+	UnavailableReason  *string
 }
+
 type Attempt struct {
 	ID, Job, Device, Fence int64
 	State                  string
@@ -31,21 +39,86 @@ type Attempt struct {
 	Result                 []byte
 	AckJob                 *string
 	GPU                    *string
+	ResumeCheckpoint       *int64
+	CommittedCheckpoint    *int64
+	PauseReason            *string
+	CheckpointPayload      []byte
+	DeclineDetail          *string
 }
 
-const jobFields = "id,state,spec,used,latest,fence"
-const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id"
+type Checkpoint struct {
+	ID, Job, Attempt, Device int64
+	Generation               uint32
+	FormatVersion            uint32
+	RuntimeVersion           uint32
+	ProcessedRecords         uint64
+	TotalRecords             uint64
+	InputDigest              string
+	ManifestDigest           string
+	SegmentCount             uint32
+	TotalBytes               uint64
+	PauseReason              string
+	CreatedAt                time.Time
+}
+
+func (c Checkpoint) Proto() *pb.CheckpointRef {
+	return &pb.CheckpointRef{
+		CheckpointId:     ID("C", c.ID),
+		JobId:            ID("J", c.Job),
+		SourceAttemptId:  ID("A", c.Attempt),
+		DeviceId:         ID("W", c.Device),
+		FormatVersion:    c.FormatVersion,
+		RuntimeVersion:   c.RuntimeVersion,
+		ProcessedRecords: c.ProcessedRecords,
+		TotalRecords:     c.TotalRecords,
+		InputDigest:      c.InputDigest,
+		ManifestDigest:   c.ManifestDigest,
+		Generation:       c.Generation,
+	}
+}
+
+func (c Checkpoint) JSON() map[string]any {
+	return map[string]any{
+		"checkpoint_id":     ID("C", c.ID),
+		"job_id":            ID("J", c.Job),
+		"source_attempt_id": ID("A", c.Attempt),
+		"device_id":         ID("W", c.Device),
+		"format_version":    c.FormatVersion,
+		"runtime_version":   c.RuntimeVersion,
+		"processed_records": c.ProcessedRecords,
+		"total_records":     c.TotalRecords,
+		"input_digest":      c.InputDigest,
+		"manifest_digest":   c.ManifestDigest,
+		"generation":        c.Generation,
+	}
+}
+
+const jobFields = "id,state,spec,used,latest,fence,current_checkpoint,pause_reason,pause_requested,pause_requested_attempt,pause_count,zero_progress_pauses,unavailable_reason"
+const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id,resume_checkpoint,committed_checkpoint,pause_reason,checkpoint_payload,decline_detail"
+const checkpointFields = "id,job,attempt,device,generation,format_version,runtime_version,processed_records,total_records,input_digest,manifest_digest,segment_count,total_bytes,pause_reason,created_at"
 
 func scanJob(row pgx.Row) (Job, error) {
 	var j Job
-	err := row.Scan(&j.ID, &j.State, &j.Spec, &j.Used, &j.Latest, &j.Fence)
+	err := row.Scan(&j.ID, &j.State, &j.Spec, &j.Used, &j.Latest, &j.Fence, &j.CurrentCheckpoint, &j.PauseReason, &j.PauseRequested, &j.PauseRequestedAtt, &j.PauseCount, &j.ZeroProgressPauses, &j.UnavailableReason)
 	return j, err
 }
+
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
-	err := row.Scan(&a.ID, &a.Job, &a.Device, &a.Fence, &a.State, &a.Expires, &a.Renewal, &a.Decline, &a.Result, &a.AckJob, &a.GPU)
+	err := row.Scan(&a.ID, &a.Job, &a.Device, &a.Fence, &a.State, &a.Expires, &a.Renewal, &a.Decline, &a.Result, &a.AckJob, &a.GPU, &a.ResumeCheckpoint, &a.CommittedCheckpoint, &a.PauseReason, &a.CheckpointPayload, &a.DeclineDetail)
 	return a, err
 }
+
+func scanCheckpoint(row pgx.Row) (Checkpoint, error) {
+	var c Checkpoint
+	err := row.Scan(&c.ID, &c.Job, &c.Attempt, &c.Device, &c.Generation, &c.FormatVersion, &c.RuntimeVersion, &c.ProcessedRecords, &c.TotalRecords, &c.InputDigest, &c.ManifestDigest, &c.SegmentCount, &c.TotalBytes, &c.PauseReason, &c.CreatedAt)
+	return c, err
+}
+
+func loadCheckpoint(ctx context.Context, tx pgx.Tx, id int64) (Checkpoint, error) {
+	return scanCheckpoint(tx.QueryRow(ctx, "SELECT "+checkpointFields+" FROM checkpoints WHERE id=$1", id))
+}
+
 func (s *Store) Submit(ctx context.Context, owner, subject, key string, canonical []byte) (id string, replay bool, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		var n int64
@@ -75,6 +148,39 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 			return rowError(err)
 		}
 		out = map[string]any{"job_id": ID("J", j.ID), "state": j.State, "spec": json.RawMessage(j.Spec), "execution_attempts_used": j.Used, "latest_attempt": nil}
+		if j.PauseReason != nil {
+			out["pause_reason"] = *j.PauseReason
+		}
+		if j.PauseRequested {
+			out["pause_pending"] = true
+		}
+		var cp *Checkpoint
+		if j.CurrentCheckpoint != nil {
+			loaded, err := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint)
+			if err != nil {
+				return err
+			}
+			cp = &loaded
+			out["current_checkpoint"] = loaded.JSON()
+		}
+		if j.State == "PAUSED" {
+			eligible := j.UnavailableReason == nil
+			if j.UnavailableReason != nil {
+				out["unavailable_reason"] = *j.UnavailableReason
+			} else if cp != nil {
+				d, err := scanDevice(tx.QueryRow(ctx, "SELECT "+deviceFields+" FROM devices WHERE id=$1", cp.Device))
+				if err != nil {
+					return err
+				}
+				if d.Revoked || !now.Before(d.Expires) {
+					eligible = false
+					out["unavailable_reason"] = "DEVICE_UNAVAILABLE"
+				}
+			}
+			out["resume_eligible"] = eligible
+		} else if j.UnavailableReason != nil {
+			out["unavailable_reason"] = *j.UnavailableReason
+		}
 		if j.Latest == nil {
 			return nil
 		}
@@ -86,8 +192,17 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 		if a.GPU != nil {
 			attempt["selected_gpu_id"] = *a.GPU
 		}
+		if a.ResumeCheckpoint != nil {
+			attempt["resume_checkpoint_id"] = ID("C", *a.ResumeCheckpoint)
+		}
+		if a.CommittedCheckpoint != nil {
+			attempt["committed_checkpoint_id"] = ID("C", *a.CommittedCheckpoint)
+		}
 		if a.Decline != nil {
 			attempt["decline_reason"] = pb.DeclineReason(*a.Decline).String()[len("DECLINE_REASON_"):]
+		}
+		if a.DeclineDetail != nil {
+			attempt["decline_detail"] = *a.DeclineDetail
 		}
 		if a.Result != nil {
 			var r pb.Result
@@ -116,8 +231,136 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 	return
 }
 
+func (s *Store) PauseJob(ctx context.Context, owner, subject string, id int64, key string, canonicalReq []byte) (out map[string]any, err error) {
+	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
+		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, owner, subject))
+		if err != nil {
+			return rowError(err)
+		}
+		var savedReq, savedResp []byte
+		err = tx.QueryRow(ctx, "SELECT request_body,response_body FROM job_controls WHERE owner=$1 AND subject=$2 AND job=$3 AND operation='PAUSE' AND idempotency_key=$4", owner, subject, id, key).Scan(&savedReq, &savedResp)
+		if err == nil {
+			if !bytes.Equal(savedReq, canonicalReq) {
+				return scheduler.Conflict()
+			}
+			if err := json.Unmarshal(savedResp, &out); err != nil {
+				return err
+			}
+			out["replayed"] = true
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		spec, err := scheduler.ParseSpec(j.Spec)
+		if err != nil {
+			return err
+		}
+		if spec.Checkpoint == nil {
+			return scheduler.Invalid()
+		}
+		var pending bool
+		nextState := j.State
+		switch j.State {
+		case "QUEUED":
+			nextState = "PAUSED"
+			pending = false
+			if _, err = tx.Exec(ctx, "UPDATE jobs SET state='PAUSED', pause_reason='MANUAL', pause_requested=false, pause_requested_attempt=NULL WHERE id=$1", j.ID); err != nil {
+				return err
+			}
+		case "PAUSED":
+			nextState = "PAUSED"
+			pending = false
+			if _, err = tx.Exec(ctx, "UPDATE jobs SET pause_reason='MANUAL', pause_requested=false, pause_requested_attempt=NULL WHERE id=$1", j.ID); err != nil {
+				return err
+			}
+		case "LEASED", "RUNNING", "CHECKPOINTING":
+			pending = true
+			if _, err = tx.Exec(ctx, "UPDATE jobs SET pause_requested=true, pause_requested_attempt=$1 WHERE id=$2", j.Latest, j.ID); err != nil {
+				return err
+			}
+			if j.State == "CHECKPOINTING" && j.Latest != nil {
+				if _, err = tx.Exec(ctx, "UPDATE jobs SET pause_reason='MANUAL' WHERE id=$1", j.ID); err != nil {
+					return err
+				}
+				if _, err = tx.Exec(ctx, "UPDATE attempts SET pause_reason='MANUAL' WHERE id=$1", *j.Latest); err != nil {
+					return err
+				}
+			}
+		default:
+			return scheduler.Precondition()
+		}
+		out = map[string]any{"job_id": ID("J", j.ID), "state": nextState, "pause_pending": pending, "replayed": false}
+		respBytes, err := json.Marshal(out)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "INSERT INTO job_controls(owner,subject,job,operation,idempotency_key,request_body,response_body) VALUES($1,$2,$3,'PAUSE',$4,$5,$6)", owner, subject, id, key, canonicalReq, respBytes)
+		return err
+	})
+	return
+}
+
+func (s *Store) ResumeJob(ctx context.Context, owner, subject string, id int64, key string, canonicalReq []byte) (out map[string]any, err error) {
+	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
+		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, owner, subject))
+		if err != nil {
+			return rowError(err)
+		}
+		var savedReq, savedResp []byte
+		err = tx.QueryRow(ctx, "SELECT request_body,response_body FROM job_controls WHERE owner=$1 AND subject=$2 AND job=$3 AND operation='RESUME' AND idempotency_key=$4", owner, subject, id, key).Scan(&savedReq, &savedResp)
+		if err == nil {
+			if !bytes.Equal(savedReq, canonicalReq) {
+				return scheduler.Conflict()
+			}
+			if err := json.Unmarshal(savedResp, &out); err != nil {
+				return err
+			}
+			out["replayed"] = true
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		spec, err := scheduler.ParseSpec(j.Spec)
+		if err != nil {
+			return err
+		}
+		if spec.Checkpoint == nil {
+			return scheduler.Invalid()
+		}
+		if j.State != "PAUSED" || j.UnavailableReason != nil {
+			return scheduler.Precondition()
+		}
+		if j.CurrentCheckpoint != nil {
+			cp, err := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint)
+			if err != nil {
+				return err
+			}
+			d, err := scanDevice(tx.QueryRow(ctx, "SELECT "+deviceFields+" FROM devices WHERE id=$1", cp.Device))
+			if err != nil {
+				return err
+			}
+			if d.Revoked || !now.Before(d.Expires) {
+				return scheduler.Precondition()
+			}
+		}
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET state='QUEUED', pause_reason=NULL, pause_requested=false, pause_requested_attempt=NULL WHERE id=$1", j.ID); err != nil {
+			return err
+		}
+		out = map[string]any{"job_id": ID("J", j.ID), "state": "QUEUED", "replayed": false}
+		respBytes, err := json.Marshal(out)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "INSERT INTO job_controls(owner,subject,job,operation,idempotency_key,request_body,response_body) VALUES($1,$2,$3,'RESUME',$4,$5,$6)", owner, subject, id, key, canonicalReq, respBytes)
+		return err
+	})
+	return
+}
+
 func reconcile(ctx context.Context, tx pgx.Tx, now time.Time) error {
-	rows, err := tx.Query(ctx, "SELECT "+attemptFields+" FROM attempts WHERE state IN ('OFFERED','RUNNING') AND expires <= $1 ORDER BY id", now)
+	rows, err := tx.Query(ctx, "SELECT "+attemptFields+" FROM attempts WHERE state IN ('OFFERED','RUNNING','CHECKPOINTING') AND expires <= $1 ORDER BY id", now)
 	if err != nil {
 		return err
 	}
@@ -130,18 +373,31 @@ func reconcile(ctx context.Context, tx pgx.Tx, now time.Time) error {
 		if err != nil {
 			return err
 		}
-		jobState, attemptState := "QUEUED", "EXPIRED"
-		if a.State == "RUNNING" {
-			spec, err := scheduler.ParseSpec(job.Spec)
-			if err != nil {
+		if a.State == "OFFERED" {
+			if _, err = tx.Exec(ctx, "UPDATE attempts SET state='EXPIRED' WHERE id=$1", a.ID); err != nil {
 				return err
 			}
-			jobState, attemptState = scheduler.AfterFailure(spec, job.Used, true), "LOST"
+			if job.PauseRequested {
+				if _, err = tx.Exec(ctx, "UPDATE jobs SET state='PAUSED', pause_reason='MANUAL', pause_requested=false, pause_requested_attempt=NULL WHERE id=$1", a.Job); err != nil {
+					return err
+				}
+			} else {
+				if _, err = tx.Exec(ctx, "UPDATE jobs SET state='QUEUED' WHERE id=$1", a.Job); err != nil {
+					return err
+				}
+			}
+			continue
 		}
-		if _, err = tx.Exec(ctx, "UPDATE attempts SET state=$1 WHERE id=$2", attemptState, a.ID); err != nil {
+		spec, err := scheduler.ParseSpec(job.Spec)
+		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1 WHERE id=$2", jobState, a.Job); err != nil {
+		jobState := scheduler.AfterFailure(spec, job.Used, true)
+		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='LOST' WHERE id=$1", a.ID); err != nil {
+			return err
+		}
+		// Keep current_checkpoint intact for permitted retries; never promote orphan files.
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1, pause_requested=false, pause_requested_attempt=NULL, pause_reason=NULL WHERE id=$2", jobState, a.Job); err != nil {
 			return err
 		}
 	}

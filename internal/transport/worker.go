@@ -65,3 +65,9 @@ func (w Worker) RenewLease(ctx context.Context, r *pb.RenewLeaseRequest) (*pb.Re
 func (w Worker) ReportResult(ctx context.Context, r *pb.ReportResultRequest) (*pb.ReportResultResponse, error) {
 	return w.Store.Report(ctx, worker(ctx), r)
 }
+func (w Worker) BeginCheckpoint(ctx context.Context, r *pb.BeginCheckpointRequest) (*pb.BeginCheckpointResponse, error) {
+	return w.Store.BeginCheckpoint(ctx, worker(ctx), r)
+}
+func (w Worker) CommitCheckpoint(ctx context.Context, r *pb.CommitCheckpointRequest) (*pb.CommitCheckpointResponse, error) {
+	return w.Store.CommitCheckpoint(ctx, worker(ctx), r)
+}

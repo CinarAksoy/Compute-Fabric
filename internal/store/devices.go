@@ -145,7 +145,8 @@ func (s *Store) Enroll(ctx context.Context, token, name string, key ed25519.Publ
 }
 func (s *Store) Heartbeat(ctx context.Context, w identity.Worker, r *pb.HeartbeatRequest) (out *pb.HeartbeatResponse, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
-		if _, err := authorize(ctx, tx, now, w); err != nil {
+		d, err := authorize(ctx, tx, now, w)
+		if err != nil {
 			return err
 		}
 		if err := scheduler.ValidateHeartbeat(r); err != nil {
@@ -155,10 +156,34 @@ func (s *Store) Heartbeat(ctx context.Context, w identity.Worker, r *pb.Heartbea
 		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE devices SET heartbeat=$1,availability=$2,capabilities=$3 WHERE id=$4", now, scheduler.Availability(r.Availability), capability, w.ID); err != nil {
+		avail := scheduler.Availability(r.Availability)
+		if _, err = tx.Exec(ctx, "UPDATE devices SET heartbeat=$1,availability=$2,capabilities=$3 WHERE id=$4", now, avail, capability, w.ID); err != nil {
 			return err
 		}
+		// Automatically requeue owner-activity paused jobs bound to this device
+		// once it reports READY with compatible checkpoint capabilities.
+		if avail == "READY" && r.Capabilities.GetCheckpoint().GetVersion() == scheduler.CheckpointVersion {
+			cp := r.Capabilities.Checkpoint
+			if _, err = tx.Exec(ctx, `UPDATE jobs j SET state='QUEUED', pause_reason=NULL
+				FROM checkpoints c
+				WHERE j.current_checkpoint = c.id
+				  AND j.owner=$1 AND j.state='PAUSED' AND j.pause_reason='OWNER_ACTIVITY'
+				  AND j.unavailable_reason IS NULL AND c.device=$2
+				  AND c.format_version=$3 AND c.runtime_version=$4`,
+				d.Owner, w.ID, cp.FormatVersion, cp.RuntimeVersion); err != nil {
+				return err
+			}
+		}
 		out = &pb.HeartbeatResponse{RecordedAt: timestamppb.New(now), NextHeartbeatMs: 5000}
+		var jid, aid, fence int64
+		err = tx.QueryRow(ctx, `SELECT a.job, a.id, a.fence
+			FROM attempts a JOIN jobs j ON j.id = a.job
+			WHERE a.device=$1 AND a.state IN ('RUNNING','CHECKPOINTING') AND j.pause_requested=true`, w.ID).Scan(&jid, &aid, &fence)
+		if err == nil {
+			out.PauseRequestedAttempt = &pb.AttemptRef{JobId: ID("J", jid), AttemptId: ID("A", aid), FencingToken: uint64(fence)}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 		return nil
 	})
 	return
@@ -182,7 +207,7 @@ func (s *Store) Devices(ctx context.Context, owner string) (out []map[string]any
 				status = "EXPIRED"
 			}
 			var reserved bool
-			if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM attempts WHERE device=$1 AND state IN ('OFFERED','RUNNING'))", d.ID).Scan(&reserved); err != nil {
+			if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM attempts WHERE device=$1 AND state IN ('OFFERED','RUNNING','CHECKPOINTING'))", d.ID).Scan(&reserved); err != nil {
 				return err
 			}
 			item := map[string]any{"device_id": ID("W", d.ID), "display_name": d.Name, "registration_status": status, "availability": d.Availability, "last_heartbeat_at": nil, "fresh": d.fresh(now), "slot_reserved": reserved, "capabilities": nil}
@@ -204,6 +229,9 @@ func (s *Store) Devices(ctx context.Context, owner string) (out []map[string]any
 						gpus = append(gpus, map[string]any{"id": g.Id, "runtime": g.Runtime, "total_vram_mib": g.TotalVramMib, "free_vram_mib": g.FreeVramMib, "available_vram_mib": g.AvailableVramMib, "sample_age_ms": age, "process_memory_query_available": g.ProcessMemoryQueryAvailable, "cuda_driver_version": g.CudaDriverVersion})
 					}
 					item["capabilities"].(map[string]any)["gpu"] = map[string]any{"version": c.Gpu.Version, "devices": gpus}
+				}
+				if c.Checkpoint != nil {
+					item["capabilities"].(map[string]any)["checkpoint"] = map[string]any{"version": c.Checkpoint.Version, "format_version": c.Checkpoint.FormatVersion, "runtime_version": c.Checkpoint.RuntimeVersion}
 				}
 			}
 			out = append(out, item)

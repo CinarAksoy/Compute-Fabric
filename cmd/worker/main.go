@@ -119,6 +119,10 @@ func run(args []string) error {
 			}
 			gpu = telemetry.NewGPUInventory(execution.Clock, telemetry.ProbeNVIDIA)
 		}
+		batchExecutable := os.Getenv("FABRIC_BATCH_EXECUTABLE")
+		if batchExecutable != "" && !filepath.IsAbs(batchExecutable) {
+			return errors.New("FABRIC_BATCH_EXECUTABLE must be an absolute path")
+		}
 		identity, pair, err := client.LoadIdentity(dir, h.Roots)
 		if err != nil {
 			return err
@@ -139,7 +143,7 @@ func run(args []string) error {
 		if err = os.Remove(filepath.Join(dir, "stop")); err != nil && !os.IsNotExist(err) {
 			return errors.New("cannot clear owner stop")
 		}
-		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable}
+		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable, BatchExecutable: batchExecutable}
 		return w.Run(ctx)
 	default:
 		return errors.New("unknown Worker command")

@@ -48,7 +48,7 @@ func LoadCallers(path string) (Callers, error) {
 		}
 		seen[strings.ToLower(c.Digest)] = true
 		for _, scope := range c.Scopes {
-			if scope != "jobs:submit" && scope != "jobs:read" && scope != "devices:read" {
+			if scope != "jobs:submit" && scope != "jobs:read" && scope != "jobs:control" && scope != "devices:read" {
 				return nil, errors.New("invalid caller scope")
 			}
 		}
