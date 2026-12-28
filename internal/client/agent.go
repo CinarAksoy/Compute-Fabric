@@ -22,16 +22,36 @@ import (
 	"github.com/CinarAksoy/Compute-Fabric/internal/workspace"
 )
 
+// ApprovalDescriptor carries the exact requestable execution profile parameters
+// returned by the Controller on 403 APPROVAL_REQUIRED.
+type ApprovalDescriptor struct {
+	Requestable     bool   `json:"requestable"`
+	Operation       string `json:"operation"`
+	ProjectAlias    string `json:"project_alias"`
+	SnapshotID      string `json:"snapshot_id"`
+	ManifestDigest  string `json:"manifest_digest"`
+	ProfileID       string `json:"profile_id"`
+	ProfileVersion  uint32 `json:"profile_version"`
+	ProfileRevision string `json:"profile_revision"`
+	TargetOS        string `json:"target_os"`
+	TargetArch      string `json:"target_arch"`
+	CPUCores        uint32 `json:"cpu_cores"`
+	MemoryMiB       uint32 `json:"memory_mib"`
+	TimeoutSeconds  uint32 `json:"timeout_seconds"`
+	SubmissionKey   string `json:"submission_key"`
+}
+
 // APIError is a structured Controller error carrying retry guidance and safe
 // request correlation IDs.
 type APIError struct {
-	Status            int    `json:"-"`
-	Code              string `json:"code"`
-	Message           string `json:"message"`
-	RequestID         string `json:"request_id,omitempty"`
-	Retryable         bool   `json:"retryable,omitempty"`
-	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
-	Guidance          string `json:"guidance,omitempty"`
+	Status             int                 `json:"-"`
+	Code               string              `json:"code"`
+	Message            string              `json:"message"`
+	RequestID          string              `json:"request_id,omitempty"`
+	Retryable          bool                `json:"retryable,omitempty"`
+	RetryAfterSeconds  int                 `json:"retry_after_seconds,omitempty"`
+	Guidance           string              `json:"guidance,omitempty"`
+	ApprovalDescriptor *ApprovalDescriptor `json:"approval_descriptor,omitempty"`
 }
 
 func (e *APIError) Error() string {
@@ -42,12 +62,20 @@ func (e *APIError) Error() string {
 }
 
 // AgentClient provides typed, context-aware workspace snapshot, job submission,
-// and verified artifact retrieval operations for programmatic clients and the
-// future MCP server.
+// cancellation, approval, and verified artifact retrieval operations for
+// programmatic clients and the local MCP server.
 type AgentClient struct {
-	HTTP      *HTTP
-	Token     string
-	ChunkSize int
+	HTTP          *HTTP
+	Token         string
+	TokenProvider func() (string, error)
+	ChunkSize     int
+}
+
+func (c *AgentClient) authToken() (string, error) {
+	if c.TokenProvider != nil {
+		return c.TokenProvider()
+	}
+	return c.Token, nil
 }
 
 func NewAgentClient(httpClient *HTTP, token string) *AgentClient {
@@ -89,8 +117,15 @@ func parseAPIError(resp *http.Response) error {
 }
 
 func (c *AgentClient) doJSON(ctx context.Context, method, path, key string, body any, out any) error {
+	return c.doJSONWithHeaders(ctx, method, path, key, nil, body, out)
+}
+
+func (c *AgentClient) doJSONWithHeaders(ctx context.Context, method, path, key string, headers map[string]string, body any, out any) error {
+	tok, err := c.authToken()
+	if err != nil {
+		return err
+	}
 	var raw []byte
-	var err error
 	if body != nil {
 		raw, err = json.Marshal(body)
 		if err != nil {
@@ -101,9 +136,14 @@ func (c *AgentClient) doJSON(ctx context.Context, method, path, key string, body
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
+	}
+	for k, v := range headers {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -160,6 +200,10 @@ type UploadSession struct {
 }
 
 func (c *AgentClient) BeginOrResumeUpload(ctx context.Context, idempotencyKey string, prepared *workspace.PreparedSnapshot) (*UploadSession, error) {
+	return c.BeginOrResumeUploadWithProject(ctx, idempotencyKey, "", prepared)
+}
+
+func (c *AgentClient) BeginOrResumeUploadWithProject(ctx context.Context, idempotencyKey, projectAlias string, prepared *workspace.PreparedSnapshot) (*UploadSession, error) {
 	reqBody := map[string]any{
 		"manifest_version": prepared.Manifest.Version,
 		"manifest_digest":  prepared.ManifestDigest,
@@ -167,6 +211,9 @@ func (c *AgentClient) BeginOrResumeUpload(ctx context.Context, idempotencyKey st
 	}
 	if prepared.Provenance != nil {
 		reqBody["provenance"] = prepared.Provenance
+	}
+	if projectAlias != "" {
+		reqBody["project_alias"] = projectAlias
 	}
 	var out UploadSession
 	if err := c.doJSON(ctx, "POST", "/v1/workspace-uploads", idempotencyKey, reqBody, &out); err != nil {
@@ -210,11 +257,15 @@ type UploadOptions struct {
 }
 
 func (c *AgentClient) UploadBlobChunk(ctx context.Context, sessionID, sha string, offset int64, data []byte) (*BlobChunkAck, error) {
+	tok, err := c.authToken()
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, "PATCH", c.HTTP.URL+"/v1/workspace-uploads/"+sessionID+"/blobs/"+sha, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
 	req.ContentLength = int64(len(data))
@@ -363,6 +414,7 @@ type SnapshotDetail struct {
 	TotalBytes      int64                 `json:"total_bytes"`
 	Files           []workspace.FileEntry `json:"files"`
 	Provenance      *workspace.Provenance `json:"provenance,omitempty"`
+	ProjectAlias    string                `json:"project_alias,omitempty"`
 	CreatedAt       time.Time             `json:"created_at"`
 	ExpiresAt       time.Time             `json:"expires_at"`
 	Expired         bool                  `json:"expired"`
@@ -478,8 +530,16 @@ type SubmitJobResponse struct {
 }
 
 func (c *AgentClient) SubmitJob(ctx context.Context, idempotencyKey string, spec scheduler.Spec) (*SubmitJobResponse, error) {
+	return c.SubmitJobWithApproval(ctx, idempotencyKey, spec, "")
+}
+
+func (c *AgentClient) SubmitJobWithApproval(ctx context.Context, idempotencyKey string, spec scheduler.Spec, approvalID string) (*SubmitJobResponse, error) {
+	var headers map[string]string
+	if approvalID != "" {
+		headers = map[string]string{"X-Fabric-Approval-Id": approvalID}
+	}
 	var out SubmitJobResponse
-	if err := c.doJSON(ctx, "POST", "/v1/jobs", idempotencyKey, spec, &out); err != nil {
+	if err := c.doJSONWithHeaders(ctx, "POST", "/v1/jobs", idempotencyKey, headers, spec, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -494,6 +554,7 @@ type GoTestRequest struct {
 	MemoryMiB      uint32
 	TimeoutSeconds uint32
 	Retry          scheduler.Retry
+	ApprovalID     string
 }
 
 // SubmitGoTest submits a canonical go-test execution profile job bound to an
@@ -539,7 +600,7 @@ func (c *AgentClient) SubmitGoTest(ctx context.Context, idempotencyKey string, r
 			TargetArch: req.Profile.TargetArch,
 		},
 	}
-	return c.SubmitJob(ctx, idempotencyKey, spec)
+	return c.SubmitJobWithApproval(ctx, idempotencyKey, spec, req.ApprovalID)
 }
 
 type ArtifactSummary struct {
@@ -593,6 +654,10 @@ type JobDetail struct {
 	Spec                  scheduler.Spec    `json:"spec"`
 	ExecutionAttemptsUsed int               `json:"execution_attempts_used"`
 	FailureDetail         string            `json:"failure_detail,omitempty"`
+	ProjectAlias          string            `json:"project_alias,omitempty"`
+	ApprovalID            string            `json:"approval_id,omitempty"`
+	CancelPending         bool              `json:"cancel_pending,omitempty"`
+	CancellationOutcome   string            `json:"cancellation_outcome,omitempty"`
 	SchedulingStatus      *SchedulingStatus `json:"scheduling_status,omitempty"`
 	LatestAttempt         *AttemptDetail    `json:"latest_attempt"`
 }
@@ -666,11 +731,15 @@ func (c *AgentClient) GetArtifact(ctx context.Context, jobID, artifactID string)
 // ReadArtifactRange fetches a bounded inclusive byte range [start, end] of an
 // artifact directly over HTTPS without reading the whole object into memory.
 func (c *AgentClient) ReadArtifactRange(ctx context.Context, jobID, artifactID string, start, end int64) ([]byte, string, error) {
+	tok, err := c.authToken()
+	if err != nil {
+		return nil, "", err
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", c.HTTP.URL+"/v1/jobs/"+jobID+"/artifacts/"+artifactID+"/content", nil)
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	if end >= start {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	} else if start > 0 {
@@ -921,4 +990,184 @@ func (c *AgentClient) FetchTestReport(ctx context.Context, jobID, attemptID stri
 		return nil, target, fmt.Errorf("invalid test-report.json: %w", err)
 	}
 	return &report, target, nil
+}
+
+// --- 6. Job cancellation, human approvals, and audit (Step 9) ---
+
+type CancelJobResponse struct {
+	JobID               string `json:"job_id"`
+	State               string `json:"state"`
+	Disposition         string `json:"disposition"`
+	CancelPending       bool   `json:"cancel_pending"`
+	CancellationOutcome string `json:"cancellation_outcome,omitempty"`
+	Replayed            bool   `json:"replayed"`
+}
+
+func (c *AgentClient) CancelJob(ctx context.Context, jobID, idempotencyKey, reason string) (*CancelJobResponse, error) {
+	reqBody := map[string]any{}
+	if reason != "" {
+		reqBody["reason"] = reason
+	}
+	var out CancelJobResponse
+	if err := c.doJSON(ctx, "POST", "/v1/jobs/"+jobID+"/cancel", idempotencyKey, reqBody, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+type ApprovalSummary struct {
+	FileCount   int      `json:"file_count"`
+	TotalBytes  int64    `json:"total_bytes"`
+	SampleFiles []string `json:"sample_files"`
+}
+
+type CreateApprovalRequest struct {
+	Operation        string `json:"operation"`
+	ProjectAlias     string `json:"project_alias"`
+	SnapshotID       string `json:"snapshot_id"`
+	ManifestDigest   string `json:"manifest_digest"`
+	ProfileID        string `json:"profile_id"`
+	ProfileVersion   uint32 `json:"profile_version"`
+	ProfileRevision  string `json:"profile_revision"`
+	TargetOS         string `json:"target_os"`
+	TargetArch       string `json:"target_arch"`
+	CPUCores         uint32 `json:"cpu_cores"`
+	MemoryMiB        uint32 `json:"memory_mib"`
+	TimeoutSeconds   uint32 `json:"timeout_seconds"`
+	SubmissionKey    string `json:"submission_key"`
+	Reason           string `json:"reason,omitempty"`
+	ExpiresInSeconds uint32 `json:"expires_in_seconds,omitempty"`
+}
+
+type Approval struct {
+	ApprovalID       string          `json:"approval_id"`
+	Owner            string          `json:"owner"`
+	RequesterSubject string          `json:"requester_subject"`
+	Operation        string          `json:"operation"`
+	State            string          `json:"state"`
+	ProjectAlias     string          `json:"project_alias"`
+	SnapshotID       string          `json:"snapshot_id"`
+	ManifestDigest   string          `json:"manifest_digest"`
+	ProfileID        string          `json:"profile_id"`
+	ProfileVersion   uint32          `json:"profile_version"`
+	ProfileRevision  string          `json:"profile_revision"`
+	TargetOS         string          `json:"target_os"`
+	TargetArch       string          `json:"target_arch"`
+	CPUCores         uint32          `json:"cpu_cores"`
+	MemoryMiB        uint32          `json:"memory_mib"`
+	TimeoutSeconds   uint32          `json:"timeout_seconds"`
+	SubmissionKey    string          `json:"submission_key"`
+	Reason           string          `json:"reason,omitempty"`
+	Summary          ApprovalSummary `json:"summary"`
+	CreatedAt        time.Time       `json:"created_at"`
+	ExpiresAt        time.Time       `json:"expires_at"`
+	DecidedAt        *time.Time      `json:"decided_at,omitempty"`
+	DecidedBy        string          `json:"decided_by,omitempty"`
+	DecisionNote     string          `json:"decision_note,omitempty"`
+	ConsumedJobID    string          `json:"consumed_job_id,omitempty"`
+	ConsumedAt       *time.Time      `json:"consumed_at,omitempty"`
+	Replayed         bool            `json:"replayed,omitempty"`
+}
+
+func (c *AgentClient) RequestApproval(ctx context.Context, idempotencyKey string, req CreateApprovalRequest) (*Approval, error) {
+	if req.Operation == "" {
+		req.Operation = "SUBMIT_GO_TEST"
+	}
+	var out Approval
+	if err := c.doJSON(ctx, "POST", "/v1/approvals", idempotencyKey, req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) GetApproval(ctx context.Context, approvalID string) (*Approval, error) {
+	var out Approval
+	if err := c.doJSON(ctx, "GET", "/v1/approvals/"+approvalID, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) ListApprovals(ctx context.Context, stateFilter string, limit int) ([]Approval, error) {
+	params := url.Values{}
+	if stateFilter != "" {
+		params.Set("state", stateFilter)
+	}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/v1/approvals"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out struct {
+		Approvals []Approval `json:"approvals"`
+	}
+	if err := c.doJSON(ctx, "GET", path, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Approvals, nil
+}
+
+func (c *AgentClient) DecideApproval(ctx context.Context, approvalID, idempotencyKey, decision, note string) (*Approval, error) {
+	reqBody := map[string]any{"decision": decision}
+	if note != "" {
+		reqBody["note"] = note
+	}
+	var out Approval
+	if err := c.doJSON(ctx, "POST", "/v1/approvals/"+approvalID+"/decision", idempotencyKey, reqBody, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) RevokeApproval(ctx context.Context, approvalID, idempotencyKey, note string) (*Approval, error) {
+	reqBody := map[string]any{}
+	if note != "" {
+		reqBody["note"] = note
+	}
+	var out Approval
+	if err := c.doJSON(ctx, "POST", "/v1/approvals/"+approvalID+"/revoke", idempotencyKey, reqBody, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+type AuditEvent struct {
+	ID           int64     `json:"id"`
+	OccurredAt   time.Time `json:"occurred_at"`
+	ActorType    string    `json:"actor_type"`
+	Owner        string    `json:"owner"`
+	Subject      string    `json:"subject"`
+	Action       string    `json:"action"`
+	ResourceID   string    `json:"resource_id"`
+	Outcome      string    `json:"outcome"`
+	Detail       string    `json:"detail,omitempty"`
+	ProjectAlias string    `json:"project_alias,omitempty"`
+	OperationID  string    `json:"operation_id,omitempty"`
+	RequestID    string    `json:"request_id,omitempty"`
+}
+
+func (c *AgentClient) ListAuditEvents(ctx context.Context, action, subject string, limit int) ([]AuditEvent, error) {
+	params := url.Values{}
+	if action != "" {
+		params.Set("action", action)
+	}
+	if subject != "" {
+		params.Set("subject", subject)
+	}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/v1/audit-events"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out struct {
+		Events []AuditEvent `json:"events"`
+	}
+	if err := c.doJSON(ctx, "GET", path, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Events, nil
 }

@@ -30,6 +30,9 @@ var workspaceMigration string
 //go:embed 005.sql
 var containerMigration string
 
+//go:embed 006.sql
+var mcpMigration string
+
 const lockID int64 = 60824101
 
 const (
@@ -38,6 +41,7 @@ const (
 	DefaultUploadSessionTTL        = time.Hour
 	DefaultSnapshotTTL             = 24 * time.Hour
 	DefaultArtifactTTL             = 24 * time.Hour
+	DefaultAuditRetention          = 30 * 24 * time.Hour
 )
 
 type StorageConfig struct {
@@ -47,6 +51,7 @@ type StorageConfig struct {
 	UploadSessionTTL  time.Duration
 	SnapshotTTL       time.Duration
 	ArtifactTTL       time.Duration
+	AuditRetention    time.Duration
 }
 
 type Store struct {
@@ -78,6 +83,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 			UploadSessionTTL:  DefaultUploadSessionTTL,
 			SnapshotTTL:       DefaultSnapshotTTL,
 			ArtifactTTL:       DefaultArtifactTTL,
+			AuditRetention:    DefaultAuditRetention,
 		},
 	}
 	if err = pool.Ping(ctx); err != nil {
@@ -108,6 +114,9 @@ func (s *Store) ConfigureStorage(cfg StorageConfig) {
 	}
 	if cfg.ArtifactTTL <= 0 {
 		cfg.ArtifactTTL = DefaultArtifactTTL
+	}
+	if cfg.AuditRetention <= 0 {
+		cfg.AuditRetention = DefaultAuditRetention
 	}
 	s.storage = cfg
 }
@@ -171,7 +180,15 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (5)"); err != nil {
 			return err
 		}
+		fallthrough
 	case 5:
+		if _, err = tx.Exec(ctx, mcpMigration); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (6)"); err != nil {
+			return err
+		}
+	case 6:
 	default:
 		return errors.New("unsupported schema version")
 	}

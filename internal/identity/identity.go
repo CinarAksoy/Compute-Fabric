@@ -18,56 +18,188 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 )
 
+const (
+	CallerTypeStatic    = "static"
+	CallerTypeDelegated = "delegated"
+)
+
+type ProfileDecision int
+
+const (
+	ProfileProhibited ProfileDecision = iota
+	ProfileRequestable
+	ProfilePreapproved
+)
+
+// DelegationPolicy governs a delegated coding-agent identity separately from
+// legacy static callers. Empty allowlists grant zero projects and zero profiles.
+type DelegationPolicy struct {
+	AllowedProjects     []string `json:"allowed_projects"`
+	PreapprovedProfiles []string `json:"preapproved_profiles,omitempty"`
+	RequestableProfiles []string `json:"requestable_profiles,omitempty"`
+	ProhibitedProfiles  []string `json:"prohibited_profiles,omitempty"`
+	MaxCPUCores         uint32   `json:"max_cpu_cores,omitempty"`
+	MaxMemoryMiB        uint32   `json:"max_memory_mib,omitempty"`
+	MaxTimeoutSeconds   uint32   `json:"max_timeout_seconds,omitempty"`
+}
+
 type Caller struct {
-	Owner           string   `json:"owner"`
-	Subject         string   `json:"subject"`
-	Scopes          []string `json:"scopes"`
-	AllowedProfiles []string `json:"allowed_profiles,omitempty"`
-	Digest          string   `json:"sha256"`
+	Owner           string            `json:"owner"`
+	Subject         string            `json:"subject"`
+	Type            string            `json:"type,omitempty"`
+	Revoked         bool              `json:"revoked,omitempty"`
+	Scopes          []string          `json:"scopes"`
+	AllowedProfiles []string          `json:"allowed_profiles,omitempty"`
+	Delegation      *DelegationPolicy `json:"delegation,omitempty"`
+	Digest          string            `json:"sha256"`
 }
 type Callers []Caller
+
+// CallerSource authenticates bearer tokens against static or live-reloaded caller credentials.
+type CallerSource interface {
+	Authenticate(token string) (Caller, bool)
+}
+
+func ParseCallers(data []byte) (Callers, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var callers Callers
+	if err := dec.Decode(&callers); err != nil || len(callers) == 0 {
+		return nil, errors.New("invalid caller credentials")
+	}
+	seen := map[string]bool{}
+	for i := range callers {
+		c := &callers[i]
+		b, err := hex.DecodeString(c.Digest)
+		if err != nil || len(b) != 32 || c.Owner == "" || c.Subject == "" || seen[strings.ToLower(c.Digest)] {
+			return nil, errors.New("invalid caller credentials")
+		}
+		seen[strings.ToLower(c.Digest)] = true
+		if c.Type == "" {
+			c.Type = CallerTypeStatic
+		}
+		switch c.Type {
+		case CallerTypeStatic:
+			if c.Delegation != nil {
+				return nil, errors.New("static caller cannot carry delegation policy")
+			}
+		case CallerTypeDelegated:
+			if c.Delegation == nil || len(c.AllowedProfiles) > 0 {
+				return nil, errors.New("invalid delegated caller policy")
+			}
+			for _, p := range c.Delegation.AllowedProjects {
+				if !scheduler.ValidProjectAlias(p) {
+					return nil, errors.New("invalid delegated project alias")
+				}
+			}
+			if c.Delegation.MaxCPUCores > 64 || c.Delegation.MaxMemoryMiB > scheduler.MaxMemoryMiB || c.Delegation.MaxTimeoutSeconds > 300 {
+				return nil, errors.New("invalid delegated resource ceiling")
+			}
+		default:
+			return nil, errors.New("invalid caller type")
+		}
+		for _, scope := range c.Scopes {
+			switch scope {
+			case "jobs:submit", "jobs:read", "jobs:control", "devices:read",
+				"workspaces:write", "workspaces:read", "artifacts:read", "profiles:run",
+				"approvals:request", "approvals:decide", "audit:read":
+			default:
+				return nil, errors.New("invalid caller scope")
+			}
+			if c.Type == CallerTypeDelegated && (scope == "approvals:decide" || scope == "audit:read") {
+				return nil, errors.New("delegated caller cannot hold owner decision or audit scopes")
+			}
+		}
+	}
+	return callers, nil
+}
 
 func LoadCallers(path string) (Callers, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, errors.New("caller credential file unreadable")
 	}
-	var callers Callers
-	if json.Unmarshal(data, &callers) != nil || len(callers) == 0 {
-		return nil, errors.New("invalid caller credentials")
-	}
-	seen := map[string]bool{}
-	for _, c := range callers {
-		b, err := hex.DecodeString(c.Digest)
-		if err != nil || len(b) != 32 || c.Owner == "" || c.Subject == "" || seen[strings.ToLower(c.Digest)] {
-			return nil, errors.New("invalid caller credentials")
-		}
-		seen[strings.ToLower(c.Digest)] = true
-		for _, scope := range c.Scopes {
-			switch scope {
-			case "jobs:submit", "jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read", "profiles:run":
-			default:
-				return nil, errors.New("invalid caller scope")
-			}
-		}
-	}
-	return callers, nil
+	return ParseCallers(data)
 }
+
 func (cs Callers) Authenticate(token string) (Caller, bool) {
+	if token == "" {
+		return Caller{}, false
+	}
 	h := sha256.Sum256([]byte(token))
 	for _, c := range cs {
 		digest, _ := hex.DecodeString(c.Digest)
 		if subtle.ConstantTimeCompare(digest, h[:]) == 1 {
+			if c.Revoked {
+				return Caller{}, false
+			}
 			return c, true
 		}
 	}
 	return Caller{}, false
 }
+
+// ReloadableCallers monitors a callers file on disk so credential rotation and
+// revocation take effect immediately during an active Controller session.
+type ReloadableCallers struct {
+	path    string
+	mu      sync.RWMutex
+	callers Callers
+	modTime time.Time
+	size    int64
+}
+
+func NewReloadableCallers(path string) (*ReloadableCallers, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, errors.New("caller credential file unreadable")
+	}
+	cs, err := LoadCallers(path)
+	if err != nil {
+		return nil, err
+	}
+	return &ReloadableCallers{
+		path:    path,
+		callers: cs,
+		modTime: info.ModTime(),
+		size:    info.Size(),
+	}, nil
+}
+
+func (rc *ReloadableCallers) Authenticate(token string) (Caller, bool) {
+	if rc == nil {
+		return Caller{}, false
+	}
+	if info, err := os.Stat(rc.path); err == nil {
+		rc.mu.RLock()
+		changed := !info.ModTime().Equal(rc.modTime) || info.Size() != rc.size
+		rc.mu.RUnlock()
+		if changed {
+			if updated, lerr := LoadCallers(rc.path); lerr == nil {
+				rc.mu.Lock()
+				rc.callers = updated
+				rc.modTime = info.ModTime()
+				rc.size = info.Size()
+				rc.mu.Unlock()
+			}
+		}
+	}
+	rc.mu.RLock()
+	cs := rc.callers
+	rc.mu.RUnlock()
+	return cs.Authenticate(token)
+}
+
+func (c Caller) IsDelegated() bool {
+	return c.Type == CallerTypeDelegated
+}
+
 func (c Caller) Has(scope string) bool {
 	for _, s := range c.Scopes {
 		if s == scope {
@@ -76,19 +208,88 @@ func (c Caller) Has(scope string) bool {
 	}
 	return false
 }
-func (c Caller) AllowsProfile(profileID string) bool {
-	if !c.Has("profiles:run") {
-		return false
-	}
-	if len(c.AllowedProfiles) == 0 {
-		return true
-	}
-	for _, p := range c.AllowedProfiles {
-		if p == profileID {
+
+func (c Caller) CanDecideApprovals() bool {
+	return !c.IsDelegated() && c.Has("approvals:decide")
+}
+
+func (c Caller) CanReadAudit() bool {
+	return !c.IsDelegated() && c.Has("audit:read")
+}
+
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
 			return true
 		}
 	}
 	return false
+}
+
+func (c Caller) AllowsProject(projectAlias string) bool {
+	if !c.IsDelegated() {
+		return projectAlias == "" || scheduler.ValidProjectAlias(projectAlias)
+	}
+	if c.Delegation == nil || !scheduler.ValidProjectAlias(projectAlias) {
+		return false
+	}
+	return containsString(c.Delegation.AllowedProjects, projectAlias)
+}
+
+func (c Caller) WithinDelegationLimits(cpu, mem, timeout uint32) bool {
+	if !c.IsDelegated() {
+		return true
+	}
+	if c.Delegation == nil {
+		return false
+	}
+	if c.Delegation.MaxCPUCores > 0 && cpu > c.Delegation.MaxCPUCores {
+		return false
+	}
+	if c.Delegation.MaxMemoryMiB > 0 && mem > c.Delegation.MaxMemoryMiB {
+		return false
+	}
+	if c.Delegation.MaxTimeoutSeconds > 0 && timeout > c.Delegation.MaxTimeoutSeconds {
+		return false
+	}
+	return true
+}
+
+func (c Caller) ProfilePolicy(profileID string) ProfileDecision {
+	if c.IsDelegated() {
+		if c.Delegation == nil {
+			return ProfileProhibited
+		}
+		if containsString(c.Delegation.ProhibitedProfiles, profileID) {
+			return ProfileProhibited
+		}
+		// For delegated agents, an empty preapproved_profiles list grants ZERO profiles.
+		if c.Has("profiles:run") && containsString(c.Delegation.PreapprovedProfiles, profileID) {
+			return ProfilePreapproved
+		}
+		if c.Has("approvals:request") && containsString(c.Delegation.RequestableProfiles, profileID) {
+			return ProfileRequestable
+		}
+		return ProfileProhibited
+	}
+	// Legacy static callers retain Step 8 semantics.
+	if !c.Has("profiles:run") {
+		if c.Has("approvals:request") {
+			return ProfileRequestable
+		}
+		return ProfileProhibited
+	}
+	if len(c.AllowedProfiles) == 0 || containsString(c.AllowedProfiles, profileID) {
+		return ProfilePreapproved
+	}
+	if c.Has("approvals:request") {
+		return ProfileRequestable
+	}
+	return ProfileProhibited
+}
+
+func (c Caller) AllowsProfile(profileID string) bool {
+	return c.ProfilePolicy(profileID) == ProfilePreapproved
 }
 
 type Authority struct {

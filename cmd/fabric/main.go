@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/client"
 	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
@@ -80,6 +82,21 @@ func main() {
 		if errors.Is(err, client.ErrUnavailable) {
 			os.Exit(6)
 		}
+		var apiErr *client.APIError
+		if errors.As(err, &apiErr) {
+			switch apiErr.Status {
+			case 400, 413, 415:
+				os.Exit(2)
+			case 401, 403:
+				os.Exit(3)
+			case 404:
+				os.Exit(4)
+			case 409, 410:
+				os.Exit(5)
+			case 503:
+				os.Exit(6)
+			}
+		}
 		var httpErr *client.HTTPError
 		if errors.As(err, &httpErr) {
 			switch httpErr.Status {
@@ -109,7 +126,7 @@ func randomKey() (string, error) {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("fabric devices | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | job <id>")
+		fmt.Println("fabric devices | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | audit [--limit N] [--action A] [--subject S] | job <id>")
 		return nil
 	}
 	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
@@ -152,21 +169,37 @@ func run(args []string) error {
 			return err
 		}
 		var job struct {
-			ID                string          `json:"job_id"`
-			State             string          `json:"state"`
-			Latest            *attempt        `json:"latest_attempt"`
-			Used              int             `json:"execution_attempts_used"`
-			Spec              scheduler.Spec  `json:"spec"`
-			PauseReason       string          `json:"pause_reason"`
-			PausePending      bool            `json:"pause_pending"`
-			ResumeEligible    *bool           `json:"resume_eligible"`
-			UnavailableReason string          `json:"unavailable_reason"`
-			CurrentCheckpoint *checkpointInfo `json:"current_checkpoint"`
+			ID                  string          `json:"job_id"`
+			State               string          `json:"state"`
+			Latest              *attempt        `json:"latest_attempt"`
+			Used                int             `json:"execution_attempts_used"`
+			Spec                scheduler.Spec  `json:"spec"`
+			PauseReason         string          `json:"pause_reason"`
+			PausePending        bool            `json:"pause_pending"`
+			ResumeEligible      *bool           `json:"resume_eligible"`
+			UnavailableReason   string          `json:"unavailable_reason"`
+			ProjectAlias        string          `json:"project_alias"`
+			ApprovalID          string          `json:"approval_id"`
+			CancelPending       bool            `json:"cancel_pending"`
+			CancellationOutcome string          `json:"cancellation_outcome"`
+			CurrentCheckpoint   *checkpointInfo `json:"current_checkpoint"`
 		}
 		if err = h.Request(ctx, "GET", "/v1/jobs/"+args[1], token, "", nil, &job); err != nil {
 			return err
 		}
 		fmt.Printf("%s %s (execution attempts used: %d)\n", job.ID, job.State, job.Used)
+		if job.ProjectAlias != "" {
+			fmt.Println("Project alias:", job.ProjectAlias)
+		}
+		if job.ApprovalID != "" {
+			fmt.Println("Approval ID:", job.ApprovalID)
+		}
+		if job.CancelPending {
+			fmt.Println("Cancel pending: true")
+		}
+		if job.CancellationOutcome != "" {
+			fmt.Println("Cancellation outcome:", job.CancellationOutcome)
+		}
 		if g := job.Spec.Requirements.GPU; g != nil {
 			fmt.Printf("GPU requirement: %s, %d MiB allocatable VRAM\n", g.Runtime, g.MinVRAM)
 		}
@@ -294,6 +327,84 @@ func run(args []string) error {
 		}
 		fmt.Printf("%s %s (replayed=%t)\n", resp.JobID, resp.State, resp.Replayed)
 		return nil
+	case "cancel":
+		if len(args) < 2 {
+			return fmt.Errorf("%w: fabric cancel <id> [--reason <text>] [--key <key>]", errUsage)
+		}
+		if _, err = scheduler.ParseID(args[1], 'J'); err != nil {
+			return err
+		}
+		var reason, key string
+		for i := 2; i < len(args); i += 2 {
+			if i+1 >= len(args) {
+				return fmt.Errorf("%w: fabric cancel <id> [--reason <text>] [--key <key>]", errUsage)
+			}
+			switch args[i] {
+			case "--reason":
+				reason = args[i+1]
+			case "--key":
+				key = args[i+1]
+			default:
+				return fmt.Errorf("%w: fabric cancel <id> [--reason <text>] [--key <key>]", errUsage)
+			}
+		}
+		if key == "" {
+			key, err = randomKey()
+			if err != nil {
+				return err
+			}
+		}
+		fmt.Fprintln(os.Stderr, "Control key:", key)
+		ac := client.NewAgentClient(h, token)
+		resp, err := ac.CancelJob(ctx, args[1], key, reason)
+		if err != nil {
+			return err
+		}
+		if resp.CancellationOutcome != "" {
+			fmt.Printf("%s %s (disposition=%s, cancel_pending=%t, outcome=%s, replayed=%t)\n", resp.JobID, resp.State, resp.Disposition, resp.CancelPending, resp.CancellationOutcome, resp.Replayed)
+		} else {
+			fmt.Printf("%s %s (disposition=%s, cancel_pending=%t, replayed=%t)\n", resp.JobID, resp.State, resp.Disposition, resp.CancelPending, resp.Replayed)
+		}
+		return nil
+	case "approvals":
+		return runApprovals(ctx, client.NewAgentClient(h, token), args[1:])
+	case "audit":
+		var action, subject string
+		limit := 50
+		for i := 1; i < len(args); i += 2 {
+			if i+1 >= len(args) {
+				return fmt.Errorf("%w: fabric audit [--limit N] [--action A] [--subject S]", errUsage)
+			}
+			switch args[i] {
+			case "--limit":
+				n, convErr := strconv.Atoi(args[i+1])
+				if convErr != nil || n < 1 || n > 100 {
+					return fmt.Errorf("%w: invalid --limit", errUsage)
+				}
+				limit = n
+			case "--action":
+				action = args[i+1]
+			case "--subject":
+				subject = args[i+1]
+			default:
+				return fmt.Errorf("%w: fabric audit [--limit N] [--action A] [--subject S]", errUsage)
+			}
+		}
+		events, err := client.NewAgentClient(h, token).ListAuditEvents(ctx, action, subject, limit)
+		if err != nil {
+			return err
+		}
+		for _, ev := range events {
+			fmt.Printf("%s [%s/%s] %s %s -> %s", ev.OccurredAt.Format(time.RFC3339), ev.ActorType, ev.Subject, ev.Action, ev.ResourceID, ev.Outcome)
+			if ev.ProjectAlias != "" {
+				fmt.Printf(" project=%s", ev.ProjectAlias)
+			}
+			if ev.Detail != "" {
+				fmt.Printf(" (%s)", ev.Detail)
+			}
+			fmt.Println()
+		}
+		return nil
 	case "run", "retry":
 		dir, err := localstate.Directory("FABRIC_CLI_STATE", "cli")
 		if err != nil {
@@ -388,5 +499,123 @@ func run(args []string) error {
 		return nil
 	default:
 		return fmt.Errorf("%w: use fabric help", errUsage)
+	}
+}
+
+func runApprovals(ctx context.Context, ac *client.AgentClient, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("%w: fabric approvals <list|inspect|approve|deny|revoke> ...", errUsage)
+	}
+	switch args[0] {
+	case "list":
+		var state string
+		limit := 25
+		for i := 1; i < len(args); i += 2 {
+			if i+1 >= len(args) {
+				return fmt.Errorf("%w: fabric approvals list [--state STATE] [--limit N]", errUsage)
+			}
+			switch args[i] {
+			case "--state":
+				state = args[i+1]
+			case "--limit":
+				n, err := strconv.Atoi(args[i+1])
+				if err != nil || n < 1 || n > 50 {
+					return fmt.Errorf("%w: invalid --limit", errUsage)
+				}
+				limit = n
+			default:
+				return fmt.Errorf("%w: fabric approvals list [--state STATE] [--limit N]", errUsage)
+			}
+		}
+		items, err := ac.ListApprovals(ctx, state, limit)
+		if err != nil {
+			return err
+		}
+		for _, a := range items {
+			fmt.Printf("%s %s requester=%s project=%s profile=%s(%s/%s) snapshot=%s files=%d limits=%dcpu/%dMiB/%ds expires=%s\n",
+				a.ApprovalID, a.State, a.RequesterSubject, a.ProjectAlias, a.ProfileID, a.TargetOS, a.TargetArch,
+				a.SnapshotID, a.Summary.FileCount, a.CPUCores, a.MemoryMiB, a.TimeoutSeconds, a.ExpiresAt.Format(time.RFC3339))
+		}
+		return nil
+	case "inspect":
+		if len(args) != 2 {
+			return fmt.Errorf("%w: fabric approvals inspect <approval-id>", errUsage)
+		}
+		if _, err := scheduler.ParseID(args[1], 'P'); err != nil {
+			return err
+		}
+		a, err := ac.GetApproval(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Approval %s: %s\n", a.ApprovalID, a.State)
+		fmt.Printf("  Owner / Requester: %s / %s\n", a.Owner, a.RequesterSubject)
+		fmt.Printf("  Operation:         %s (submission_key=%s)\n", a.Operation, a.SubmissionKey)
+		fmt.Printf("  Project alias:     %s\n", a.ProjectAlias)
+		fmt.Printf("  Snapshot:          %s (digest=%s, %d files, %d bytes)\n", a.SnapshotID, a.ManifestDigest, a.Summary.FileCount, a.Summary.TotalBytes)
+		if len(a.Summary.SampleFiles) > 0 {
+			fmt.Printf("  Affected files:    %s\n", strings.Join(a.Summary.SampleFiles, ", "))
+		}
+		fmt.Printf("  Destination:       profile=%s v%d rev=%s target=%s/%s\n", a.ProfileID, a.ProfileVersion, a.ProfileRevision, a.TargetOS, a.TargetArch)
+		fmt.Printf("  Resource limits:   cpu=%d memory=%dMiB timeout=%ds\n", a.CPUCores, a.MemoryMiB, a.TimeoutSeconds)
+		if a.Reason != "" {
+			fmt.Printf("  Requester reason:  %s\n", a.Reason)
+		}
+		fmt.Printf("  Created / Expires: %s / %s\n", a.CreatedAt.Format(time.RFC3339), a.ExpiresAt.Format(time.RFC3339))
+		if a.DecidedBy != "" {
+			fmt.Printf("  Decided by:        %s at %s (%s)\n", a.DecidedBy, a.DecidedAt.Format(time.RFC3339), a.DecisionNote)
+		}
+		if a.ConsumedJobID != "" {
+			fmt.Printf("  Consumed by job:   %s at %s\n", a.ConsumedJobID, a.ConsumedAt.Format(time.RFC3339))
+		}
+		return nil
+	case "approve", "deny", "revoke":
+		if len(args) < 2 {
+			return fmt.Errorf("%w: fabric approvals %s <approval-id> [--note <text>] [--key <key>]", errUsage, args[0])
+		}
+		if _, err := scheduler.ParseID(args[1], 'P'); err != nil {
+			return err
+		}
+		var note, key string
+		for i := 2; i < len(args); i += 2 {
+			if i+1 >= len(args) {
+				return fmt.Errorf("%w: fabric approvals %s <approval-id> [--note <text>] [--key <key>]", errUsage, args[0])
+			}
+			switch args[i] {
+			case "--note":
+				note = args[i+1]
+			case "--key":
+				key = args[i+1]
+			default:
+				return fmt.Errorf("%w: fabric approvals %s <approval-id> [--note <text>] [--key <key>]", errUsage, args[0])
+			}
+		}
+		if key == "" {
+			var err error
+			key, err = randomKey()
+			if err != nil {
+				return err
+			}
+		}
+		fmt.Fprintln(os.Stderr, "Control key:", key)
+		var (
+			a   *client.Approval
+			err error
+		)
+		switch args[0] {
+		case "approve":
+			a, err = ac.DecideApproval(ctx, args[1], key, "APPROVE", note)
+		case "deny":
+			a, err = ac.DecideApproval(ctx, args[1], key, "DENY", note)
+		case "revoke":
+			a, err = ac.RevokeApproval(ctx, args[1], key, note)
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s %s (replayed=%t)\n", a.ApprovalID, a.State, a.Replayed)
+		return nil
+	default:
+		return fmt.Errorf("%w: fabric approvals <list|inspect|approve|deny|revoke> ...", errUsage)
 	}
 }

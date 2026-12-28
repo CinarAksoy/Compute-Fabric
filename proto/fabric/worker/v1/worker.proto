@@ -56,6 +56,7 @@ enum JobState {
   JOB_STATE_LOST = 6;
   JOB_STATE_CHECKPOINTING = 7;
   JOB_STATE_PAUSED = 8;
+  JOB_STATE_CANCELLED = 9;
 }
 
 enum AttemptState {
@@ -69,6 +70,7 @@ enum AttemptState {
   ATTEMPT_STATE_LOST = 7;
   ATTEMPT_STATE_CHECKPOINTING = 8;
   ATTEMPT_STATE_CHECKPOINTED = 9;
+  ATTEMPT_STATE_CANCELLED = 10;
 }
 
 enum PauseReason {
@@ -231,6 +233,7 @@ message HeartbeatResponse {
   google.protobuf.Timestamp recorded_at = 1;
   uint32 next_heartbeat_ms = 2; // 5000.
   AttemptRef pause_requested_attempt = 3; // Present when a manual pause is pending for an active attempt.
+  AttemptRef cancel_requested_attempt = 4; // Present when a caller cancellation is pending for an active attempt.
 }
 
 // A Worker calls only when locally ready with no unresolved launch/process.
@@ -239,6 +242,7 @@ message ClaimWorkRequest {
   uint32 checkpoint_version = 2; // 0 for legacy; 1 for cooperative checkpoint v1.
   uint32 workspace_version = 3; // 0 for legacy; 1 for workspace snapshots & artifacts v1.
   uint32 container_version = 4; // 0 for legacy; 1 for isolated container execution profiles v1.
+  uint32 cancel_version = 5; // 0 for legacy; 1 for explicit job cancellation v1.
 }
 
 message WorkOffer {
@@ -296,6 +300,7 @@ enum DeclineReason {
   DECLINE_REASON_STAGING_FAILED = 7;
   DECLINE_REASON_RUNTIME_UNAVAILABLE = 8;
   DECLINE_REASON_PROFILE_UNAVAILABLE = 9;
+  DECLINE_REASON_JOB_CANCELLED = 10;
 }
 
 message RejectAttemptRequest {
@@ -323,6 +328,7 @@ message RenewLeaseResponse {
   uint32 renewal_sequence = 2;
   bool replayed = 3;
   bool pause_requested = 4; // True if a manual pause is pending for this attempt.
+  bool cancel_requested = 5; // True if a caller cancellation is pending for this attempt.
 }
 
 enum ResultOutcome {
@@ -332,6 +338,7 @@ enum ResultOutcome {
   RESULT_OUTCOME_TIMED_OUT = 3;
   RESULT_OUTCOME_LOCAL_STOP = 4;
   RESULT_OUTCOME_TRANSFER_FAILED = 5;
+  RESULT_OUTCOME_CANCELLED = 6;
 }
 
 message CapturedOutput {

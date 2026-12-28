@@ -29,9 +29,10 @@ import (
 )
 
 type HTTP struct {
-	Store     *store.Store
-	Callers   identity.Callers
-	Authority *identity.Authority
+	Store        *store.Store
+	Callers      identity.Callers
+	CallerSource identity.CallerSource
+	Authority    *identity.Authority
 }
 
 const (
@@ -58,6 +59,13 @@ func (h HTTP) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/jobs/{id}", h.getJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/pause", h.pauseJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/resume", h.resumeJob)
+	mux.HandleFunc("POST /v1/jobs/{id}/cancel", h.cancelJob)
+	mux.HandleFunc("POST /v1/approvals", h.requestApproval)
+	mux.HandleFunc("GET /v1/approvals", h.listApprovals)
+	mux.HandleFunc("GET /v1/approvals/{id}", h.getApproval)
+	mux.HandleFunc("POST /v1/approvals/{id}/decision", h.decideApproval)
+	mux.HandleFunc("POST /v1/approvals/{id}/revoke", h.revokeApproval)
+	mux.HandleFunc("GET /v1/audit-events", h.listAuditEvents)
 	mux.HandleFunc("GET /v1/devices", h.devices)
 	mux.HandleFunc("POST /v1/enrollments", h.enroll)
 	mux.HandleFunc("POST /v1/workspace-uploads", h.beginUpload)
@@ -89,7 +97,7 @@ func writeJSON(w http.ResponseWriter, code int, body any) {
 func failure(w http.ResponseWriter, code int, kind, message string) {
 	failureWithGuidance(w, code, kind, message, "")
 }
-func failureWithGuidance(w http.ResponseWriter, code int, kind, message, guidance string) {
+func failureWithDescriptor(w http.ResponseWriter, code int, kind, message, guidance string, desc *store.ApprovalDescriptor) {
 	if code == 401 {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 	}
@@ -104,15 +112,26 @@ func failureWithGuidance(w http.ResponseWriter, code int, kind, message, guidanc
 	if guidance != "" {
 		payload["guidance"] = guidance
 	}
+	if desc != nil {
+		payload["approval_descriptor"] = desc
+	}
 	if code == 503 {
 		payload["retry_after_seconds"] = 1
 	}
 	writeJSON(w, code, payload)
 }
+func failureWithGuidance(w http.ResponseWriter, code int, kind, message, guidance string) {
+	failureWithDescriptor(w, code, kind, message, guidance, nil)
+}
 func invalid(w http.ResponseWriter) {
 	failureWithGuidance(w, 400, "INVALID_ARGUMENT", "Invalid request fields.", "repair_inputs")
 }
 func handleError(w http.ResponseWriter, err error) {
+	var appErr *store.ApprovalRequiredError
+	if errors.As(err, &appErr) {
+		failureWithDescriptor(w, 403, "APPROVAL_REQUIRED", appErr.Error(), "request_approval", appErr.Descriptor)
+		return
+	}
 	switch {
 	case errors.Is(err, store.ErrExpired):
 		failureWithGuidance(w, 410, "EXPIRED", "Resource has expired.", "repair_inputs")
@@ -158,14 +177,30 @@ func bearer(r *http.Request) string {
 	}
 	return parts[1]
 }
-func (h HTTP) caller(w http.ResponseWriter, r *http.Request, scope string) (identity.Caller, bool) {
+func (h HTTP) authenticate(r *http.Request) (identity.Caller, bool) {
 	token := bearer(r)
-	c, ok := h.Callers.Authenticate(token)
-	if token == "" || !ok {
+	if token == "" {
+		return identity.Caller{}, false
+	}
+	if h.CallerSource != nil {
+		return h.CallerSource.Authenticate(token)
+	}
+	return h.Callers.Authenticate(token)
+}
+func (h HTTP) caller(w http.ResponseWriter, r *http.Request, scope string) (identity.Caller, bool) {
+	c, ok := h.authenticate(r)
+	if !ok {
 		handleError(w, scheduler.Unauthenticated())
 		return c, false
 	}
 	if !c.Has(scope) {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing scope " + scope, RequestID: requestID(w),
+			})
+		}
 		handleError(w, scheduler.Denied())
 		return c, false
 	}
@@ -511,16 +546,27 @@ func (h HTTP) submit(w http.ResponseWriter, r *http.Request) {
 		invalid(w)
 		return
 	}
-	if spec.ExecutionProfile != nil && !c.AllowsProfile(spec.ExecutionProfile.ProfileID) {
-		failureWithGuidance(w, 403, "APPROVAL_REQUIRED", "Additional owner approval is required for execution profile "+spec.ExecutionProfile.ProfileID+".", "request_approval")
+	var approvalID *int64
+	if rawApp := r.Header.Values("X-Fabric-Approval-Id"); len(rawApp) > 1 {
+		invalid(w)
 		return
+	} else if len(rawApp) == 1 && rawApp[0] != "" {
+		aid, err := scheduler.ParseID(rawApp[0], 'P')
+		if err != nil {
+			invalid(w)
+			return
+		}
+		approvalID = &aid
 	}
 	canonical, err := json.Marshal(spec)
 	if err != nil {
 		handleError(w, err)
 		return
 	}
-	id, replay, err := h.Store.Submit(r.Context(), c.Owner, c.Subject, keys[0], canonical)
+	id, replay, err := h.Store.SubmitWithOptions(r.Context(), c, keys[0], canonical, store.SubmitOptions{
+		ApprovalID: approvalID,
+		RequestID:  requestID(w),
+	})
 	if err != nil {
 		handleError(w, err)
 		return
@@ -609,6 +655,328 @@ func (h HTTP) resumeJob(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, out)
 }
+func (h HTTP) cancelJob(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "jobs:control")
+	if !ok {
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
+		invalid(w)
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	if !fields(m, nil, []string{"reason"}) {
+		invalid(w)
+		return
+	}
+	var reason string
+	if raw, has := m["reason"]; has {
+		s, ok := raw.(string)
+		if !ok || !scheduler.ValidDetail(s) {
+			invalid(w)
+			return
+		}
+		reason = s
+	}
+	canonicalReq := []byte(`{}`)
+	if reason != "" {
+		canonicalReq, _ = json.Marshal(map[string]string{"reason": reason})
+	}
+	out, err := h.Store.CancelJob(r.Context(), c.Owner, c.Subject, id, keys[0], reason, canonicalReq, requestID(w))
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) requestApproval(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "approvals:request")
+	if !ok {
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	if !fields(m,
+		[]string{"operation", "project_alias", "snapshot_id", "manifest_digest", "profile_id", "profile_version", "profile_revision", "target_os", "target_arch", "cpu_cores", "memory_mib", "timeout_seconds", "submission_key"},
+		[]string{"reason", "expires_in_seconds"},
+	) {
+		invalid(w)
+		return
+	}
+	op, ok1 := m["operation"].(string)
+	proj, ok2 := m["project_alias"].(string)
+	snapID, ok3 := m["snapshot_id"].(string)
+	digest, ok4 := m["manifest_digest"].(string)
+	profID, ok5 := m["profile_id"].(string)
+	profVer, ok6 := integer(m["profile_version"], 1, 1)
+	profRev, ok7 := m["profile_revision"].(string)
+	tos, ok8 := m["target_os"].(string)
+	tarch, ok9 := m["target_arch"].(string)
+	cpus, ok10 := integer(m["cpu_cores"], 1, 64)
+	mem, ok11 := integer(m["memory_mib"], 256, scheduler.MaxMemoryMiB)
+	timeout, ok12 := integer(m["timeout_seconds"], 1, 300)
+	subKey, ok13 := m["submission_key"].(string)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10 || !ok11 || !ok12 || !ok13 || !keyPattern.MatchString(subKey) {
+		invalid(w)
+		return
+	}
+	in := store.CreateApprovalInput{
+		Operation:       op,
+		ProjectAlias:    proj,
+		SnapshotID:      snapID,
+		ManifestDigest:  digest,
+		ProfileID:       profID,
+		ProfileVersion:  profVer,
+		ProfileRevision: profRev,
+		TargetOS:        tos,
+		TargetArch:      tarch,
+		CPUCores:        cpus,
+		MemoryMiB:       mem,
+		TimeoutSeconds:  timeout,
+		SubmissionKey:   subKey,
+		RequestID:       requestID(w),
+	}
+	if raw, has := m["reason"]; has {
+		s, ok := raw.(string)
+		if !ok || !scheduler.ValidBoundedASCII(s, 256) {
+			invalid(w)
+			return
+		}
+		in.Reason = s
+	}
+	if raw, has := m["expires_in_seconds"]; has {
+		sec, ok := integer(raw, 60, 3600)
+		if !ok {
+			invalid(w)
+			return
+		}
+		in.ExpiresInSeconds = sec
+	}
+	out, err := h.Store.CreateApproval(r.Context(), c, keys[0], in)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	code := 201
+	if out.Replayed != nil && *out.Replayed {
+		code = 200
+	}
+	w.Header().Set("Location", "/v1/approvals/"+out.ApprovalID)
+	writeJSON(w, code, out)
+}
+func (h HTTP) listApprovals(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "approvals:decide")
+	if !ok {
+		return
+	}
+	if !c.CanDecideApprovals() {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "approval.list", ResourceID: "/v1/approvals", Outcome: "FORBIDDEN",
+			Detail: "delegated caller cannot review approvals", RequestID: requestID(w),
+		})
+		handleError(w, scheduler.Denied())
+		return
+	}
+	stateFilter := r.URL.Query().Get("state")
+	if stateFilter != "" {
+		switch stateFilter {
+		case "PENDING", "APPROVED", "DENIED", "EXPIRED", "CONSUMED", "REVOKED":
+		default:
+			invalid(w)
+			return
+		}
+	}
+	limit := 25
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 50 {
+			invalid(w)
+			return
+		}
+		limit = n
+	}
+	out, err := h.Store.ListApprovals(r.Context(), c.Owner, stateFilter, limit)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"approvals": out})
+}
+func (h HTTP) getApproval(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
+	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("approvals:request") && !c.CanDecideApprovals() {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+			Detail: "missing approvals:request or approvals:decide", RequestID: requestID(w),
+		})
+		handleError(w, scheduler.Denied())
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'P')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetApproval(r.Context(), c, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) decideApproval(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "approvals:decide")
+	if !ok {
+		return
+	}
+	if !c.CanDecideApprovals() {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "approval.decision", ResourceID: r.PathValue("id"), Outcome: "FORBIDDEN",
+			Detail: "delegated caller cannot decide approvals", RequestID: requestID(w),
+		})
+		handleError(w, scheduler.Denied())
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
+		invalid(w)
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'P')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	if !fields(m, []string{"decision"}, []string{"note"}) {
+		invalid(w)
+		return
+	}
+	dec, ok := m["decision"].(string)
+	if !ok || (dec != "APPROVE" && dec != "DENY") {
+		invalid(w)
+		return
+	}
+	var note string
+	if raw, has := m["note"]; has {
+		s, ok := raw.(string)
+		if !ok || !scheduler.ValidBoundedASCII(s, 256) {
+			invalid(w)
+			return
+		}
+		note = s
+	}
+	out, err := h.Store.DecideApproval(r.Context(), c, id, keys[0], dec, note, requestID(w))
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) revokeApproval(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "approvals:decide")
+	if !ok {
+		return
+	}
+	if !c.CanDecideApprovals() {
+		handleError(w, scheduler.Denied())
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
+		invalid(w)
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'P')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	if !fields(m, nil, []string{"note"}) {
+		invalid(w)
+		return
+	}
+	var note string
+	if raw, has := m["note"]; has {
+		s, ok := raw.(string)
+		if !ok || !scheduler.ValidBoundedASCII(s, 256) {
+			invalid(w)
+			return
+		}
+		note = s
+	}
+	out, err := h.Store.RevokeApproval(r.Context(), c, id, keys[0], note, requestID(w))
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) listAuditEvents(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "audit:read")
+	if !ok {
+		return
+	}
+	if !c.CanReadAudit() {
+		handleError(w, scheduler.Denied())
+		return
+	}
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 100 {
+			invalid(w)
+			return
+		}
+		limit = n
+	}
+	action := r.URL.Query().Get("action")
+	if len(action) > 64 {
+		invalid(w)
+		return
+	}
+	subject := r.URL.Query().Get("subject")
+	if len(subject) > 64 {
+		invalid(w)
+		return
+	}
+	events, err := h.Store.ListAuditEvents(r.Context(), c.Owner, action, subject, limit)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"events": events})
+}
 func (h HTTP) devices(w http.ResponseWriter, r *http.Request) {
 	c, ok := h.caller(w, r, "devices:read")
 	if !ok {
@@ -665,8 +1033,27 @@ func (h HTTP) beginUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !fields(m, []string{"manifest_version", "manifest_digest", "files"}, []string{"provenance"}) {
+	if !fields(m, []string{"manifest_version", "manifest_digest", "files"}, []string{"provenance", "project_alias"}) {
 		invalid(w)
+		return
+	}
+	var projectAlias string
+	if rawPA, has := m["project_alias"]; has {
+		s, ok := rawPA.(string)
+		if !ok || !scheduler.ValidProjectAlias(s) {
+			invalid(w)
+			return
+		}
+		projectAlias = s
+	}
+	if !c.AllowsProject(projectAlias) {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "upload.begin", ResourceID: keys[0], Outcome: "denied_project",
+			Detail: "project alias outside delegation grant", ProjectAlias: projectAlias,
+			OperationID: keys[0], RequestID: requestID(w),
+		})
+		failureWithGuidance(w, 403, "FORBIDDEN", "Project alias is not authorized for this caller.", "do_not_retry")
 		return
 	}
 	ver, ok := integer(m["manifest_version"], workspace.ManifestVersion, workspace.ManifestVersion)
@@ -730,7 +1117,7 @@ func (h HTTP) beginUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		prov = p
 	}
-	out, err := h.Store.BeginUploadSession(r.Context(), c.Owner, c.Subject, keys[0], int(ver), digest, files, prov)
+	out, err := h.Store.BeginUploadSessionWithProject(r.Context(), c.Owner, c.Subject, keys[0], int(ver), digest, files, prov, projectAlias, requestID(w))
 	if err != nil {
 		handleError(w, err)
 		return

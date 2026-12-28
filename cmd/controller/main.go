@@ -41,7 +41,7 @@ func run(ctx context.Context, args []string) error {
 	if dsn == "" {
 		return errors.New("FABRIC_DATABASE_URL is required")
 	}
-	var callers identity.Callers
+	var callers *identity.ReloadableCallers
 	var authority *identity.Authority
 	var cert tls.Certificate
 	var err error
@@ -51,7 +51,7 @@ func run(ctx context.Context, args []string) error {
 				return fmt.Errorf("%s is required", key)
 			}
 		}
-		callers, err = identity.LoadCallers(os.Getenv("FABRIC_CALLERS_FILE"))
+		callers, err = identity.NewReloadableCallers(os.Getenv("FABRIC_CALLERS_FILE"))
 		if err != nil {
 			return err
 		}
@@ -116,6 +116,13 @@ func run(ctx context.Context, args []string) error {
 				cfg.ArtifactTTL = d
 			}
 		}
+		if v := os.Getenv("FABRIC_AUDIT_RETENTION"); v != "" {
+			if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+				return errors.New("invalid FABRIC_AUDIT_RETENTION")
+			} else {
+				cfg.AuditRetention = d
+			}
+		}
 		db.ConfigureStorage(cfg)
 	}
 	if len(args) > 0 {
@@ -143,7 +150,7 @@ func run(ctx context.Context, args []string) error {
 	workerTLS := httpTLS.Clone()
 	workerTLS.ClientAuth = tls.RequireAndVerifyClientCert
 	workerTLS.ClientCAs = authority.Roots
-	httpServer := &http.Server{Handler: transport.HTTP{Store: db, Callers: callers, Authority: authority}.Handler(),
+	httpServer := &http.Server{Handler: transport.HTTP{Store: db, CallerSource: callers, Authority: authority}.Handler(),
 		TLSConfig: httpTLS, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 35 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
 		ErrorLog: log.New(io.Discard, "", 0)}
 	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(workerTLS)), grpc.MaxRecvMsgSize(65536), grpc.MaxSendMsgSize(65536), grpc.UnaryInterceptor(transport.WorkerAuth))

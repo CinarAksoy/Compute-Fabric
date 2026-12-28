@@ -524,6 +524,16 @@ func TestWorkspaceUpgradeFromSchema3(t *testing.T) {
 
 	h.stop()
 	h.exec(`
+		DROP INDEX IF EXISTS idx_jobs_approval_id;
+		ALTER TABLE jobs DROP COLUMN IF EXISTS approval_id, DROP COLUMN IF EXISTS project_alias, DROP COLUMN IF EXISTS cancellation_outcome, DROP COLUMN IF EXISTS cancel_reason, DROP COLUMN IF EXISTS cancel_requested_at, DROP COLUMN IF EXISTS cancel_requested;
+		DROP TABLE IF EXISTS approvals;
+		DROP SEQUENCE IF EXISTS approval_ids;
+		ALTER TABLE job_controls DROP CONSTRAINT job_controls_operation_check;
+		ALTER TABLE job_controls ADD CONSTRAINT job_controls_operation_check CHECK (operation IN ('PAUSE','RESUME'));
+		ALTER TABLE jobs DROP CONSTRAINT jobs_state_check;
+		ALTER TABLE jobs ADD CONSTRAINT jobs_state_check CHECK (state IN ('QUEUED','LEASED','RUNNING','CHECKPOINTING','PAUSED','SUCCEEDED','FAILED','LOST'));
+		ALTER TABLE attempts DROP CONSTRAINT attempts_state_check;
+		ALTER TABLE attempts ADD CONSTRAINT attempts_state_check CHECK (state IN ('OFFERED','RUNNING','CHECKPOINTING','CHECKPOINTED','DECLINED','EXPIRED','SUCCEEDED','FAILED','LOST'));
 		ALTER TABLE attempts DROP COLUMN profile_revision, DROP COLUMN image_digest;
 		ALTER TABLE jobs DROP COLUMN snapshot_id, DROP COLUMN staging_failures, DROP COLUMN failure_detail;
 		DROP TABLE audit_events, artifact_uploads, artifacts, upload_session_blobs, upload_sessions, snapshot_blobs, snapshots, blobs;
@@ -531,7 +541,7 @@ func TestWorkspaceUpgradeFromSchema3(t *testing.T) {
 		DELETE FROM fabric_schema WHERE version >= 4;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 5)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 6)
 	equal(t, h.job(cpuID), beforeCPU)
 	equal(t, h.job(batchID), beforeBatch)
 	code, out, _ := h.request(http.MethodPost, "/v1/jobs", token, "v3-cpu", sum)

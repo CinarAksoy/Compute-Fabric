@@ -26,6 +26,7 @@ func (w *Worker) handleGoTest(
 	ref *pb.AttemptRef,
 	liveUntil *atomic.Int64,
 	ownerInterrupted *atomic.Bool,
+	cancelRequested *atomic.Bool,
 ) {
 	ep := offer.Job.GetExecutionProfile()
 	prof, ok := w.Container.FindProfile(ep.ProfileId, ep.Version, ep.Revision, scheduler.OS(ep.TargetOs), scheduler.Arch(ep.TargetArch))
@@ -61,6 +62,10 @@ func (w *Worker) handleGoTest(
 
 	cguard := execution.ContainerGuard{
 		Launch: func() bool {
+			if cancelRequested.Load() || w.isCancelRequested(ref) {
+				cancelRequested.Store(true)
+				return false
+			}
 			if !w.refreshActivity(ctx) {
 				ownerInterrupted.Store(true)
 				return false
@@ -72,6 +77,10 @@ func (w *Worker) handleGoTest(
 			return valid
 		},
 		Continue: func() bool {
+			if cancelRequested.Load() || w.isCancelRequested(ref) {
+				cancelRequested.Store(true)
+				return false
+			}
 			if !w.idleAllowed() {
 				ownerInterrupted.Store(true)
 			}
@@ -106,7 +115,11 @@ func (w *Worker) handleGoTest(
 		<-renewed
 		switch {
 		case errors.Is(runErr, execution.ErrNotLaunched):
-			w.decline(ref, pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY)
+			if cancelRequested.Load() {
+				w.decline(ref, pb.DeclineReason_DECLINE_REASON_JOB_CANCELLED)
+			} else {
+				w.decline(ref, pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY)
+			}
 			return
 		case errors.Is(runErr, execution.ErrProfileUnavailable):
 			w.refreshContainerCapabilities(ctx)
@@ -124,6 +137,25 @@ func (w *Worker) handleGoTest(
 	}
 
 	outcome := cRes.Result
+	if cancelRequested.Load() && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
+		outcome.Outcome = pb.ResultOutcome_RESULT_OUTCOME_CANCELLED
+		outcome.ExitCode = nil
+		outcome.LocalStopReason = nil
+		cancel()
+		<-renewed
+		report := &pb.ReportResultRequest{Attempt: ref, Result: outcome}
+		data, err := proto.Marshal(report)
+		if err != nil || localstate.Write(w.pendingPath(), data) != nil {
+			w.unsafe.Store(true)
+			slog.Error("result journal unavailable")
+			return
+		}
+		if !w.sendResult(report, ctx) {
+			w.unsafe.Store(true)
+			slog.Warn("cancelled result remains pending; restart to retry")
+		}
+		return
+	}
 	if ownerInterrupted.Load() && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
 		outcome.LocalStopReason = proto.String("OWNER_ACTIVITY")
 	}

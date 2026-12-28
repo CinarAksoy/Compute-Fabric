@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
 	"github.com/jackc/pgx/v5"
@@ -15,24 +16,30 @@ import (
 )
 
 type Job struct {
-	ID                 int64
-	Owner              string
-	Subject            string
-	State              string
-	Spec               []byte
-	Used               int
-	Latest             *int64
-	Fence              int64
-	CurrentCheckpoint  *int64
-	PauseReason        *string
-	PauseRequested     bool
-	PauseRequestedAtt  *int64
-	PauseCount         int
-	ZeroProgressPauses int
-	UnavailableReason  *string
-	SnapshotID         *int64
-	StagingFailures    int
-	FailureDetail      *string
+	ID                  int64
+	Owner               string
+	Subject             string
+	State               string
+	Spec                []byte
+	Used                int
+	Latest              *int64
+	Fence               int64
+	CurrentCheckpoint   *int64
+	PauseReason         *string
+	PauseRequested      bool
+	PauseRequestedAtt   *int64
+	PauseCount          int
+	ZeroProgressPauses  int
+	UnavailableReason   *string
+	SnapshotID          *int64
+	StagingFailures     int
+	FailureDetail       *string
+	CancelRequested     bool
+	CancelRequestedAt   *time.Time
+	CancelReason        *string
+	CancellationOutcome *string
+	ProjectAlias        *string
+	ApprovalID          *int64
 }
 
 type Attempt struct {
@@ -100,13 +107,13 @@ func (c Checkpoint) JSON() map[string]any {
 	}
 }
 
-const jobFields = "id,owner,subject,state,spec,used,latest,fence,current_checkpoint,pause_reason,pause_requested,pause_requested_attempt,pause_count,zero_progress_pauses,unavailable_reason,snapshot_id,staging_failures,failure_detail"
+const jobFields = "id,owner,subject,state,spec,used,latest,fence,current_checkpoint,pause_reason,pause_requested,pause_requested_attempt,pause_count,zero_progress_pauses,unavailable_reason,snapshot_id,staging_failures,failure_detail,cancel_requested,cancel_requested_at,cancel_reason,cancellation_outcome,project_alias,approval_id"
 const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id,resume_checkpoint,committed_checkpoint,pause_reason,checkpoint_payload,decline_detail,profile_revision,image_digest"
 const checkpointFields = "id,job,attempt,device,generation,format_version,runtime_version,processed_records,total_records,input_digest,manifest_digest,segment_count,total_bytes,pause_reason,created_at"
 
 func scanJob(row pgx.Row) (Job, error) {
 	var j Job
-	err := row.Scan(&j.ID, &j.Owner, &j.Subject, &j.State, &j.Spec, &j.Used, &j.Latest, &j.Fence, &j.CurrentCheckpoint, &j.PauseReason, &j.PauseRequested, &j.PauseRequestedAtt, &j.PauseCount, &j.ZeroProgressPauses, &j.UnavailableReason, &j.SnapshotID, &j.StagingFailures, &j.FailureDetail)
+	err := row.Scan(&j.ID, &j.Owner, &j.Subject, &j.State, &j.Spec, &j.Used, &j.Latest, &j.Fence, &j.CurrentCheckpoint, &j.PauseReason, &j.PauseRequested, &j.PauseRequestedAtt, &j.PauseCount, &j.ZeroProgressPauses, &j.UnavailableReason, &j.SnapshotID, &j.StagingFailures, &j.FailureDetail, &j.CancelRequested, &j.CancelRequestedAt, &j.CancelReason, &j.CancellationOutcome, &j.ProjectAlias, &j.ApprovalID)
 	return j, err
 }
 
@@ -126,13 +133,30 @@ func loadCheckpoint(ctx context.Context, tx pgx.Tx, id int64) (Checkpoint, error
 	return scanCheckpoint(tx.QueryRow(ctx, "SELECT "+checkpointFields+" FROM checkpoints WHERE id=$1", id))
 }
 
+type SubmitOptions struct {
+	ApprovalID *int64
+	RequestID  string
+}
+
 func (s *Store) Submit(ctx context.Context, owner, subject, key string, canonical []byte) (id string, replay bool, err error) {
+	caller := identity.Caller{
+		Owner:   owner,
+		Subject: subject,
+		Type:    identity.CallerTypeStatic,
+		Scopes:  []string{"jobs:submit", "profiles:run"},
+	}
+	return s.SubmitWithOptions(ctx, caller, key, canonical, SubmitOptions{})
+}
+
+func (s *Store) SubmitWithOptions(ctx context.Context, caller identity.Caller, key string, canonical []byte, opts SubmitOptions) (id string, replay bool, err error) {
+	owner, subject := caller.Owner, caller.Subject
+	fp := Digest(string(canonical))
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		var n int64
 		var stored, fingerprint []byte
 		err := tx.QueryRow(ctx, "SELECT id,spec,fingerprint FROM jobs WHERE owner=$1 AND subject=$2 AND submission_key=$3", owner, subject, key).Scan(&n, &stored, &fingerprint)
 		if err == nil {
-			if !bytes.Equal(stored, canonical) || !bytes.Equal(fingerprint, Digest(string(canonical))) {
+			if !bytes.Equal(stored, canonical) || !bytes.Equal(fingerprint, fp) {
 				return scheduler.Conflict()
 			}
 			id, replay = ID("J", n), true
@@ -146,6 +170,7 @@ func (s *Store) Submit(ctx context.Context, owner, subject, key string, canonica
 			return err
 		}
 		var snapID *int64
+		var projectAlias *string
 		if spec.Snapshot != nil {
 			sid, err := scheduler.ParseID(spec.Snapshot.SnapshotID, 'S')
 			if err != nil {
@@ -153,7 +178,7 @@ func (s *Store) Submit(ctx context.Context, owner, subject, key string, canonica
 			}
 			var digest string
 			var expiresAt time.Time
-			err = tx.QueryRow(ctx, "SELECT manifest_digest, expires_at FROM snapshots WHERE id=$1 AND owner=$2 AND subject=$3", sid, owner, subject).Scan(&digest, &expiresAt)
+			err = tx.QueryRow(ctx, "SELECT manifest_digest, expires_at, project_alias FROM snapshots WHERE id=$1 AND owner=$2 AND subject=$3", sid, owner, subject).Scan(&digest, &expiresAt, &projectAlias)
 			if errors.Is(err, pgx.ErrNoRows) {
 				// Foreign or nonexistent snapshot returns 404 so other subjects cannot enumerate snapshots.
 				return missing()
@@ -169,12 +194,193 @@ func (s *Store) Submit(ctx context.Context, owner, subject, key string, canonica
 			}
 			snapID = &sid
 		}
-		err = tx.QueryRow(ctx, "INSERT INTO jobs(owner,subject,submission_key,spec,fingerprint,snapshot_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", owner, subject, key, canonical, Digest(string(canonical)), snapID).Scan(&n)
-		id = ID("J", n)
-		if err == nil && snapID != nil {
-			recordAudit(ctx, tx, now, "caller", owner, subject, "job.submit_snapshot", id, "ok", spec.Snapshot.SnapshotID)
+
+		// Delegated callers must bind to an authorized project alias and stay within ceilings.
+		if caller.IsDelegated() {
+			if spec.ExecutionProfile == nil || spec.Snapshot == nil || projectAlias == nil || !caller.AllowsProject(*projectAlias) {
+				pa := ""
+				if projectAlias != nil {
+					pa = *projectAlias
+				}
+				recordAuditEvent(ctx, tx, now, AuditInput{
+					ActorType: "caller", Owner: owner, Subject: subject,
+					Action: "job.submit", ResourceID: key, Outcome: "denied_project",
+					Detail: "delegated caller requires authorized project snapshot", ProjectAlias: pa,
+					OperationID: key, RequestID: opts.RequestID,
+				})
+				return scheduler.Denied()
+			}
+			if !caller.WithinDelegationLimits(spec.Requirements.CPU, spec.Requirements.Memory, spec.Timeout) {
+				recordAuditEvent(ctx, tx, now, AuditInput{
+					ActorType: "caller", Owner: owner, Subject: subject,
+					Action: "job.submit", ResourceID: key, Outcome: "denied_ceiling",
+					Detail: "requested limits exceed owner delegation ceiling", ProjectAlias: *projectAlias,
+					OperationID: key, RequestID: opts.RequestID,
+				})
+				return scheduler.Denied()
+			}
 		}
-		return err
+
+		var consumeApprovalID *int64
+		if spec.ExecutionProfile != nil {
+			policyDecision := caller.ProfilePolicy(spec.ExecutionProfile.ProfileID)
+			pa := ""
+			if projectAlias != nil {
+				pa = *projectAlias
+			}
+			if opts.ApprovalID != nil {
+				if policyDecision == identity.ProfileProhibited {
+					recordAuditEvent(ctx, tx, now, AuditInput{
+						ActorType: "caller", Owner: owner, Subject: subject,
+						Action: "approval.consume", ResourceID: ID("P", *opts.ApprovalID), Outcome: "denied_prohibited_profile",
+						Detail: "profile prohibited for caller", ProjectAlias: pa, OperationID: key, RequestID: opts.RequestID,
+					})
+					return scheduler.Denied()
+				}
+				app, qerr := scanApproval(tx.QueryRow(ctx, "SELECT "+approvalFields+" FROM approvals WHERE id=$1 AND owner=$2 AND requester_subject=$3 FOR UPDATE", *opts.ApprovalID, owner, subject))
+				if qerr != nil {
+					return rowError(qerr)
+				}
+				if app.State == "EXPIRED" || ((app.State == "PENDING" || app.State == "APPROVED") && !now.Before(app.ExpiresAt)) {
+					if app.State == "PENDING" || app.State == "APPROVED" {
+						_, _ = tx.Exec(ctx, "UPDATE approvals SET state='EXPIRED' WHERE id=$1", app.ID)
+					}
+					recordAuditEvent(ctx, tx, now, AuditInput{
+						ActorType: "caller", Owner: owner, Subject: subject,
+						Action: "approval.consume", ResourceID: ID("P", app.ID), Outcome: "expired",
+						ProjectAlias: app.ProjectAlias, OperationID: key, RequestID: opts.RequestID,
+					})
+					return ErrExpired
+				}
+				if app.State == "CONSUMED" {
+					recordAuditEvent(ctx, tx, now, AuditInput{
+						ActorType: "caller", Owner: owner, Subject: subject,
+						Action: "approval.consume", ResourceID: ID("P", app.ID), Outcome: "denied_already_consumed",
+						ProjectAlias: app.ProjectAlias, OperationID: key, RequestID: opts.RequestID,
+					})
+					return scheduler.Precondition()
+				}
+				if app.State != "APPROVED" {
+					recordAuditEvent(ctx, tx, now, AuditInput{
+						ActorType: "caller", Owner: owner, Subject: subject,
+						Action: "approval.consume", ResourceID: ID("P", app.ID), Outcome: "denied_state_" + app.State,
+						ProjectAlias: app.ProjectAlias, OperationID: key, RequestID: opts.RequestID,
+					})
+					return scheduler.Denied()
+				}
+				// Verify exact cryptographic and semantic binding at use time.
+				ep := spec.ExecutionProfile
+				if app.Operation != "SUBMIT_GO_TEST" ||
+					(projectAlias != nil && app.ProjectAlias != *projectAlias) ||
+					(snapID == nil || app.SnapshotID != *snapID) ||
+					app.ManifestDigest != spec.Snapshot.ManifestDigest ||
+					app.ProfileID != ep.ProfileID || app.ProfileVersion != ep.Version ||
+					app.ProfileRevision != ep.Revision || app.TargetOS != ep.TargetOS ||
+					app.TargetArch != ep.TargetArch || app.CPUCores != spec.Requirements.CPU ||
+					app.MemoryMiB != spec.Requirements.Memory || app.TimeoutSeconds != spec.Timeout ||
+					app.SubmissionKey != key || !bytes.Equal(app.SpecFingerprint, fp) {
+					recordAuditEvent(ctx, tx, now, AuditInput{
+						ActorType: "caller", Owner: owner, Subject: subject,
+						Action: "approval.consume", ResourceID: ID("P", app.ID), Outcome: "denied_binding_mismatch",
+						Detail: "submission inputs do not match approved operation", ProjectAlias: app.ProjectAlias,
+						OperationID: key, RequestID: opts.RequestID,
+					})
+					return scheduler.Denied()
+				}
+				if projectAlias == nil {
+					p := app.ProjectAlias
+					projectAlias = &p
+				}
+				aid := app.ID
+				consumeApprovalID = &aid
+			} else if policyDecision != identity.ProfilePreapproved {
+				if caller.IsDelegated() && policyDecision == identity.ProfileProhibited {
+					recordAuditEvent(ctx, tx, now, AuditInput{
+						ActorType: "caller", Owner: owner, Subject: subject,
+						Action: "job.submit", ResourceID: key, Outcome: "denied_prohibited_profile",
+						Detail: spec.ExecutionProfile.ProfileID, ProjectAlias: pa,
+						OperationID: key, RequestID: opts.RequestID,
+					})
+					return scheduler.Denied()
+				}
+				var desc *ApprovalDescriptor
+				if policyDecision == identity.ProfileRequestable && pa != "" && spec.Snapshot != nil {
+					ep := spec.ExecutionProfile
+					desc = &ApprovalDescriptor{
+						Requestable:     true,
+						Operation:       "SUBMIT_GO_TEST",
+						ProjectAlias:    pa,
+						SnapshotID:      spec.Snapshot.SnapshotID,
+						ManifestDigest:  spec.Snapshot.ManifestDigest,
+						ProfileID:       ep.ProfileID,
+						ProfileVersion:  ep.Version,
+						ProfileRevision: ep.Revision,
+						TargetOS:        ep.TargetOS,
+						TargetArch:      ep.TargetArch,
+						CPUCores:        spec.Requirements.CPU,
+						MemoryMiB:       spec.Requirements.Memory,
+						TimeoutSeconds:  spec.Timeout,
+						SubmissionKey:   key,
+					}
+				}
+				recordAuditEvent(ctx, tx, now, AuditInput{
+					ActorType: "caller", Owner: owner, Subject: subject,
+					Action: "job.submit", ResourceID: key, Outcome: "approval_required",
+					Detail: spec.ExecutionProfile.ProfileID, ProjectAlias: pa,
+					OperationID: key, RequestID: opts.RequestID,
+				})
+				return &ApprovalRequiredError{
+					Message:    "Additional owner approval is required for execution profile " + spec.ExecutionProfile.ProfileID + ".",
+					Descriptor: desc,
+				}
+			}
+		} else if opts.ApprovalID != nil {
+			return scheduler.Invalid()
+		}
+
+		err = tx.QueryRow(ctx, `INSERT INTO jobs(owner,subject,submission_key,spec,fingerprint,snapshot_id,project_alias,approval_id)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+			owner, subject, key, canonical, fp, snapID, projectAlias, consumeApprovalID).Scan(&n)
+		if err != nil {
+			return err
+		}
+		id = ID("J", n)
+		pa := ""
+		if projectAlias != nil {
+			pa = *projectAlias
+		}
+		if consumeApprovalID != nil {
+			tag, err := tx.Exec(ctx, "UPDATE approvals SET state='CONSUMED', consumed_job_id=$1, consumed_at=$2 WHERE id=$3 AND state='APPROVED'", n, now, *consumeApprovalID)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return scheduler.Precondition()
+			}
+			recordAuditEvent(ctx, tx, now, AuditInput{
+				ActorType: "caller", Owner: owner, Subject: subject,
+				Action: "approval.consume", ResourceID: ID("P", *consumeApprovalID), Outcome: "CONSUMED",
+				Detail: id, ProjectAlias: pa, OperationID: key, RequestID: opts.RequestID,
+				Metadata: map[string]any{"job_id": id},
+			})
+		}
+		if snapID != nil {
+			meta := map[string]any{"snapshot_id": spec.Snapshot.SnapshotID}
+			if spec.ExecutionProfile != nil {
+				meta["profile_id"] = spec.ExecutionProfile.ProfileID
+				meta["profile_revision"] = spec.ExecutionProfile.Revision
+			}
+			if consumeApprovalID != nil {
+				meta["approval_id"] = ID("P", *consumeApprovalID)
+			}
+			recordAuditEvent(ctx, tx, now, AuditInput{
+				ActorType: "caller", Owner: owner, Subject: subject,
+				Action: "job.submit_snapshot", ResourceID: id, Outcome: "ok",
+				Detail: spec.Snapshot.SnapshotID, ProjectAlias: pa, OperationID: key, RequestID: opts.RequestID,
+				Metadata: meta,
+			})
+		}
+		return nil
 	})
 	return
 }
@@ -194,6 +400,20 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 		}
 		if j.FailureDetail != nil {
 			out["failure_detail"] = *j.FailureDetail
+		}
+		if j.ProjectAlias != nil {
+			out["project_alias"] = *j.ProjectAlias
+		}
+		if j.ApprovalID != nil {
+			out["approval_id"] = ID("P", *j.ApprovalID)
+		}
+		if j.CancelRequested && (j.State == "RUNNING" || j.State == "CHECKPOINTING") {
+			out["cancel_pending"] = true
+		} else if j.State == "CANCELLED" {
+			out["cancel_pending"] = false
+		}
+		if j.CancellationOutcome != nil {
+			out["cancellation_outcome"] = *j.CancellationOutcome
 		}
 		if j.State == "QUEUED" {
 			if spec, serr := scheduler.ParseSpec(j.Spec); serr == nil && spec.ExecutionProfile != nil {
@@ -429,7 +649,129 @@ func (s *Store) ResumeJob(ctx context.Context, owner, subject string, id int64, 
 	return
 }
 
+func (s *Store) CancelJob(ctx context.Context, owner, subject string, id int64, key string, reason string, canonicalReq []byte, requestID string) (out map[string]any, err error) {
+	if reason != "" && !scheduler.ValidDetail(reason) {
+		return nil, scheduler.Invalid()
+	}
+	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
+		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, owner, subject))
+		if err != nil {
+			return rowError(err)
+		}
+		var savedReq, savedResp []byte
+		err = tx.QueryRow(ctx, "SELECT request_body,response_body FROM job_controls WHERE owner=$1 AND subject=$2 AND job=$3 AND operation='CANCEL' AND idempotency_key=$4", owner, subject, id, key).Scan(&savedReq, &savedResp)
+		if err == nil {
+			if !bytes.Equal(savedReq, canonicalReq) {
+				return scheduler.Conflict()
+			}
+			if err := json.Unmarshal(savedResp, &out); err != nil {
+				return err
+			}
+			out["replayed"] = true
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+
+		var reasonPtr *string
+		if reason != "" {
+			r := reason
+			reasonPtr = &r
+		}
+		pa := ""
+		if j.ProjectAlias != nil {
+			pa = *j.ProjectAlias
+		}
+
+		nextState := j.State
+		disposition := ""
+		cancelPending := false
+		var outcome string
+
+		switch j.State {
+		case "QUEUED", "PAUSED":
+			nextState = "CANCELLED"
+			disposition = "CANCELLED"
+			outcome = "CANCELLED_BEFORE_LAUNCH"
+			if _, err = tx.Exec(ctx, `UPDATE jobs SET state='CANCELLED', cancel_requested=true,
+				cancel_requested_at=COALESCE(cancel_requested_at, $1), cancel_reason=COALESCE($2, cancel_reason),
+				cancellation_outcome='CANCELLED_BEFORE_LAUNCH', pause_requested=false, pause_requested_attempt=NULL, pause_reason=NULL
+				WHERE id=$3`, now, reasonPtr, j.ID); err != nil {
+				return err
+			}
+		case "LEASED":
+			// Attempt is OFFERED (never launched). Cancel atomically and prevent any AcceptAttempt grant.
+			nextState = "CANCELLED"
+			disposition = "CANCELLED"
+			outcome = "CANCELLED_BEFORE_LAUNCH"
+			if j.Latest != nil {
+				if _, err = tx.Exec(ctx, "UPDATE attempts SET state='CANCELLED', ack_job='CANCELLED' WHERE id=$1 AND state='OFFERED'", *j.Latest); err != nil {
+					return err
+				}
+			}
+			if _, err = tx.Exec(ctx, `UPDATE jobs SET state='CANCELLED', cancel_requested=true,
+				cancel_requested_at=COALESCE(cancel_requested_at, $1), cancel_reason=COALESCE($2, cancel_reason),
+				cancellation_outcome='CANCELLED_BEFORE_LAUNCH', pause_requested=false, pause_requested_attempt=NULL, pause_reason=NULL
+				WHERE id=$3`, now, reasonPtr, j.ID); err != nil {
+				return err
+			}
+		case "RUNNING", "CHECKPOINTING":
+			// Preserve live attempt and slot reservation until Worker confirms cleanup or lease expires.
+			nextState = j.State
+			disposition = "CANCEL_REQUESTED"
+			cancelPending = true
+			if _, err = tx.Exec(ctx, `UPDATE jobs SET cancel_requested=true,
+				cancel_requested_at=COALESCE(cancel_requested_at, $1), cancel_reason=COALESCE($2, cancel_reason)
+				WHERE id=$3`, now, reasonPtr, j.ID); err != nil {
+				return err
+			}
+		case "CANCELLED":
+			disposition = "ALREADY_CANCELLED"
+			if j.CancellationOutcome != nil {
+				outcome = *j.CancellationOutcome
+			}
+		case "SUCCEEDED", "FAILED", "LOST":
+			disposition = "ALREADY_TERMINAL"
+			if j.CancellationOutcome != nil {
+				outcome = *j.CancellationOutcome
+			}
+		default:
+			return scheduler.Precondition()
+		}
+
+		out = map[string]any{
+			"job_id":         ID("J", j.ID),
+			"state":          nextState,
+			"disposition":    disposition,
+			"cancel_pending": cancelPending,
+			"replayed":       false,
+		}
+		if outcome != "" {
+			out["cancellation_outcome"] = outcome
+		}
+		respBytes, err := json.Marshal(out)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "INSERT INTO job_controls(owner,subject,job,operation,idempotency_key,request_body,response_body) VALUES($1,$2,$3,'CANCEL',$4,$5,$6)", owner, subject, id, key, canonicalReq, respBytes); err != nil {
+			return err
+		}
+		recordAuditEvent(ctx, tx, now, AuditInput{
+			ActorType: "caller", Owner: owner, Subject: subject,
+			Action: "job.cancel", ResourceID: ID("J", j.ID), Outcome: disposition,
+			Detail: reason, ProjectAlias: pa, OperationID: key, RequestID: requestID,
+			Metadata: map[string]any{"state": nextState, "cancellation_outcome": outcome},
+		})
+		return nil
+	})
+	return
+}
+
 func reconcile(ctx context.Context, tx pgx.Tx, now time.Time) error {
+	if err := reconcileApprovals(ctx, tx, now); err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, "SELECT "+attemptFields+" FROM attempts WHERE state IN ('OFFERED','RUNNING','CHECKPOINTING') AND expires <= $1 ORDER BY id", now)
 	if err != nil {
 		return err
@@ -447,7 +789,11 @@ func reconcile(ctx context.Context, tx pgx.Tx, now time.Time) error {
 			if _, err = tx.Exec(ctx, "UPDATE attempts SET state='EXPIRED' WHERE id=$1", a.ID); err != nil {
 				return err
 			}
-			if job.PauseRequested {
+			if job.CancelRequested {
+				if _, err = tx.Exec(ctx, "UPDATE jobs SET state='CANCELLED', cancellation_outcome='CANCELLED_BEFORE_LAUNCH', pause_requested=false, pause_requested_attempt=NULL, pause_reason=NULL WHERE id=$1", a.Job); err != nil {
+					return err
+				}
+			} else if job.PauseRequested {
 				if _, err = tx.Exec(ctx, "UPDATE jobs SET state='PAUSED', pause_reason='MANUAL', pause_requested=false, pause_requested_attempt=NULL WHERE id=$1", a.Job); err != nil {
 					return err
 				}
@@ -456,6 +802,27 @@ func reconcile(ctx context.Context, tx pgx.Tx, now time.Time) error {
 					return err
 				}
 			}
+			continue
+		}
+		if job.CancelRequested {
+			// Never claim observed process exit from lease expiry alone: mark attempt LOST
+			// and job CANCELLED with WORKER_UNREACHABLE, preventing automatic retries.
+			if _, err = tx.Exec(ctx, "UPDATE attempts SET state='LOST' WHERE id=$1", a.ID); err != nil {
+				return err
+			}
+			detail := "worker unreachable during cancellation; process exit unconfirmed"
+			if _, err = tx.Exec(ctx, "UPDATE jobs SET state='CANCELLED', cancellation_outcome='WORKER_UNREACHABLE', failure_detail=$1, pause_requested=false, pause_requested_attempt=NULL, pause_reason=NULL WHERE id=$2", detail, a.Job); err != nil {
+				return err
+			}
+			pa := ""
+			if job.ProjectAlias != nil {
+				pa = *job.ProjectAlias
+			}
+			recordAuditEvent(ctx, tx, now, AuditInput{
+				ActorType: "system", Owner: job.Owner, Subject: job.Subject,
+				Action: "job.cancel_timeout", ResourceID: ID("J", job.ID), Outcome: "WORKER_UNREACHABLE",
+				Detail: ID("A", a.ID), ProjectAlias: pa,
+			})
 			continue
 		}
 		spec, err := scheduler.ParseSpec(job.Spec)

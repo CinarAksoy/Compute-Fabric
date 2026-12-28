@@ -89,3 +89,15 @@ The workspace-snapshot and artifact Controller uses the same Compose project (`c
 ## Step 8 upgrade
 
 The isolated container execution profile Controller uses the exact same Compose project (`compute-fabric-step4`), volumes (`postgres-data`, `artifact-data`), and loopback listeners (`127.0.0.1:18443`, `127.0.0.1:18444`). Migration 005 (schema 4->5) adds nullable `profile_revision` and `image_digest` provenance columns to `attempts`. A Step 7 Controller cannot open schema version 5. Before activation, `backups/pre-step8.dump`, `backups/controller.pre-step8`, and `backups/compose.yaml.pre-step8` were captured with `0` live attempts, migration 4->5 was verified on an isolated restored database (`fabric_step8_precheck`), and rollback to schema 4 with `compute-fabric-step4-controller:step7` was verified on a separate isolated database (`fabric_step8_rollback`), both with `verify-storage` passing and identical job history. The active image is `compute-fabric-step4-controller:step8`, also tagged `:local`. A scoped `step8-agent` caller (`jobs:submit`, `jobs:read`, `devices:read`, `workspaces:write`, `workspaces:read`, `artifacts:read`, `profiles:run`, `allowed_profiles: ["go-test"]`) is stored privately under `secrets/step8-agent-token` and `identity/callers.json`. To restore the previous compatible Step 7 deployment: stop admission on all Workers, stop the Controller, restore `backups/pre-step8.dump` (accounting for any post-upgrade data) and paired artifact volume if needed, restore `backups/controller.pre-step8`, tag `compute-fabric-step4-controller:step7` as `:local`, and recreate only `controller`.
+
+## Step 9 upgrade
+
+The MCP, delegated-identity, cancellation, approval, and audit Controller reuses the same Compose project (`compute-fabric-step4`), volumes (`postgres-data`, `artifact-data`), and loopback listeners. Migration 006 (schema 5->6) adds `CANCELLED` job/attempt states, `CANCEL` control idempotency, `project_alias` on `upload_sessions`/`snapshots`/`jobs`, the `approvals` table and `approval_ids` sequence, cancellation outcome columns on `jobs`, and structured audit correlation columns on `audit_events`. A Step 8 Controller cannot open schema version 6. The Controller now reloads `identity/callers.json` automatically on file updates so credential rotation and revocation apply immediately without restarting the container.
+
+Before activating `:step9`, follow the standard pre-upgrade backup and isolated migration/rollback checks (`backups/pre-step9.dump`, `fabric_step9_precheck`, `fabric_step9_rollback` with `:step8`), provision a non-delegated `step9-owner` caller (`approvals:decide`, `audit:read`, `jobs:read`, `jobs:control`, `devices:read`) and a delegated `step9-mcp-agent` caller (`type: "delegated"`, `allowed_projects: ["calc-demo"]`, `requestable_profiles: ["go-test"]`, ceilings) in `identity/callers.json`, and run the opt-in remote workflow test:
+
+```powershell
+$env:FABRIC_STEP4_SSH_KEY = $key
+$env:FABRIC_STEP9_RELEASE = "$env:LOCALAPPDATA\ComputeFabric\step9"
+go test ./tests/e2e -run '^TestOracleStep9MCPRemoteWorkflow$' -count=1 -v -timeout 8m
+```

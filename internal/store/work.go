@@ -46,7 +46,7 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		if err != nil {
 			return err
 		}
-		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointVersion || r.GetWorkspaceVersion() > scheduler.WorkspaceVersion || r.GetContainerVersion() > scheduler.ContainerVersion {
+		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointVersion || r.GetWorkspaceVersion() > scheduler.WorkspaceVersion || r.GetContainerVersion() > scheduler.ContainerVersion || r.GetCancelVersion() > scheduler.CancelVersion {
 			return scheduler.Invalid()
 		}
 		if !d.fresh(now) {
@@ -83,6 +83,10 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
 				return nil
 			}
+			if j.ProjectAlias != nil && r.GetCancelVersion() != scheduler.CancelVersion {
+				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
+				return nil
+			}
 			out, err = offer(ctx, tx, j, a, now)
 			return err
 		}
@@ -107,6 +111,12 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		var selectedImage *string
 		for _, j := range candidates {
 			if j.State == "PAUSED" && j.CurrentCheckpoint == nil {
+				continue
+			}
+			if j.CancelRequested {
+				continue
+			}
+			if j.ProjectAlias != nil && r.GetCancelVersion() != scheduler.CancelVersion {
 				continue
 			}
 			spec, err := scheduler.ParseSpec(j.Spec)
@@ -237,6 +247,9 @@ func (s *Store) Accept(ctx context.Context, w identity.Worker, r *pb.AcceptAttem
 		if a.State != "OFFERED" {
 			return scheduler.Precondition()
 		}
+		if j.CancelRequested {
+			return scheduler.Precondition()
+		}
 		spec, err := scheduler.ParseSpec(j.Spec)
 		if err != nil {
 			return err
@@ -263,7 +276,7 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		if err != nil {
 			return err
 		}
-		if !r.GetConfirmedNeverLaunched() || r.Reason < 1 || r.Reason > 9 {
+		if !r.GetConfirmedNeverLaunched() || r.Reason < 1 || r.Reason > 10 {
 			return scheduler.Invalid()
 		}
 		if r.Detail != nil && !scheduler.ValidDetail(*r.Detail) {
@@ -301,7 +314,9 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		var unavailable *string
 		stagingFailures := j.StagingFailures
 		var failureDetail *string
-		if r.Reason == pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE {
+		if r.Reason == pb.DeclineReason_DECLINE_REASON_JOB_CANCELLED || j.CancelRequested {
+			nextJobState = "CANCELLED"
+		} else if r.Reason == pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE {
 			nextJobState = "PAUSED"
 			reason := "MANUAL"
 			pauseReason = &reason
@@ -328,7 +343,9 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='DECLINED',decline=$1,decline_detail=$2,ack_job=$3 WHERE id=$4", int32(r.Reason), r.Detail, nextJobState, a.ID); err != nil {
 			return err
 		}
-		if nextJobState == "PAUSED" {
+		if nextJobState == "CANCELLED" {
+			_, err = tx.Exec(ctx, "UPDATE jobs SET state='CANCELLED',used=$1,cancellation_outcome='CANCELLED_BEFORE_LAUNCH',pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL WHERE id=$2", j.Used, j.ID)
+		} else if nextJobState == "PAUSED" {
 			_, err = tx.Exec(ctx, "UPDATE jobs SET state='PAUSED',used=$1,pause_reason=$2,unavailable_reason=$3,pause_requested=false,pause_requested_attempt=NULL WHERE id=$4", j.Used, pauseReason, unavailable, j.ID)
 		} else if nextJobState == "FAILED" {
 			_, err = tx.Exec(ctx, "UPDATE jobs SET state='FAILED',used=$1,staging_failures=$2,failure_detail=$3,pause_requested=false,pause_requested_attempt=NULL WHERE id=$4", j.Used, stagingFailures, failureDetail, j.ID)
@@ -355,7 +372,7 @@ func (s *Store) Renew(ctx context.Context, w identity.Worker, r *pb.RenewLeaseRe
 			return scheduler.Precondition()
 		}
 		if sequence == a.Renewal {
-			out = &pb.RenewLeaseResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), RenewalSequence: sequence, Replayed: true, PauseRequested: j.PauseRequested}
+			out = &pb.RenewLeaseResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), RenewalSequence: sequence, Replayed: true, PauseRequested: j.PauseRequested, CancelRequested: j.CancelRequested}
 			return nil
 		}
 		if uint64(sequence) != uint64(a.Renewal)+1 {
@@ -365,7 +382,7 @@ func (s *Store) Renew(ctx context.Context, w identity.Worker, r *pb.RenewLeaseRe
 		if _, err = tx.Exec(ctx, "UPDATE attempts SET expires=$1,renewal=$2 WHERE id=$3", a.Expires, sequence, a.ID); err != nil {
 			return err
 		}
-		out = &pb.RenewLeaseResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), RenewalSequence: sequence, PauseRequested: j.PauseRequested}
+		out = &pb.RenewLeaseResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), RenewalSequence: sequence, PauseRequested: j.PauseRequested, CancelRequested: j.CancelRequested}
 		return nil
 	})
 	return
@@ -629,12 +646,32 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 			committedArtifactIDs = append(committedArtifactIDs, artID)
 		}
 		jobState, attemptState := "SUCCEEDED", "SUCCEEDED"
-		if r.Result.Outcome != pb.ResultOutcome_RESULT_OUTCOME_EXITED || r.Result.GetExitCode() != 0 {
-			jobState, attemptState = scheduler.AfterFailure(spec, j.Used, false), "FAILED"
-		} else if spec.Command == "inventory" && !hasInventoryJSON {
-			return scheduler.Invalid()
-		} else if spec.Command == scheduler.ProfileIDGoTest && !hasTestReportJSON {
-			return scheduler.Invalid()
+		var cancelOutcome *string
+		if r.Result.Outcome == pb.ResultOutcome_RESULT_OUTCOME_CANCELLED {
+			jobState, attemptState = "CANCELLED", "CANCELLED"
+			co := "TERMINATION_CONFIRMED"
+			cancelOutcome = &co
+		} else if r.Result.Outcome != pb.ResultOutcome_RESULT_OUTCOME_EXITED || r.Result.GetExitCode() != 0 {
+			attemptState = "FAILED"
+			if j.CancelRequested {
+				// Never retry a cancelled job even if the attempt reported non-zero/stop/timeout.
+				jobState = "CANCELLED"
+				co := "TERMINATION_CONFIRMED"
+				cancelOutcome = &co
+			} else {
+				jobState = scheduler.AfterFailure(spec, j.Used, false)
+			}
+		} else {
+			if spec.Command == "inventory" && !hasInventoryJSON {
+				return scheduler.Invalid()
+			}
+			if spec.Command == scheduler.ProfileIDGoTest && !hasTestReportJSON {
+				return scheduler.Invalid()
+			}
+			if j.CancelRequested {
+				co := "COMPLETED_BEFORE_CANCEL"
+				cancelOutcome = &co
+			}
 		}
 		if len(committedArtifactIDs) > 0 {
 			exp := now.Add(s.storage.ArtifactTTL)
@@ -654,8 +691,19 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		if _, err = tx.Exec(ctx, "UPDATE attempts SET state=$1,result=$2,ack_job=$3 WHERE id=$4", attemptState, payload, jobState, a.ID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL,failure_detail=$2 WHERE id=$3", jobState, result.FailureDetail, j.ID); err != nil {
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL,failure_detail=$2,cancellation_outcome=COALESCE($3, cancellation_outcome) WHERE id=$4", jobState, result.FailureDetail, cancelOutcome, j.ID); err != nil {
 			return err
+		}
+		if cancelOutcome != nil {
+			pa := ""
+			if j.ProjectAlias != nil {
+				pa = *j.ProjectAlias
+			}
+			recordAuditEvent(ctx, tx, now, AuditInput{
+				ActorType: "worker", Owner: j.Owner, Subject: j.Subject,
+				Action: "job.cancel_resolved", ResourceID: ID("J", j.ID), Outcome: *cancelOutcome,
+				Detail: ID("A", a.ID), ProjectAlias: pa,
+			})
 		}
 		if len(committedArtifactIDs) > 0 {
 			recordAudit(ctx, tx, now, "worker", j.Owner, j.Subject, "artifacts.commit_with_result", ID("A", a.ID), attemptState, "")

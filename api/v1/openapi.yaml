@@ -1,13 +1,15 @@
 openapi: 3.1.0
 info:
   title: Compute Fabric Controller API
-  version: 1.4.0
+  version: 1.5.0
   description: |
     CPU, opt-in GPU, cooperative checkpointing, workspace snapshot/artifact,
-    and isolated container execution profile v1 job contract. All requests use
-    HTTPS. See ../../docs/contracts/controller-v1.md for transaction,
+    isolated container execution profile, delegated agent permissions, explicit
+    job cancellation, human approvals, and audit v1 job contract. All requests
+    use HTTPS. See ../../docs/contracts/controller-v1.md for transaction,
     normalization, enrollment recovery, checkpointing, workspace snapshot,
-    artifact, container execution profile, and Worker protocol rules.
+    artifact, container execution profile, cancellation, approval, and Worker
+    protocol rules.
 servers:
   - url: https://fabric.example.net
 paths:
@@ -178,6 +180,12 @@ paths:
             maxLength: 128
             pattern: '^[A-Za-z0-9._~-]+$'
           example: sum-01
+        - name: X-Fabric-Approval-Id
+          in: header
+          required: false
+          description: Optional approved human approval grant ID (P<n>) consumed atomically with submission.
+          schema: {$ref: '#/components/schemas/ApprovalID'}
+          example: P1
       requestBody:
         required: true
         content:
@@ -265,7 +273,35 @@ paths:
               example: {job_id: J1, replayed: true}
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
-        '403': {$ref: '#/components/responses/Forbidden'}
+        '403':
+          description: Required scope missing, policy denied, or owner approval required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                forbidden:
+                  value: {code: FORBIDDEN, message: Required scope is missing.}
+                approvalRequired:
+                  value:
+                    code: APPROVAL_REQUIRED
+                    message: Additional owner approval is required for execution profile go-test.
+                    retryable: false
+                    guidance: request_approval
+                    approval_descriptor:
+                      requestable: true
+                      operation: SUBMIT_GO_TEST
+                      project_alias: calc-demo
+                      snapshot_id: S1
+                      manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                      profile_id: go-test
+                      profile_version: 1
+                      profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                      target_os: LINUX
+                      target_arch: AMD64
+                      cpu_cores: 2
+                      memory_mib: 1024
+                      timeout_seconds: 90
+                      submission_key: sum-01
         '409':
           description: Idempotency key already bound to different normalized inputs
           content:
@@ -466,6 +502,43 @@ paths:
                             media_type: application/json
                             size: 512
                             sha256: '2222222222222222222222222222222222222222222222222222222222222222'
+                goTestCancelled:
+                  value:
+                    job_id: J6
+                    state: CANCELLED
+                    spec:
+                      command_id: go-test
+                      arguments: []
+                      workspace_id: demo
+                      requirements: {logical_cpu_cores: 2, memory_mib: 1024, os: ANY, architecture: ANY}
+                      timeout_seconds: 90
+                      retry_policy: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+                      snapshot:
+                        snapshot_id: S1
+                        manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                      execution_profile:
+                        profile_id: go-test
+                        version: 1
+                        revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                        target_os: LINUX
+                        target_arch: AMD64
+                    execution_attempts_used: 1
+                    project_alias: calc-demo
+                    approval_id: P1
+                    cancel_pending: false
+                    cancellation_outcome: TERMINATION_CONFIRMED
+                    latest_attempt:
+                      attempt_id: A6
+                      worker_id: W1
+                      fencing_token: '1'
+                      state: CANCELLED
+                      lease_expires_at: '2026-12-28T10:00:32Z'
+                      profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                      image_digest: sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191
+                      result:
+                        outcome: CANCELLED
+                        stdout: {data: '', truncated: false}
+                        stderr: {data: '', truncated: false}
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -585,6 +658,457 @@ paths:
               example: {code: STATE_CONFLICT, message: Job cannot be resumed in its current state.}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/jobs/{id}/cancel:
+    post:
+      operationId: cancelJob
+      summary: Request idempotent cancellation of a caller-owned job
+      description: |
+        Requires jobs:control. Scoped to the submitting subject within the owner.
+        Queued, paused, and offered jobs cancel atomically before launch. Running
+        jobs mark cancel_requested and preserve the Worker slot until confirmed
+        termination or lease expiry. Cancelled jobs are never retried.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/JobID'}
+          example: J6
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._~-]+$'
+          example: cancel-01
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CancelJobRequest'}
+            example: {reason: superseded by local edit}
+      responses:
+        '200':
+          description: Cancellation committed, pending, or already final
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CancelJobResponse'}
+              examples:
+                requested:
+                  value: {job_id: J6, state: RUNNING, disposition: CANCEL_REQUESTED, cancel_pending: true, replayed: false}
+                cancelledBeforeLaunch:
+                  value: {job_id: J6, state: CANCELLED, disposition: CANCELLED, cancel_pending: false, cancellation_outcome: CANCELLED_BEFORE_LAUNCH, replayed: false}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Idempotency conflict
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: IDEMPOTENCY_CONFLICT, message: Control key is already in use.}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/approvals:
+    post:
+      operationId: requestApproval
+      summary: Request human owner approval for a bounded execution profile run
+      description: Requires approvals:request. Bound to owner, requester subject, project alias, snapshot digest, profile revision, resource limits, submission key, and expiry. Rejects requests beyond the owner's delegation ceiling.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._~-]+$'
+          example: approval-req-01
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateApprovalRequest'}
+            example:
+              operation: SUBMIT_GO_TEST
+              project_alias: calc-demo
+              snapshot_id: S1
+              manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+              profile_id: go-test
+              profile_version: 1
+              profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+              target_os: LINUX
+              target_arch: AMD64
+              cpu_cores: 2
+              memory_mib: 1024
+              timeout_seconds: 90
+              submission_key: gotest-sub-01
+              reason: Run unit tests for calc fix
+              expires_in_seconds: 600
+      responses:
+        '201':
+          description: Approval request created
+          headers:
+            Location:
+              required: true
+              schema: {type: string}
+              example: /v1/approvals/P1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Approval'}
+              example:
+                approval_id: P1
+                owner: alice
+                requester_subject: codex-agent
+                operation: SUBMIT_GO_TEST
+                state: PENDING
+                project_alias: calc-demo
+                snapshot_id: S1
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                profile_id: go-test
+                profile_version: 1
+                profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                target_os: LINUX
+                target_arch: AMD64
+                cpu_cores: 2
+                memory_mib: 1024
+                timeout_seconds: 90
+                submission_key: gotest-sub-01
+                reason: Run unit tests for calc fix
+                summary: {file_count: 1, total_bytes: 13, sample_files: [main.go]}
+                created_at: '2026-12-28T10:00:00Z'
+                expires_at: '2026-12-28T10:10:00Z'
+                replayed: false
+        '200':
+          description: Existing approval request replayed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Approval'}
+              example:
+                approval_id: P1
+                owner: alice
+                requester_subject: codex-agent
+                operation: SUBMIT_GO_TEST
+                state: PENDING
+                project_alias: calc-demo
+                snapshot_id: S1
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                profile_id: go-test
+                profile_version: 1
+                profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                target_os: LINUX
+                target_arch: AMD64
+                cpu_cores: 2
+                memory_mib: 1024
+                timeout_seconds: 90
+                submission_key: gotest-sub-01
+                reason: Run unit tests for calc fix
+                summary: {file_count: 1, total_bytes: 13, sample_files: [main.go]}
+                created_at: '2026-12-28T10:00:00Z'
+                expires_at: '2026-12-28T10:10:00Z'
+                replayed: true
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Idempotency conflict
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: IDEMPOTENCY_CONFLICT, message: Approval key is already in use.}
+        '410': {$ref: '#/components/responses/Expired'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      operationId: listApprovals
+      summary: List approval requests for the authenticated owner
+      description: Requires non-delegated owner scope approvals:decide.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/ApprovalState'}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 50}
+      responses:
+        '200':
+          description: Owner approval requests
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ApprovalList'}
+              example:
+                approvals:
+                  - approval_id: P1
+                    owner: alice
+                    requester_subject: codex-agent
+                    operation: SUBMIT_GO_TEST
+                    state: PENDING
+                    project_alias: calc-demo
+                    snapshot_id: S1
+                    manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                    profile_id: go-test
+                    profile_version: 1
+                    profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                    target_os: LINUX
+                    target_arch: AMD64
+                    cpu_cores: 2
+                    memory_mib: 1024
+                    timeout_seconds: 90
+                    submission_key: gotest-sub-01
+                    summary: {file_count: 1, total_bytes: 13, sample_files: [main.go]}
+                    created_at: '2026-12-28T10:00:00Z'
+                    expires_at: '2026-12-28T10:10:00Z'
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/approvals/{id}:
+    get:
+      operationId: getApproval
+      summary: Look up an approval request status
+      description: Requires approvals:request (scoped to requester_subject) or non-delegated owner approvals:decide.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ApprovalID'}
+          example: P1
+      responses:
+        '200':
+          description: Current approval state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Approval'}
+              example:
+                approval_id: P1
+                owner: alice
+                requester_subject: codex-agent
+                operation: SUBMIT_GO_TEST
+                state: APPROVED
+                project_alias: calc-demo
+                snapshot_id: S1
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                profile_id: go-test
+                profile_version: 1
+                profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                target_os: LINUX
+                target_arch: AMD64
+                cpu_cores: 2
+                memory_mib: 1024
+                timeout_seconds: 90
+                submission_key: gotest-sub-01
+                summary: {file_count: 1, total_bytes: 13, sample_files: [main.go]}
+                created_at: '2026-12-28T10:00:00Z'
+                expires_at: '2026-12-28T10:10:00Z'
+                decided_at: '2026-12-28T10:01:00Z'
+                decided_by: alice-owner
+                decision_note: Approved for calc-demo test run
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/approvals/{id}/decision:
+    post:
+      operationId: decideApproval
+      summary: Approve or deny a pending approval request as the human owner
+      description: Requires non-delegated owner scope approvals:decide. Self-approval is always forbidden.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ApprovalID'}
+          example: P1
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._~-]+$'
+          example: decide-01
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApprovalDecisionRequest'}
+            example: {decision: APPROVE, note: Approved for calc-demo test run}
+      responses:
+        '200':
+          description: Decision recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Approval'}
+              example:
+                approval_id: P1
+                owner: alice
+                requester_subject: codex-agent
+                operation: SUBMIT_GO_TEST
+                state: APPROVED
+                project_alias: calc-demo
+                snapshot_id: S1
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                profile_id: go-test
+                profile_version: 1
+                profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                target_os: LINUX
+                target_arch: AMD64
+                cpu_cores: 2
+                memory_mib: 1024
+                timeout_seconds: 90
+                submission_key: gotest-sub-01
+                summary: {file_count: 1, total_bytes: 13, sample_files: [main.go]}
+                created_at: '2026-12-28T10:00:00Z'
+                expires_at: '2026-12-28T10:10:00Z'
+                decided_at: '2026-12-28T10:01:00Z'
+                decided_by: alice-owner
+                decision_note: Approved for calc-demo test run
+                replayed: false
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Approval already decided, consumed, revoked, or conflicting replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: STATE_CONFLICT, message: Approval request cannot be decided in its current state.}
+        '410': {$ref: '#/components/responses/Expired'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/approvals/{id}/revoke:
+    post:
+      operationId: revokeApproval
+      summary: Revoke a pending or approved unconsumed approval grant as the human owner
+      description: Requires non-delegated owner scope approvals:decide.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ApprovalID'}
+          example: P1
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._~-]+$'
+          example: revoke-01
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevokeApprovalRequest'}
+            example: {note: Owner revoked grant}
+      responses:
+        '200':
+          description: Approval grant revoked
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Approval'}
+              example:
+                approval_id: P1
+                owner: alice
+                requester_subject: codex-agent
+                operation: SUBMIT_GO_TEST
+                state: REVOKED
+                project_alias: calc-demo
+                snapshot_id: S1
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                profile_id: go-test
+                profile_version: 1
+                profile_revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
+                target_os: LINUX
+                target_arch: AMD64
+                cpu_cores: 2
+                memory_mib: 1024
+                timeout_seconds: 90
+                submission_key: gotest-sub-01
+                summary: {file_count: 1, total_bytes: 13, sample_files: [main.go]}
+                created_at: '2026-12-28T10:00:00Z'
+                expires_at: '2026-12-28T10:10:00Z'
+                decided_at: '2026-12-28T10:02:00Z'
+                decided_by: alice-owner
+                decision_note: Owner revoked grant
+                replayed: false
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Approval already consumed or terminal
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: STATE_CONFLICT, message: Consumed approval cannot be revoked.}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: Query bounded owner-scoped audit events
+      description: Requires non-delegated owner scope audit:read. Never exposes raw tokens, source files, or unrestricted logs.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 100}
+        - name: action
+          in: query
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 64}
+        - name: subject
+          in: query
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 64}
+      responses:
+        '200':
+          description: Bounded recent audit events for the owner
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuditEventList'}
+              example:
+                events:
+                  - id: 1
+                    occurred_at: '2026-12-28T10:01:00Z'
+                    actor_type: caller
+                    owner: alice
+                    subject: alice-owner
+                    action: approval.approve
+                    resource_id: P1
+                    outcome: APPROVED
+                    project_alias: calc-demo
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/workspace-uploads:
     post:
@@ -1102,6 +1626,14 @@ components:
     ArtifactID:
       type: string
       pattern: '^R[1-9][0-9]{0,17}$'
+    ApprovalID:
+      type: string
+      pattern: '^P[1-9][0-9]{0,17}$'
+    ProjectAlias:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
     SHA256Hex:
       type: string
       pattern: '^[0-9a-f]{64}$'
@@ -1221,6 +1753,7 @@ components:
           maxItems: 2000
           items: {$ref: '#/components/schemas/SnapshotFileEntry'}
         provenance: {$ref: '#/components/schemas/SnapshotProvenance'}
+        project_alias: {$ref: '#/components/schemas/ProjectAlias'}
     MissingBlob:
       type: object
       additionalProperties: false
@@ -1294,6 +1827,7 @@ components:
           type: array
           items: {$ref: '#/components/schemas/SnapshotFileEntry'}
         provenance: {$ref: '#/components/schemas/SnapshotProvenance'}
+        project_alias: {$ref: '#/components/schemas/ProjectAlias'}
         created_at: {$ref: '#/components/schemas/Timestamp'}
         expires_at: {$ref: '#/components/schemas/Timestamp'}
         expired: {type: boolean}
@@ -1568,6 +2102,155 @@ components:
         job_id: {$ref: '#/components/schemas/JobID'}
         state: {$ref: '#/components/schemas/JobState'}
         replayed: {type: boolean}
+    CancellationOutcome:
+      type: string
+      enum: [CANCELLED_BEFORE_LAUNCH, TERMINATION_CONFIRMED, WORKER_UNREACHABLE, COMPLETED_BEFORE_CANCEL]
+    CancelJobRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: {type: string, minLength: 1, maxLength: 128}
+    CancelJobResponse:
+      type: object
+      additionalProperties: false
+      required: [job_id, state, disposition, cancel_pending, replayed]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobID'}
+        state: {$ref: '#/components/schemas/JobState'}
+        disposition: {type: string, enum: [CANCELLED, CANCEL_REQUESTED, ALREADY_CANCELLED, ALREADY_TERMINAL]}
+        cancel_pending: {type: boolean}
+        cancellation_outcome: {$ref: '#/components/schemas/CancellationOutcome'}
+        replayed: {type: boolean}
+    ApprovalState:
+      type: string
+      enum: [PENDING, APPROVED, DENIED, EXPIRED, CONSUMED, REVOKED]
+    ApprovalDescriptor:
+      type: object
+      additionalProperties: false
+      required: [requestable, operation, project_alias, snapshot_id, manifest_digest, profile_id, profile_version, profile_revision, target_os, target_arch, cpu_cores, memory_mib, timeout_seconds, submission_key]
+      properties:
+        requestable: {type: boolean}
+        operation: {type: string, const: SUBMIT_GO_TEST}
+        project_alias: {$ref: '#/components/schemas/ProjectAlias'}
+        snapshot_id: {$ref: '#/components/schemas/SnapshotID'}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        profile_id: {type: string, const: go-test}
+        profile_version: {type: integer, const: 1}
+        profile_revision: {$ref: '#/components/schemas/SHA256Hex'}
+        target_os: {type: string, const: LINUX}
+        target_arch: {type: string, enum: [AMD64, ARM64]}
+        cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        memory_mib: {type: integer, minimum: 256, maximum: 1048576}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 300}
+        submission_key: {type: string, minLength: 1, maxLength: 128}
+    CreateApprovalRequest:
+      type: object
+      additionalProperties: false
+      required: [operation, project_alias, snapshot_id, manifest_digest, profile_id, profile_version, profile_revision, target_os, target_arch, cpu_cores, memory_mib, timeout_seconds, submission_key]
+      properties:
+        operation: {type: string, const: SUBMIT_GO_TEST}
+        project_alias: {$ref: '#/components/schemas/ProjectAlias'}
+        snapshot_id: {$ref: '#/components/schemas/SnapshotID'}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        profile_id: {type: string, const: go-test}
+        profile_version: {type: integer, const: 1}
+        profile_revision: {$ref: '#/components/schemas/SHA256Hex'}
+        target_os: {type: string, const: LINUX}
+        target_arch: {type: string, enum: [AMD64, ARM64]}
+        cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        memory_mib: {type: integer, minimum: 256, maximum: 1048576}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 300}
+        submission_key: {type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._~-]+$'}
+        reason: {type: string, minLength: 1, maxLength: 256}
+        expires_in_seconds: {type: integer, minimum: 60, maximum: 3600}
+    ApprovalSummary:
+      type: object
+      additionalProperties: false
+      required: [file_count, total_bytes, sample_files]
+      properties:
+        file_count: {type: integer, minimum: 0}
+        total_bytes: {type: integer, minimum: 0}
+        sample_files:
+          type: array
+          maxItems: 20
+          items: {type: string, minLength: 1, maxLength: 240}
+    Approval:
+      type: object
+      additionalProperties: false
+      required: [approval_id, owner, requester_subject, operation, state, project_alias, snapshot_id, manifest_digest, profile_id, profile_version, profile_revision, target_os, target_arch, cpu_cores, memory_mib, timeout_seconds, submission_key, summary, created_at, expires_at]
+      properties:
+        approval_id: {$ref: '#/components/schemas/ApprovalID'}
+        owner: {type: string, minLength: 1, maxLength: 64}
+        requester_subject: {type: string, minLength: 1, maxLength: 64}
+        operation: {type: string, const: SUBMIT_GO_TEST}
+        state: {$ref: '#/components/schemas/ApprovalState'}
+        project_alias: {$ref: '#/components/schemas/ProjectAlias'}
+        snapshot_id: {$ref: '#/components/schemas/SnapshotID'}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        profile_id: {type: string, const: go-test}
+        profile_version: {type: integer, const: 1}
+        profile_revision: {$ref: '#/components/schemas/SHA256Hex'}
+        target_os: {type: string, const: LINUX}
+        target_arch: {type: string, enum: [AMD64, ARM64]}
+        cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        memory_mib: {type: integer, minimum: 256, maximum: 1048576}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 300}
+        submission_key: {type: string, minLength: 1, maxLength: 128}
+        reason: {type: string, minLength: 1, maxLength: 256}
+        summary: {$ref: '#/components/schemas/ApprovalSummary'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+        decided_at: {$ref: '#/components/schemas/Timestamp'}
+        decided_by: {type: string, minLength: 1, maxLength: 64}
+        decision_note: {type: string, minLength: 1, maxLength: 256}
+        consumed_job_id: {$ref: '#/components/schemas/JobID'}
+        consumed_at: {$ref: '#/components/schemas/Timestamp'}
+        replayed: {type: boolean}
+    ApprovalList:
+      type: object
+      additionalProperties: false
+      required: [approvals]
+      properties:
+        approvals:
+          type: array
+          items: {$ref: '#/components/schemas/Approval'}
+    ApprovalDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision: {type: string, enum: [APPROVE, DENY]}
+        note: {type: string, minLength: 1, maxLength: 256}
+    RevokeApprovalRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        note: {type: string, minLength: 1, maxLength: 256}
+    AuditEvent:
+      type: object
+      additionalProperties: false
+      required: [id, occurred_at, actor_type, owner, subject, action, resource_id, outcome]
+      properties:
+        id: {type: integer, minimum: 1}
+        occurred_at: {$ref: '#/components/schemas/Timestamp'}
+        actor_type: {type: string, minLength: 1, maxLength: 32}
+        owner: {type: string, minLength: 1, maxLength: 64}
+        subject: {type: string, minLength: 1, maxLength: 64}
+        action: {type: string, minLength: 1, maxLength: 64}
+        resource_id: {type: string, minLength: 1, maxLength: 64}
+        outcome: {type: string, minLength: 1, maxLength: 64}
+        detail: {type: string, maxLength: 256}
+        project_alias: {$ref: '#/components/schemas/ProjectAlias'}
+        operation_id: {type: string, maxLength: 128}
+        request_id: {type: string, maxLength: 64}
+    AuditEventList:
+      type: object
+      additionalProperties: false
+      required: [events]
+      properties:
+        events:
+          type: array
+          items: {$ref: '#/components/schemas/AuditEvent'}
     NewSubmission:
       type: object
       additionalProperties: false
@@ -1584,13 +2267,13 @@ components:
         replayed: {type: boolean, const: true}
     JobState:
       type: string
-      enum: [QUEUED, LEASED, RUNNING, CHECKPOINTING, PAUSED, SUCCEEDED, FAILED, LOST]
+      enum: [QUEUED, LEASED, RUNNING, CHECKPOINTING, PAUSED, SUCCEEDED, FAILED, LOST, CANCELLED]
     AttemptState:
       type: string
-      enum: [OFFERED, RUNNING, CHECKPOINTING, CHECKPOINTED, DECLINED, EXPIRED, SUCCEEDED, FAILED, LOST]
+      enum: [OFFERED, RUNNING, CHECKPOINTING, CHECKPOINTED, DECLINED, EXPIRED, SUCCEEDED, FAILED, LOST, CANCELLED]
     DeclineReason:
       type: string
-      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER, CHECKPOINT_UNAVAILABLE, STAGING_FAILED, RUNTIME_UNAVAILABLE, PROFILE_UNAVAILABLE]
+      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER, CHECKPOINT_UNAVAILABLE, STAGING_FAILED, RUNTIME_UNAVAILABLE, PROFILE_UNAVAILABLE, JOB_CANCELLED]
     CapturedOutput:
       type: object
       additionalProperties: false
@@ -1610,7 +2293,7 @@ components:
       additionalProperties: false
       required: [outcome, stdout, stderr]
       properties:
-        outcome: {type: string, enum: [EXITED, START_FAILED, TIMED_OUT, LOCAL_STOP, TRANSFER_FAILED]}
+        outcome: {type: string, enum: [EXITED, START_FAILED, TIMED_OUT, LOCAL_STOP, TRANSFER_FAILED, CANCELLED]}
         exit_code: {type: integer, minimum: -2147483648, maximum: 2147483647}
         local_stop_reason: {type: string, const: OWNER_ACTIVITY}
         stdout: {$ref: '#/components/schemas/CapturedOutput'}
@@ -1626,7 +2309,7 @@ components:
           then:
             required: [exit_code]
         - if:
-            properties: {outcome: {enum: [START_FAILED, TRANSFER_FAILED]}}
+            properties: {outcome: {enum: [START_FAILED, TRANSFER_FAILED, CANCELLED]}}
           then:
             not: {required: [exit_code]}
         - if:
@@ -1659,7 +2342,9 @@ components:
         - if:
             properties: {state: {enum: [SUCCEEDED, FAILED]}}
           then: {required: [result]}
-          else: {not: {required: [result]}}
+        - if:
+            properties: {state: {enum: [OFFERED, RUNNING, CHECKPOINTING, CHECKPOINTED, DECLINED, EXPIRED, LOST]}}
+          then: {not: {required: [result]}}
         - if:
             properties: {state: {const: CHECKPOINTED}}
           then: {required: [committed_checkpoint_id]}
@@ -1678,6 +2363,10 @@ components:
         resume_eligible: {type: boolean}
         unavailable_reason: {type: string, minLength: 1, maxLength: 128}
         failure_detail: {type: string, minLength: 1, maxLength: 256}
+        project_alias: {$ref: '#/components/schemas/ProjectAlias'}
+        approval_id: {$ref: '#/components/schemas/ApprovalID'}
+        cancel_pending: {type: boolean}
+        cancellation_outcome: {$ref: '#/components/schemas/CancellationOutcome'}
         scheduling_status: {$ref: '#/components/schemas/SchedulingStatus'}
         current_checkpoint: {$ref: '#/components/schemas/CheckpointRef'}
         latest_attempt:
@@ -1725,7 +2414,8 @@ components:
         request_id: {type: string, minLength: 1, maxLength: 64}
         retryable: {type: boolean}
         retry_after_seconds: {type: integer, minimum: 1, maximum: 3600}
-        guidance: {type: string, enum: [wait, refresh_discovery, request_approval, repair_inputs]}
+        guidance: {type: string, enum: [wait, refresh_discovery, request_approval, repair_inputs, do_not_retry]}
+        approval_descriptor: {$ref: '#/components/schemas/ApprovalDescriptor'}
   responses:
     NotFound:
       description: Unknown or inaccessible resource

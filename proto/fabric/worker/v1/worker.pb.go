@@ -190,6 +190,7 @@ const (
 	JobState_JOB_STATE_LOST          JobState = 6
 	JobState_JOB_STATE_CHECKPOINTING JobState = 7
 	JobState_JOB_STATE_PAUSED        JobState = 8
+	JobState_JOB_STATE_CANCELLED     JobState = 9
 )
 
 // Enum value maps for JobState.
@@ -204,6 +205,7 @@ var (
 		6: "JOB_STATE_LOST",
 		7: "JOB_STATE_CHECKPOINTING",
 		8: "JOB_STATE_PAUSED",
+		9: "JOB_STATE_CANCELLED",
 	}
 	JobState_value = map[string]int32{
 		"JOB_STATE_UNSPECIFIED":   0,
@@ -215,6 +217,7 @@ var (
 		"JOB_STATE_LOST":          6,
 		"JOB_STATE_CHECKPOINTING": 7,
 		"JOB_STATE_PAUSED":        8,
+		"JOB_STATE_CANCELLED":     9,
 	}
 )
 
@@ -258,21 +261,23 @@ const (
 	AttemptState_ATTEMPT_STATE_LOST          AttemptState = 7
 	AttemptState_ATTEMPT_STATE_CHECKPOINTING AttemptState = 8
 	AttemptState_ATTEMPT_STATE_CHECKPOINTED  AttemptState = 9
+	AttemptState_ATTEMPT_STATE_CANCELLED     AttemptState = 10
 )
 
 // Enum value maps for AttemptState.
 var (
 	AttemptState_name = map[int32]string{
-		0: "ATTEMPT_STATE_UNSPECIFIED",
-		1: "ATTEMPT_STATE_OFFERED",
-		2: "ATTEMPT_STATE_RUNNING",
-		3: "ATTEMPT_STATE_DECLINED",
-		4: "ATTEMPT_STATE_EXPIRED",
-		5: "ATTEMPT_STATE_SUCCEEDED",
-		6: "ATTEMPT_STATE_FAILED",
-		7: "ATTEMPT_STATE_LOST",
-		8: "ATTEMPT_STATE_CHECKPOINTING",
-		9: "ATTEMPT_STATE_CHECKPOINTED",
+		0:  "ATTEMPT_STATE_UNSPECIFIED",
+		1:  "ATTEMPT_STATE_OFFERED",
+		2:  "ATTEMPT_STATE_RUNNING",
+		3:  "ATTEMPT_STATE_DECLINED",
+		4:  "ATTEMPT_STATE_EXPIRED",
+		5:  "ATTEMPT_STATE_SUCCEEDED",
+		6:  "ATTEMPT_STATE_FAILED",
+		7:  "ATTEMPT_STATE_LOST",
+		8:  "ATTEMPT_STATE_CHECKPOINTING",
+		9:  "ATTEMPT_STATE_CHECKPOINTED",
+		10: "ATTEMPT_STATE_CANCELLED",
 	}
 	AttemptState_value = map[string]int32{
 		"ATTEMPT_STATE_UNSPECIFIED":   0,
@@ -285,6 +290,7 @@ var (
 		"ATTEMPT_STATE_LOST":          7,
 		"ATTEMPT_STATE_CHECKPOINTING": 8,
 		"ATTEMPT_STATE_CHECKPOINTED":  9,
+		"ATTEMPT_STATE_CANCELLED":     10,
 	}
 )
 
@@ -432,21 +438,23 @@ const (
 	DeclineReason_DECLINE_REASON_STAGING_FAILED         DeclineReason = 7
 	DeclineReason_DECLINE_REASON_RUNTIME_UNAVAILABLE    DeclineReason = 8
 	DeclineReason_DECLINE_REASON_PROFILE_UNAVAILABLE    DeclineReason = 9
+	DeclineReason_DECLINE_REASON_JOB_CANCELLED          DeclineReason = 10
 )
 
 // Enum value maps for DeclineReason.
 var (
 	DeclineReason_name = map[int32]string{
-		0: "DECLINE_REASON_UNSPECIFIED",
-		1: "DECLINE_REASON_LOCAL_POLICY",
-		2: "DECLINE_REASON_RESOURCES_UNAVAILABLE",
-		3: "DECLINE_REASON_COMMAND_UNAVAILABLE",
-		4: "DECLINE_REASON_GRANT_TOO_LATE",
-		5: "DECLINE_REASON_OTHER",
-		6: "DECLINE_REASON_CHECKPOINT_UNAVAILABLE",
-		7: "DECLINE_REASON_STAGING_FAILED",
-		8: "DECLINE_REASON_RUNTIME_UNAVAILABLE",
-		9: "DECLINE_REASON_PROFILE_UNAVAILABLE",
+		0:  "DECLINE_REASON_UNSPECIFIED",
+		1:  "DECLINE_REASON_LOCAL_POLICY",
+		2:  "DECLINE_REASON_RESOURCES_UNAVAILABLE",
+		3:  "DECLINE_REASON_COMMAND_UNAVAILABLE",
+		4:  "DECLINE_REASON_GRANT_TOO_LATE",
+		5:  "DECLINE_REASON_OTHER",
+		6:  "DECLINE_REASON_CHECKPOINT_UNAVAILABLE",
+		7:  "DECLINE_REASON_STAGING_FAILED",
+		8:  "DECLINE_REASON_RUNTIME_UNAVAILABLE",
+		9:  "DECLINE_REASON_PROFILE_UNAVAILABLE",
+		10: "DECLINE_REASON_JOB_CANCELLED",
 	}
 	DeclineReason_value = map[string]int32{
 		"DECLINE_REASON_UNSPECIFIED":            0,
@@ -459,6 +467,7 @@ var (
 		"DECLINE_REASON_STAGING_FAILED":         7,
 		"DECLINE_REASON_RUNTIME_UNAVAILABLE":    8,
 		"DECLINE_REASON_PROFILE_UNAVAILABLE":    9,
+		"DECLINE_REASON_JOB_CANCELLED":          10,
 	}
 )
 
@@ -498,6 +507,7 @@ const (
 	ResultOutcome_RESULT_OUTCOME_TIMED_OUT       ResultOutcome = 3
 	ResultOutcome_RESULT_OUTCOME_LOCAL_STOP      ResultOutcome = 4
 	ResultOutcome_RESULT_OUTCOME_TRANSFER_FAILED ResultOutcome = 5
+	ResultOutcome_RESULT_OUTCOME_CANCELLED       ResultOutcome = 6
 )
 
 // Enum value maps for ResultOutcome.
@@ -509,6 +519,7 @@ var (
 		3: "RESULT_OUTCOME_TIMED_OUT",
 		4: "RESULT_OUTCOME_LOCAL_STOP",
 		5: "RESULT_OUTCOME_TRANSFER_FAILED",
+		6: "RESULT_OUTCOME_CANCELLED",
 	}
 	ResultOutcome_value = map[string]int32{
 		"RESULT_OUTCOME_UNSPECIFIED":     0,
@@ -517,6 +528,7 @@ var (
 		"RESULT_OUTCOME_TIMED_OUT":       3,
 		"RESULT_OUTCOME_LOCAL_STOP":      4,
 		"RESULT_OUTCOME_TRANSFER_FAILED": 5,
+		"RESULT_OUTCOME_CANCELLED":       6,
 	}
 )
 
@@ -1948,12 +1960,13 @@ func (x *HeartbeatRequest) GetAvailability() Availability {
 }
 
 type HeartbeatResponse struct {
-	state                 protoimpl.MessageState `protogen:"open.v1"`
-	RecordedAt            *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=recorded_at,json=recordedAt,proto3" json:"recorded_at,omitempty"`
-	NextHeartbeatMs       uint32                 `protobuf:"varint,2,opt,name=next_heartbeat_ms,json=nextHeartbeatMs,proto3" json:"next_heartbeat_ms,omitempty"`                  // 5000.
-	PauseRequestedAttempt *AttemptRef            `protobuf:"bytes,3,opt,name=pause_requested_attempt,json=pauseRequestedAttempt,proto3" json:"pause_requested_attempt,omitempty"` // Present when a manual pause is pending for an active attempt.
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	state                  protoimpl.MessageState `protogen:"open.v1"`
+	RecordedAt             *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=recorded_at,json=recordedAt,proto3" json:"recorded_at,omitempty"`
+	NextHeartbeatMs        uint32                 `protobuf:"varint,2,opt,name=next_heartbeat_ms,json=nextHeartbeatMs,proto3" json:"next_heartbeat_ms,omitempty"`                     // 5000.
+	PauseRequestedAttempt  *AttemptRef            `protobuf:"bytes,3,opt,name=pause_requested_attempt,json=pauseRequestedAttempt,proto3" json:"pause_requested_attempt,omitempty"`    // Present when a manual pause is pending for an active attempt.
+	CancelRequestedAttempt *AttemptRef            `protobuf:"bytes,4,opt,name=cancel_requested_attempt,json=cancelRequestedAttempt,proto3" json:"cancel_requested_attempt,omitempty"` // Present when a caller cancellation is pending for an active attempt.
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *HeartbeatResponse) Reset() {
@@ -2007,6 +2020,13 @@ func (x *HeartbeatResponse) GetPauseRequestedAttempt() *AttemptRef {
 	return nil
 }
 
+func (x *HeartbeatResponse) GetCancelRequestedAttempt() *AttemptRef {
+	if x != nil {
+		return x.CancelRequestedAttempt
+	}
+	return nil
+}
+
 // A Worker calls only when locally ready with no unresolved launch/process.
 type ClaimWorkRequest struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
@@ -2014,6 +2034,7 @@ type ClaimWorkRequest struct {
 	CheckpointVersion uint32                 `protobuf:"varint,2,opt,name=checkpoint_version,json=checkpointVersion,proto3" json:"checkpoint_version,omitempty"` // 0 for legacy; 1 for cooperative checkpoint v1.
 	WorkspaceVersion  uint32                 `protobuf:"varint,3,opt,name=workspace_version,json=workspaceVersion,proto3" json:"workspace_version,omitempty"`    // 0 for legacy; 1 for workspace snapshots & artifacts v1.
 	ContainerVersion  uint32                 `protobuf:"varint,4,opt,name=container_version,json=containerVersion,proto3" json:"container_version,omitempty"`    // 0 for legacy; 1 for isolated container execution profiles v1.
+	CancelVersion     uint32                 `protobuf:"varint,5,opt,name=cancel_version,json=cancelVersion,proto3" json:"cancel_version,omitempty"`             // 0 for legacy; 1 for explicit job cancellation v1.
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -2072,6 +2093,13 @@ func (x *ClaimWorkRequest) GetWorkspaceVersion() uint32 {
 func (x *ClaimWorkRequest) GetContainerVersion() uint32 {
 	if x != nil {
 		return x.ContainerVersion
+	}
+	return 0
+}
+
+func (x *ClaimWorkRequest) GetCancelVersion() uint32 {
+	if x != nil {
+		return x.CancelVersion
 	}
 	return 0
 }
@@ -2625,7 +2653,8 @@ type RenewLeaseResponse struct {
 	Grant           *LeaseGrant            `protobuf:"bytes,1,opt,name=grant,proto3" json:"grant,omitempty"`
 	RenewalSequence uint32                 `protobuf:"varint,2,opt,name=renewal_sequence,json=renewalSequence,proto3" json:"renewal_sequence,omitempty"`
 	Replayed        bool                   `protobuf:"varint,3,opt,name=replayed,proto3" json:"replayed,omitempty"`
-	PauseRequested  bool                   `protobuf:"varint,4,opt,name=pause_requested,json=pauseRequested,proto3" json:"pause_requested,omitempty"` // True if a manual pause is pending for this attempt.
+	PauseRequested  bool                   `protobuf:"varint,4,opt,name=pause_requested,json=pauseRequested,proto3" json:"pause_requested,omitempty"`    // True if a manual pause is pending for this attempt.
+	CancelRequested bool                   `protobuf:"varint,5,opt,name=cancel_requested,json=cancelRequested,proto3" json:"cancel_requested,omitempty"` // True if a caller cancellation is pending for this attempt.
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -2684,6 +2713,13 @@ func (x *RenewLeaseResponse) GetReplayed() bool {
 func (x *RenewLeaseResponse) GetPauseRequested() bool {
 	if x != nil {
 		return x.PauseRequested
+	}
+	return false
+}
+
+func (x *RenewLeaseResponse) GetCancelRequested() bool {
+	if x != nil {
+		return x.CancelRequested
 	}
 	return false
 }
@@ -4296,18 +4332,20 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\fremaining_ms\x18\x02 \x01(\rR\vremainingMs\"\x9a\x01\n" +
 	"\x10HeartbeatRequest\x12B\n" +
 	"\fcapabilities\x18\x01 \x01(\v2\x1e.fabric.worker.v1.CapabilitiesR\fcapabilities\x12B\n" +
-	"\favailability\x18\x02 \x01(\x0e2\x1e.fabric.worker.v1.AvailabilityR\favailability\"\xd2\x01\n" +
+	"\favailability\x18\x02 \x01(\x0e2\x1e.fabric.worker.v1.AvailabilityR\favailability\"\xaa\x02\n" +
 	"\x11HeartbeatResponse\x12;\n" +
 	"\vrecorded_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"recordedAt\x12*\n" +
 	"\x11next_heartbeat_ms\x18\x02 \x01(\rR\x0fnextHeartbeatMs\x12T\n" +
-	"\x17pause_requested_attempt\x18\x03 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\x15pauseRequestedAttempt\"\xbc\x01\n" +
+	"\x17pause_requested_attempt\x18\x03 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\x15pauseRequestedAttempt\x12V\n" +
+	"\x18cancel_requested_attempt\x18\x04 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\x16cancelRequestedAttempt\"\xe3\x01\n" +
 	"\x10ClaimWorkRequest\x12\x1f\n" +
 	"\vgpu_version\x18\x01 \x01(\rR\n" +
 	"gpuVersion\x12-\n" +
 	"\x12checkpoint_version\x18\x02 \x01(\rR\x11checkpointVersion\x12+\n" +
 	"\x11workspace_version\x18\x03 \x01(\rR\x10workspaceVersion\x12+\n" +
-	"\x11container_version\x18\x04 \x01(\rR\x10containerVersion\"\x86\x03\n" +
+	"\x11container_version\x18\x04 \x01(\rR\x10containerVersion\x12%\n" +
+	"\x0ecancel_version\x18\x05 \x01(\rR\rcancelVersion\"\x86\x03\n" +
 	"\tWorkOffer\x126\n" +
 	"\aattempt\x18\x01 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\aattempt\x12+\n" +
 	"\x03job\x18\x02 \x01(\v2\x19.fabric.worker.v1.JobSpecR\x03job\x122\n" +
@@ -4355,12 +4393,13 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\rattempt_state\x18\x03 \x01(\x0e2\x1e.fabric.worker.v1.AttemptStateR\fattemptState\"v\n" +
 	"\x11RenewLeaseRequest\x126\n" +
 	"\aattempt\x18\x01 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\aattempt\x12)\n" +
-	"\x10renewal_sequence\x18\x02 \x01(\rR\x0frenewalSequence\"\xb8\x01\n" +
+	"\x10renewal_sequence\x18\x02 \x01(\rR\x0frenewalSequence\"\xe3\x01\n" +
 	"\x12RenewLeaseResponse\x122\n" +
 	"\x05grant\x18\x01 \x01(\v2\x1c.fabric.worker.v1.LeaseGrantR\x05grant\x12)\n" +
 	"\x10renewal_sequence\x18\x02 \x01(\rR\x0frenewalSequence\x12\x1a\n" +
 	"\breplayed\x18\x03 \x01(\bR\breplayed\x12'\n" +
-	"\x0fpause_requested\x18\x04 \x01(\bR\x0epauseRequested\"U\n" +
+	"\x0fpause_requested\x18\x04 \x01(\bR\x0epauseRequested\x12)\n" +
+	"\x10cancel_requested\x18\x05 \x01(\bR\x0fcancelRequested\"U\n" +
 	"\x0eCapturedOutput\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12!\n" +
 	"\ttruncated\x18\x02 \x01(\bH\x00R\ttruncated\x88\x01\x01B\f\n" +
@@ -4509,7 +4548,7 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\x18AVAILABILITY_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12AVAILABILITY_READY\x10\x01\x12\x15\n" +
 	"\x11AVAILABILITY_BUSY\x10\x02\x12\x18\n" +
-	"\x14AVAILABILITY_BLOCKED\x10\x03*\xde\x01\n" +
+	"\x14AVAILABILITY_BLOCKED\x10\x03*\xf7\x01\n" +
 	"\bJobState\x12\x19\n" +
 	"\x15JOB_STATE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10JOB_STATE_QUEUED\x10\x01\x12\x14\n" +
@@ -4519,7 +4558,8 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\x10JOB_STATE_FAILED\x10\x05\x12\x12\n" +
 	"\x0eJOB_STATE_LOST\x10\x06\x12\x1b\n" +
 	"\x17JOB_STATE_CHECKPOINTING\x10\a\x12\x14\n" +
-	"\x10JOB_STATE_PAUSED\x10\b*\xaa\x02\n" +
+	"\x10JOB_STATE_PAUSED\x10\b\x12\x17\n" +
+	"\x13JOB_STATE_CANCELLED\x10\t*\xc7\x02\n" +
 	"\fAttemptState\x12\x1d\n" +
 	"\x19ATTEMPT_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15ATTEMPT_STATE_OFFERED\x10\x01\x12\x19\n" +
@@ -4530,7 +4570,9 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\x14ATTEMPT_STATE_FAILED\x10\x06\x12\x16\n" +
 	"\x12ATTEMPT_STATE_LOST\x10\a\x12\x1f\n" +
 	"\x1bATTEMPT_STATE_CHECKPOINTING\x10\b\x12\x1e\n" +
-	"\x1aATTEMPT_STATE_CHECKPOINTED\x10\t*e\n" +
+	"\x1aATTEMPT_STATE_CHECKPOINTED\x10\t\x12\x1b\n" +
+	"\x17ATTEMPT_STATE_CANCELLED\x10\n" +
+	"*e\n" +
 	"\vPauseReason\x12\x1c\n" +
 	"\x18PAUSE_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bPAUSE_REASON_OWNER_ACTIVITY\x10\x01\x12\x17\n" +
@@ -4540,7 +4582,7 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\x1eNO_WORK_REASON_HEARTBEAT_STALE\x10\x01\x12\x1c\n" +
 	"\x18NO_WORK_REASON_NOT_READY\x10\x02\x12\x1c\n" +
 	"\x18NO_WORK_REASON_SLOT_BUSY\x10\x03\x12\"\n" +
-	"\x1eNO_WORK_REASON_NO_ELIGIBLE_JOB\x10\x04*\xfd\x02\n" +
+	"\x1eNO_WORK_REASON_NO_ELIGIBLE_JOB\x10\x04*\x9f\x03\n" +
 	"\rDeclineReason\x12\x1e\n" +
 	"\x1aDECLINE_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bDECLINE_REASON_LOCAL_POLICY\x10\x01\x12(\n" +
@@ -4551,14 +4593,17 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"%DECLINE_REASON_CHECKPOINT_UNAVAILABLE\x10\x06\x12!\n" +
 	"\x1dDECLINE_REASON_STAGING_FAILED\x10\a\x12&\n" +
 	"\"DECLINE_REASON_RUNTIME_UNAVAILABLE\x10\b\x12&\n" +
-	"\"DECLINE_REASON_PROFILE_UNAVAILABLE\x10\t*\xcc\x01\n" +
+	"\"DECLINE_REASON_PROFILE_UNAVAILABLE\x10\t\x12 \n" +
+	"\x1cDECLINE_REASON_JOB_CANCELLED\x10\n" +
+	"*\xea\x01\n" +
 	"\rResultOutcome\x12\x1e\n" +
 	"\x1aRESULT_OUTCOME_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15RESULT_OUTCOME_EXITED\x10\x01\x12\x1f\n" +
 	"\x1bRESULT_OUTCOME_START_FAILED\x10\x02\x12\x1c\n" +
 	"\x18RESULT_OUTCOME_TIMED_OUT\x10\x03\x12\x1d\n" +
 	"\x19RESULT_OUTCOME_LOCAL_STOP\x10\x04\x12\"\n" +
-	"\x1eRESULT_OUTCOME_TRANSFER_FAILED\x10\x052\xc2\n" +
+	"\x1eRESULT_OUTCOME_TRANSFER_FAILED\x10\x05\x12\x1c\n" +
+	"\x18RESULT_OUTCOME_CANCELLED\x10\x062\xc2\n" +
 	"\n" +
 	"\rWorkerService\x12T\n" +
 	"\tHeartbeat\x12\".fabric.worker.v1.HeartbeatRequest\x1a#.fabric.worker.v1.HeartbeatResponse\x12T\n" +
@@ -4680,79 +4725,80 @@ var file_fabric_worker_v1_worker_proto_depIdxs = []int32{
 	2,  // 23: fabric.worker.v1.HeartbeatRequest.availability:type_name -> fabric.worker.v1.Availability
 	60, // 24: fabric.worker.v1.HeartbeatResponse.recorded_at:type_name -> google.protobuf.Timestamp
 	25, // 25: fabric.worker.v1.HeartbeatResponse.pause_requested_attempt:type_name -> fabric.worker.v1.AttemptRef
-	25, // 26: fabric.worker.v1.WorkOffer.attempt:type_name -> fabric.worker.v1.AttemptRef
-	23, // 27: fabric.worker.v1.WorkOffer.job:type_name -> fabric.worker.v1.JobSpec
-	26, // 28: fabric.worker.v1.WorkOffer.offer:type_name -> fabric.worker.v1.LeaseGrant
-	24, // 29: fabric.worker.v1.WorkOffer.resume_checkpoint:type_name -> fabric.worker.v1.CheckpointRef
-	6,  // 30: fabric.worker.v1.NoWork.reason:type_name -> fabric.worker.v1.NoWorkReason
-	30, // 31: fabric.worker.v1.ClaimWorkResponse.offer:type_name -> fabric.worker.v1.WorkOffer
-	31, // 32: fabric.worker.v1.ClaimWorkResponse.no_work:type_name -> fabric.worker.v1.NoWork
-	25, // 33: fabric.worker.v1.AcceptAttemptRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	26, // 34: fabric.worker.v1.AcceptAttemptResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
-	25, // 35: fabric.worker.v1.RejectAttemptRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	7,  // 36: fabric.worker.v1.RejectAttemptRequest.reason:type_name -> fabric.worker.v1.DeclineReason
-	3,  // 37: fabric.worker.v1.RejectAttemptResponse.job_state:type_name -> fabric.worker.v1.JobState
-	4,  // 38: fabric.worker.v1.RejectAttemptResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
-	25, // 39: fabric.worker.v1.RenewLeaseRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	26, // 40: fabric.worker.v1.RenewLeaseResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
-	8,  // 41: fabric.worker.v1.Result.outcome:type_name -> fabric.worker.v1.ResultOutcome
-	39, // 42: fabric.worker.v1.Result.stdout:type_name -> fabric.worker.v1.CapturedOutput
-	39, // 43: fabric.worker.v1.Result.stderr:type_name -> fabric.worker.v1.CapturedOutput
-	40, // 44: fabric.worker.v1.Result.artifacts:type_name -> fabric.worker.v1.ArtifactRef
-	25, // 45: fabric.worker.v1.ReportResultRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	41, // 46: fabric.worker.v1.ReportResultRequest.result:type_name -> fabric.worker.v1.Result
-	3,  // 47: fabric.worker.v1.ReportResultResponse.job_state:type_name -> fabric.worker.v1.JobState
-	4,  // 48: fabric.worker.v1.ReportResultResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
-	25, // 49: fabric.worker.v1.BeginCheckpointRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	5,  // 50: fabric.worker.v1.BeginCheckpointRequest.reason:type_name -> fabric.worker.v1.PauseReason
-	26, // 51: fabric.worker.v1.BeginCheckpointResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
-	3,  // 52: fabric.worker.v1.BeginCheckpointResponse.job_state:type_name -> fabric.worker.v1.JobState
-	4,  // 53: fabric.worker.v1.BeginCheckpointResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
-	25, // 54: fabric.worker.v1.CommitCheckpointRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	5,  // 55: fabric.worker.v1.CommitCheckpointRequest.reason:type_name -> fabric.worker.v1.PauseReason
-	46, // 56: fabric.worker.v1.CommitCheckpointRequest.manifest:type_name -> fabric.worker.v1.CheckpointManifest
-	3,  // 57: fabric.worker.v1.CommitCheckpointResponse.job_state:type_name -> fabric.worker.v1.JobState
-	4,  // 58: fabric.worker.v1.CommitCheckpointResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
-	24, // 59: fabric.worker.v1.CommitCheckpointResponse.checkpoint:type_name -> fabric.worker.v1.CheckpointRef
-	25, // 60: fabric.worker.v1.GetSnapshotManifestRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	49, // 61: fabric.worker.v1.GetSnapshotManifestResponse.files:type_name -> fabric.worker.v1.SnapshotFileEntry
-	25, // 62: fabric.worker.v1.ReadSnapshotBlobChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	25, // 63: fabric.worker.v1.BeginArtifactUploadRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	60, // 64: fabric.worker.v1.BeginArtifactUploadResponse.expires_at:type_name -> google.protobuf.Timestamp
-	25, // 65: fabric.worker.v1.WriteArtifactChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	25, // 66: fabric.worker.v1.CommitArtifactRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	40, // 67: fabric.worker.v1.CommitArtifactResponse.artifact:type_name -> fabric.worker.v1.ArtifactRef
-	27, // 68: fabric.worker.v1.WorkerService.Heartbeat:input_type -> fabric.worker.v1.HeartbeatRequest
-	29, // 69: fabric.worker.v1.WorkerService.ClaimWork:input_type -> fabric.worker.v1.ClaimWorkRequest
-	33, // 70: fabric.worker.v1.WorkerService.AcceptAttempt:input_type -> fabric.worker.v1.AcceptAttemptRequest
-	35, // 71: fabric.worker.v1.WorkerService.RejectAttempt:input_type -> fabric.worker.v1.RejectAttemptRequest
-	37, // 72: fabric.worker.v1.WorkerService.RenewLease:input_type -> fabric.worker.v1.RenewLeaseRequest
-	42, // 73: fabric.worker.v1.WorkerService.ReportResult:input_type -> fabric.worker.v1.ReportResultRequest
-	44, // 74: fabric.worker.v1.WorkerService.BeginCheckpoint:input_type -> fabric.worker.v1.BeginCheckpointRequest
-	47, // 75: fabric.worker.v1.WorkerService.CommitCheckpoint:input_type -> fabric.worker.v1.CommitCheckpointRequest
-	50, // 76: fabric.worker.v1.WorkerService.GetSnapshotManifest:input_type -> fabric.worker.v1.GetSnapshotManifestRequest
-	52, // 77: fabric.worker.v1.WorkerService.ReadSnapshotBlobChunk:input_type -> fabric.worker.v1.ReadSnapshotBlobChunkRequest
-	54, // 78: fabric.worker.v1.WorkerService.BeginArtifactUpload:input_type -> fabric.worker.v1.BeginArtifactUploadRequest
-	56, // 79: fabric.worker.v1.WorkerService.WriteArtifactChunk:input_type -> fabric.worker.v1.WriteArtifactChunkRequest
-	58, // 80: fabric.worker.v1.WorkerService.CommitArtifact:input_type -> fabric.worker.v1.CommitArtifactRequest
-	28, // 81: fabric.worker.v1.WorkerService.Heartbeat:output_type -> fabric.worker.v1.HeartbeatResponse
-	32, // 82: fabric.worker.v1.WorkerService.ClaimWork:output_type -> fabric.worker.v1.ClaimWorkResponse
-	34, // 83: fabric.worker.v1.WorkerService.AcceptAttempt:output_type -> fabric.worker.v1.AcceptAttemptResponse
-	36, // 84: fabric.worker.v1.WorkerService.RejectAttempt:output_type -> fabric.worker.v1.RejectAttemptResponse
-	38, // 85: fabric.worker.v1.WorkerService.RenewLease:output_type -> fabric.worker.v1.RenewLeaseResponse
-	43, // 86: fabric.worker.v1.WorkerService.ReportResult:output_type -> fabric.worker.v1.ReportResultResponse
-	45, // 87: fabric.worker.v1.WorkerService.BeginCheckpoint:output_type -> fabric.worker.v1.BeginCheckpointResponse
-	48, // 88: fabric.worker.v1.WorkerService.CommitCheckpoint:output_type -> fabric.worker.v1.CommitCheckpointResponse
-	51, // 89: fabric.worker.v1.WorkerService.GetSnapshotManifest:output_type -> fabric.worker.v1.GetSnapshotManifestResponse
-	53, // 90: fabric.worker.v1.WorkerService.ReadSnapshotBlobChunk:output_type -> fabric.worker.v1.ReadSnapshotBlobChunkResponse
-	55, // 91: fabric.worker.v1.WorkerService.BeginArtifactUpload:output_type -> fabric.worker.v1.BeginArtifactUploadResponse
-	57, // 92: fabric.worker.v1.WorkerService.WriteArtifactChunk:output_type -> fabric.worker.v1.WriteArtifactChunkResponse
-	59, // 93: fabric.worker.v1.WorkerService.CommitArtifact:output_type -> fabric.worker.v1.CommitArtifactResponse
-	81, // [81:94] is the sub-list for method output_type
-	68, // [68:81] is the sub-list for method input_type
-	68, // [68:68] is the sub-list for extension type_name
-	68, // [68:68] is the sub-list for extension extendee
-	0,  // [0:68] is the sub-list for field type_name
+	25, // 26: fabric.worker.v1.HeartbeatResponse.cancel_requested_attempt:type_name -> fabric.worker.v1.AttemptRef
+	25, // 27: fabric.worker.v1.WorkOffer.attempt:type_name -> fabric.worker.v1.AttemptRef
+	23, // 28: fabric.worker.v1.WorkOffer.job:type_name -> fabric.worker.v1.JobSpec
+	26, // 29: fabric.worker.v1.WorkOffer.offer:type_name -> fabric.worker.v1.LeaseGrant
+	24, // 30: fabric.worker.v1.WorkOffer.resume_checkpoint:type_name -> fabric.worker.v1.CheckpointRef
+	6,  // 31: fabric.worker.v1.NoWork.reason:type_name -> fabric.worker.v1.NoWorkReason
+	30, // 32: fabric.worker.v1.ClaimWorkResponse.offer:type_name -> fabric.worker.v1.WorkOffer
+	31, // 33: fabric.worker.v1.ClaimWorkResponse.no_work:type_name -> fabric.worker.v1.NoWork
+	25, // 34: fabric.worker.v1.AcceptAttemptRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	26, // 35: fabric.worker.v1.AcceptAttemptResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
+	25, // 36: fabric.worker.v1.RejectAttemptRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	7,  // 37: fabric.worker.v1.RejectAttemptRequest.reason:type_name -> fabric.worker.v1.DeclineReason
+	3,  // 38: fabric.worker.v1.RejectAttemptResponse.job_state:type_name -> fabric.worker.v1.JobState
+	4,  // 39: fabric.worker.v1.RejectAttemptResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
+	25, // 40: fabric.worker.v1.RenewLeaseRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	26, // 41: fabric.worker.v1.RenewLeaseResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
+	8,  // 42: fabric.worker.v1.Result.outcome:type_name -> fabric.worker.v1.ResultOutcome
+	39, // 43: fabric.worker.v1.Result.stdout:type_name -> fabric.worker.v1.CapturedOutput
+	39, // 44: fabric.worker.v1.Result.stderr:type_name -> fabric.worker.v1.CapturedOutput
+	40, // 45: fabric.worker.v1.Result.artifacts:type_name -> fabric.worker.v1.ArtifactRef
+	25, // 46: fabric.worker.v1.ReportResultRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	41, // 47: fabric.worker.v1.ReportResultRequest.result:type_name -> fabric.worker.v1.Result
+	3,  // 48: fabric.worker.v1.ReportResultResponse.job_state:type_name -> fabric.worker.v1.JobState
+	4,  // 49: fabric.worker.v1.ReportResultResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
+	25, // 50: fabric.worker.v1.BeginCheckpointRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	5,  // 51: fabric.worker.v1.BeginCheckpointRequest.reason:type_name -> fabric.worker.v1.PauseReason
+	26, // 52: fabric.worker.v1.BeginCheckpointResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
+	3,  // 53: fabric.worker.v1.BeginCheckpointResponse.job_state:type_name -> fabric.worker.v1.JobState
+	4,  // 54: fabric.worker.v1.BeginCheckpointResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
+	25, // 55: fabric.worker.v1.CommitCheckpointRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	5,  // 56: fabric.worker.v1.CommitCheckpointRequest.reason:type_name -> fabric.worker.v1.PauseReason
+	46, // 57: fabric.worker.v1.CommitCheckpointRequest.manifest:type_name -> fabric.worker.v1.CheckpointManifest
+	3,  // 58: fabric.worker.v1.CommitCheckpointResponse.job_state:type_name -> fabric.worker.v1.JobState
+	4,  // 59: fabric.worker.v1.CommitCheckpointResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
+	24, // 60: fabric.worker.v1.CommitCheckpointResponse.checkpoint:type_name -> fabric.worker.v1.CheckpointRef
+	25, // 61: fabric.worker.v1.GetSnapshotManifestRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	49, // 62: fabric.worker.v1.GetSnapshotManifestResponse.files:type_name -> fabric.worker.v1.SnapshotFileEntry
+	25, // 63: fabric.worker.v1.ReadSnapshotBlobChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	25, // 64: fabric.worker.v1.BeginArtifactUploadRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	60, // 65: fabric.worker.v1.BeginArtifactUploadResponse.expires_at:type_name -> google.protobuf.Timestamp
+	25, // 66: fabric.worker.v1.WriteArtifactChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	25, // 67: fabric.worker.v1.CommitArtifactRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	40, // 68: fabric.worker.v1.CommitArtifactResponse.artifact:type_name -> fabric.worker.v1.ArtifactRef
+	27, // 69: fabric.worker.v1.WorkerService.Heartbeat:input_type -> fabric.worker.v1.HeartbeatRequest
+	29, // 70: fabric.worker.v1.WorkerService.ClaimWork:input_type -> fabric.worker.v1.ClaimWorkRequest
+	33, // 71: fabric.worker.v1.WorkerService.AcceptAttempt:input_type -> fabric.worker.v1.AcceptAttemptRequest
+	35, // 72: fabric.worker.v1.WorkerService.RejectAttempt:input_type -> fabric.worker.v1.RejectAttemptRequest
+	37, // 73: fabric.worker.v1.WorkerService.RenewLease:input_type -> fabric.worker.v1.RenewLeaseRequest
+	42, // 74: fabric.worker.v1.WorkerService.ReportResult:input_type -> fabric.worker.v1.ReportResultRequest
+	44, // 75: fabric.worker.v1.WorkerService.BeginCheckpoint:input_type -> fabric.worker.v1.BeginCheckpointRequest
+	47, // 76: fabric.worker.v1.WorkerService.CommitCheckpoint:input_type -> fabric.worker.v1.CommitCheckpointRequest
+	50, // 77: fabric.worker.v1.WorkerService.GetSnapshotManifest:input_type -> fabric.worker.v1.GetSnapshotManifestRequest
+	52, // 78: fabric.worker.v1.WorkerService.ReadSnapshotBlobChunk:input_type -> fabric.worker.v1.ReadSnapshotBlobChunkRequest
+	54, // 79: fabric.worker.v1.WorkerService.BeginArtifactUpload:input_type -> fabric.worker.v1.BeginArtifactUploadRequest
+	56, // 80: fabric.worker.v1.WorkerService.WriteArtifactChunk:input_type -> fabric.worker.v1.WriteArtifactChunkRequest
+	58, // 81: fabric.worker.v1.WorkerService.CommitArtifact:input_type -> fabric.worker.v1.CommitArtifactRequest
+	28, // 82: fabric.worker.v1.WorkerService.Heartbeat:output_type -> fabric.worker.v1.HeartbeatResponse
+	32, // 83: fabric.worker.v1.WorkerService.ClaimWork:output_type -> fabric.worker.v1.ClaimWorkResponse
+	34, // 84: fabric.worker.v1.WorkerService.AcceptAttempt:output_type -> fabric.worker.v1.AcceptAttemptResponse
+	36, // 85: fabric.worker.v1.WorkerService.RejectAttempt:output_type -> fabric.worker.v1.RejectAttemptResponse
+	38, // 86: fabric.worker.v1.WorkerService.RenewLease:output_type -> fabric.worker.v1.RenewLeaseResponse
+	43, // 87: fabric.worker.v1.WorkerService.ReportResult:output_type -> fabric.worker.v1.ReportResultResponse
+	45, // 88: fabric.worker.v1.WorkerService.BeginCheckpoint:output_type -> fabric.worker.v1.BeginCheckpointResponse
+	48, // 89: fabric.worker.v1.WorkerService.CommitCheckpoint:output_type -> fabric.worker.v1.CommitCheckpointResponse
+	51, // 90: fabric.worker.v1.WorkerService.GetSnapshotManifest:output_type -> fabric.worker.v1.GetSnapshotManifestResponse
+	53, // 91: fabric.worker.v1.WorkerService.ReadSnapshotBlobChunk:output_type -> fabric.worker.v1.ReadSnapshotBlobChunkResponse
+	55, // 92: fabric.worker.v1.WorkerService.BeginArtifactUpload:output_type -> fabric.worker.v1.BeginArtifactUploadResponse
+	57, // 93: fabric.worker.v1.WorkerService.WriteArtifactChunk:output_type -> fabric.worker.v1.WriteArtifactChunkResponse
+	59, // 94: fabric.worker.v1.WorkerService.CommitArtifact:output_type -> fabric.worker.v1.CommitArtifactResponse
+	82, // [82:95] is the sub-list for method output_type
+	69, // [69:82] is the sub-list for method input_type
+	69, // [69:69] is the sub-list for extension type_name
+	69, // [69:69] is the sub-list for extension extendee
+	0,  // [0:69] is the sub-list for field type_name
 }
 
 func init() { file_fabric_worker_v1_worker_proto_init() }

@@ -110,6 +110,10 @@ func TestGPUStorageUpgradePreservesCPUHistory(t *testing.T) {
 	h.stop()
 	// Restore the exact v1 attempt layout while preserving old rows and bytes.
 	h.exec(`
+		DROP INDEX IF EXISTS idx_jobs_approval_id;
+		ALTER TABLE jobs DROP COLUMN IF EXISTS approval_id, DROP COLUMN IF EXISTS project_alias, DROP COLUMN IF EXISTS cancellation_outcome, DROP COLUMN IF EXISTS cancel_reason, DROP COLUMN IF EXISTS cancel_requested_at, DROP COLUMN IF EXISTS cancel_requested;
+		DROP TABLE IF EXISTS approvals;
+		DROP SEQUENCE IF EXISTS approval_ids;
 		ALTER TABLE jobs DROP COLUMN snapshot_id, DROP COLUMN staging_failures, DROP COLUMN failure_detail;
 		DROP TABLE audit_events, artifact_uploads, artifacts, upload_session_blobs, upload_sessions, snapshot_blobs, snapshots, blobs;
 		DROP SEQUENCE artifact_upload_ids, artifact_ids, snapshot_ids, upload_session_ids;
@@ -130,7 +134,7 @@ func TestGPUStorageUpgradePreservesCPUHistory(t *testing.T) {
 		DELETE FROM fabric_schema WHERE version >= 2;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 5)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 6)
 	equal(t, h.job(id), before)
 	code, out, _ := h.request(http.MethodPost, "/v1/jobs", token, "before-upgrade", sum)
 	equal(t, code, 200)

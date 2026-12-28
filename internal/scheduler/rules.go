@@ -56,6 +56,7 @@ const MaxWorkerChunkBytes uint32 = 32768
 const MaxStagingFailures = 3
 
 const ContainerVersion uint32 = 1
+const CancelVersion uint32 = 1
 const ProfileIDGoTest = "go-test"
 const ProfileVersionGoTest uint32 = 1
 
@@ -63,11 +64,13 @@ var gpuIDPattern = regexp.MustCompile(`^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var imageDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var runtimeNamePattern = regexp.MustCompile(`^[A-Z0-9_]{2,32}$`)
+var projectAliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 func ValidGPUId(id string) bool       { return gpuIDPattern.MatchString(id) }
 func ValidSHA256(id string) bool      { return sha256Pattern.MatchString(id) }
 func ValidImageDigest(id string) bool { return imageDigestPattern.MatchString(id) }
 func ValidRuntimeName(s string) bool  { return runtimeNamePattern.MatchString(s) }
+func ValidProjectAlias(s string) bool { return projectAliasPattern.MatchString(s) }
 
 type CheckpointPolicy struct {
 	Version        uint32 `json:"version"`
@@ -413,9 +416,9 @@ func ValidateCheckpointManifest(m *pb.CheckpointManifest, expectedTotal uint64, 
 }
 
 func ValidateResult(r *pb.Result) error {
-	if r == nil || r.Outcome < 1 || r.Outcome > 5 ||
+	if r == nil || r.Outcome < 1 || r.Outcome > 6 ||
 		(r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && r.ExitCode == nil) ||
-		((r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_START_FAILED || r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_TRANSFER_FAILED) && r.ExitCode != nil) {
+		((r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_START_FAILED || r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_TRANSFER_FAILED || r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_CANCELLED) && r.ExitCode != nil) {
 		return Invalid()
 	}
 	if r.LocalStopReason != nil && (r.Outcome != pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP || r.GetLocalStopReason() != "OWNER_ACTIVITY") {

@@ -29,10 +29,10 @@ One root `go.mod` gives the executables a shared dependency list. Each directory
 
 | Directory | What belongs here |
 | --- | --- |
-| `cmd/{fabric,controller,worker,sum,gpu_demo,batch,inventory}/` | CLI, Controller, Worker, standalone CPU demo, opt-in NVIDIA CUDA demo, cooperative checkpoint batch executable, and allowlisted snapshot inventory executable. |
-| `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, checkpoint, workspace, artifact, client, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
+| `cmd/{fabric,fabric-mcp,controller,worker,watchdog,sum,gpu_demo,batch,inventory}/` | CLI, local stdio MCP server, Controller, Worker, container PID-1 watchdog, standalone CPU demo, opt-in NVIDIA CUDA demo, cooperative checkpoint batch executable, and allowlisted snapshot inventory executable. |
+| `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, gotest, checkpoint, workspace, artifact, client, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
 | `proto/` and `api/` | Versioned Worker protocol definitions and HTTP API contracts, respectively. |
-| `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and MCP adapter. |
+| `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and implemented local stdio MCP server handlers, strict schemas, and durable operation journal. |
 | `apps/{dashboard,tray}/` and `deploy/` | Future user interfaces and deployment files. |
 | `tests/{integration,e2e,faults}/` | Cross-component, end-to-end, and failure-recovery tests. Put Go unit tests beside the package they exercise as `*_test.go`. |
 | `docs/` | Product scope, architecture, interface proposals, and delivery criteria. |

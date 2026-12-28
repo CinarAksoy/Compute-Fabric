@@ -1,58 +1,68 @@
-# Proposed client interfaces
+# Client Interfaces (CLI, HTTP API, and MCP)
 
-These examples describe the intended user experience. The CLI, SDK, REST paths, and MCP tool names are design sketches and may change during prototyping.
+The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.5.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), and [Agent Client & MCP Guide](agent-client.md).
 
-The first CPU milestone has a versioned [HTTP API](../api/v1/openapi.yaml), [Worker protocol](../proto/fabric/worker/v1/worker.proto), and [Controller contract](contracts/controller-v1.md) for implementation and review.
-
-## CLI
+## CLI (`cmd/fabric`)
 
 ```sh
-fabric controller init
-fabric join --controller https://fabric.example.net
-fabric worker start --name oracle --policy always-on
 fabric devices
-fabric run --device oracle -- python analysis.py
-fabric run --gpu --vram 6GB --policy idle-only -- python train.py
-fabric jobs
-fabric logs job_001 --follow
-fabric pause job_001 --checkpoint
-fabric resume job_001
-fabric policy set home-pc --idle-after 5m
-fabric deploy ./my-api --policy always-on
-fabric mcp serve
+fabric run sum 1 100
+fabric run gpu_demo 1000000 10
+fabric run batch 10000
+fabric retry <submission-key>
+fabric job J1
+fabric pause J3 --checkpoint [--key <key>]
+fabric resume J3 [--key <key>]
+fabric cancel J6 [--reason "superseded by edit"] [--key <key>]
+fabric approvals list [--state PENDING]
+fabric approvals inspect P1
+fabric approvals approve P1 [--note "approved for calc-demo"] [--key <key>]
+fabric approvals deny P1 [--note "limits too high"] [--key <key>]
+fabric approvals revoke P1 [--note "revoked"] [--key <key>]
+fabric audit [--limit 25] [--action approval.approve] [--subject codex-agent]
 ```
 
-The first demo needs device discovery and job execution. Service deployment and MCP belong to a later phase. Checkpoint requests require a cooperative application.
+Owner approval review and decision commands (`fabric approvals ...`) and audit inspection (`fabric audit`) run exclusively under an owner-authenticated human credential outside the coding agent's MCP toolset.
 
-## Python SDK
+## Local MCP Server (`cmd/fabric-mcp`)
 
-```python
-from fabric_compute import Client
+The local MCP server runs over standard input/output (`stdio`) configured by an out-of-repo owner config (`FABRIC_MCP_CONFIG`):
 
-client = Client.from_env()
-job = client.submit(
-    command=["python", "train.py"],
-    workspace=".",
-    resources={"gpu": 1, "vram_gb": 6},
-    policy="idle-only",
-    interruption="checkpoint",
-)
-result = job.wait()
-```
-
-Submission should return an asynchronous job ID. The contract calls for scoped tokens, limits, structured errors, and an idempotency key. The SDK sketch leaves key handling and error shapes open. A TypeScript SDK is planned later.
-
-## REST and MCP
-
-| Operation | Proposed REST path | Proposed MCP tool |
+| MCP tool | Backing HTTP / `AgentClient` operation | Required scope(s) |
 | --- | --- | --- |
-| Discover resources | `GET /v1/devices` | `list_compute_resources` |
-| Submit a job | `POST /v1/jobs` | `submit_job` |
-| Read job status | `GET /v1/jobs/{id}` | `get_job` |
-| Cancel a job | `POST /v1/jobs/{id}/cancel` | `cancel_job` |
-| Retrieve logs or output | Unspecified | `get_logs`, `get_artifact` |
-| Request approval | Unspecified | `request_approval` |
+| `fabric_discover_profiles` | `GET /v1/devices` (`ListDeviceInfos`, `DiscoverProfile`) | `devices:read` |
+| `fabric_prepare_snapshot` | `POST/GET /v1/workspace-uploads`, `PATCH .../blobs/{sha}`, `POST .../commit` | `workspaces:write` |
+| `fabric_submit_tests` | `POST /v1/jobs` (`SubmitGoTest`, optional `X-Fabric-Approval-Id`) | `jobs:submit` + (`profiles:run` or approved `approval_id`) |
+| `fabric_get_job` | `GET /v1/jobs/{id}` (`GetJob`) | `jobs:read` |
+| `fabric_get_test_report` | `GET /v1/jobs/{id}/artifacts*` (`FetchTestReport`) | `artifacts:read` |
+| `fabric_read_artifact_slice` | `GET /v1/jobs/{id}/artifacts/{artifact_id}/content` (`ReadArtifactRange`) | `artifacts:read` |
+| `fabric_cancel_job` | `POST /v1/jobs/{id}/cancel` (`CancelJob`) | `jobs:control` |
+| `fabric_request_approval` | `POST /v1/approvals` (`RequestApproval`) | `approvals:request` |
+| `fabric_get_approval` | `GET /v1/approvals/{id}` (`GetApproval`) | `approvals:request` (caller-scoped) |
 
-MCP exposes scoped operations and excludes general shell access by default. Verify the approving human's authority independently of the requesting agent. Consult the [system design](architecture.md) for worker admission, retry, and checkpoint semantics.
+MCP excludes shell execution, arbitrary file reads, profile editing, and human approval decisions. All workload output is bounded and tagged as untrusted data.
+
+## Failing-Test, Approval, Edit, and Rerun Exchange
+
+1. **Discover permitted target:** Agent calls `fabric_discover_profiles({"profile_id":"go-test","target_os":"LINUX","target_arch":"AMD64"})` -> receives active target `W1` (`host_os: WINDOWS`, `target_os: LINUX`, `profile_revision: c611e2...`, clamped limits).
+2. **Capture snapshot:** Agent calls `fabric_prepare_snapshot({"project_alias":"calc-demo","operation_id":"snap-1"})` -> `fabric-mcp` walks the owner-configured root, excludes `.env` and `.git` locally, uploads missing blobs directly to Controller, and returns `{"snapshot_id":"S4","manifest_digest":"...","file_count":3,"excluded_count":2}`.
+3. **Submit (or request approval when outside preapproved grants):**
+   - Agent calls `fabric_submit_tests({"project_alias":"calc-demo","operation_id":"run-1","snapshot_id":"S4",...})`.
+   - If `go-test` is `requestable` (not preapproved), Controller returns `403 APPROVAL_REQUIRED` with `approval_descriptor`.
+   - Agent calls `fabric_request_approval(...)` -> receives `approval_id: "P1", state: "PENDING"`.
+   - Owner runs `fabric approvals inspect P1` and `fabric approvals approve P1` in a separate owner-authenticated terminal.
+   - Agent polls `fabric_get_approval({"approval_id":"P1"})` -> sees `state: "APPROVED"`, then retries `fabric_submit_tests` with `approval_id: "P1"` -> Controller consumes `P1` atomically and returns `job_id: "J15"`.
+4. **Poll and diagnose failure:**
+   - Agent polls `fabric_get_job({"job_id":"J15"})` at `suggested_poll_delay_ms` until `state: "FAILED"`.
+   - Agent calls `fabric_get_test_report({"job_id":"J15"})` -> receives `classification: "ASSERTION_FAILURE"`, `failures: [{"package":"example.com/remotetest","test":"TestMultiply","source_file":"math_test.go","source_line":7,"expected":"12","actual":"7"}]`, `untrusted_data: true`.
+   - Optionally calls `fabric_read_artifact_slice({"job_id":"J15","artifact_id":"R4","offset":0,"length":2048})` for bounded `diagnostic.txt` lines (`log_source: "persisted_artifact"`).
+5. **Apply authorized edit and verify fix:**
+   - Coding host edits `math.go` (`a + b` -> `a * b`).
+   - Agent calls `fabric_prepare_snapshot({"project_alias":"calc-demo","operation_id":"snap-2"})` -> returns distinct `snapshot_id: "S5"` reusing unchanged blobs.
+   - Agent submits `fabric_submit_tests({"project_alias":"calc-demo","operation_id":"run-2","snapshot_id":"S5",...})` -> `job_id: "J16"` -> `fabric_get_test_report({"job_id":"J16"})` confirms `classification: "PASSED"` while `J15` remains retrievable.
+
+## Planned SDKs
+
+Standalone Python and TypeScript SDKs remain planned for a later phase. Go clients use [`internal/client.AgentClient`](../internal/client/agent.go).
 
 Source: [Turkish design v1.0](../Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf), pp. 8–10, 13.

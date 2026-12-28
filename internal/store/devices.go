@@ -184,6 +184,14 @@ func (s *Store) Heartbeat(ctx context.Context, w identity.Worker, r *pb.Heartbea
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		err = tx.QueryRow(ctx, `SELECT a.job, a.id, a.fence
+			FROM attempts a JOIN jobs j ON j.id = a.job
+			WHERE a.device=$1 AND a.state IN ('RUNNING','CHECKPOINTING') AND j.cancel_requested=true`, w.ID).Scan(&jid, &aid, &fence)
+		if err == nil {
+			out.CancelRequestedAttempt = &pb.AttemptRef{JobId: ID("J", jid), AttemptId: ID("A", aid), FencingToken: uint64(fence)}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 		return nil
 	})
 	return

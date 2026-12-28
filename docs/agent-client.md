@@ -1,6 +1,6 @@
-# Programmatic Agent Client Guide (Steps 7–8)
+# Programmatic Agent Client & Local MCP Guide (Steps 7–9)
 
-The `internal/client.AgentClient` package exposes typed, context-aware operations for discovering container execution profiles, preparing immutable project snapshots, uploading only missing authorized blobs with resumption across restarts, submitting snapshot-backed `inventory` and isolated `go-test` jobs, and streaming verified output artifacts and structured Go test reports. No interactive CLI actions are required after initial credential provisioning; the Step 9 MCP server can call these exact same operations.
+The `internal/client.AgentClient` package exposes typed, context-aware operations for discovering container execution profiles, preparing immutable project snapshots, uploading only missing authorized blobs with resumption across restarts, submitting snapshot-backed `inventory` and isolated `go-test` jobs, cancelling jobs, requesting and reviewing human approvals, querying audit logs, and streaming verified output artifacts and structured Go test reports. The local stdio MCP server (`cmd/fabric-mcp` and `integrations/mcp`) wraps these exact operations behind an owner-configured trust boundary (see [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md)).
 
 ## Required Scopes
 
@@ -8,13 +8,17 @@ Permissions are separated from job submission and checked on every request, incl
 
 | Scope | Operations |
 | --- | --- |
-| `workspaces:write` | `BeginOrResumeUpload`, `GetUploadSession`, `UploadBlobChunk`, `UploadSnapshotBlobs`, `CancelUploadSession`, `CommitSnapshot` |
+| `workspaces:write` | `BeginOrResumeUpload`, `BeginOrResumeUploadWithProject`, `GetUploadSession`, `UploadBlobChunk`, `UploadSnapshotBlobs`, `CancelUploadSession`, `CommitSnapshot` |
 | `workspaces:read` | `GetSnapshot` |
-| `jobs:submit` | `SubmitJob` (snapshot must belong to the same `(owner, subject)` and be unexpired) |
-| `profiles:run` | `SubmitGoTest` / `SubmitJob` with `execution_profile` (optional per-caller `allowed_profiles` allowlist; missing approval returns `403 APPROVAL_REQUIRED` with `guidance: "request_approval"`) |
-| `jobs:read` | `GetJob` (includes `scheduling_status` for queued profile jobs and `profile_revision` / `image_digest` on attempts) |
+| `jobs:submit` | `SubmitJob`, `SubmitJobWithApproval` (snapshot must belong to the same `(owner, subject)`, be unexpired, and for delegated callers carry an authorized `project_alias`) |
+| `profiles:run` | `SubmitGoTest` / `SubmitJob` with `execution_profile` (for legacy static callers, optional `allowed_profiles`; for delegated callers, `preapproved_profiles` must explicitly include the profile — empty grants zero profiles) |
+| `jobs:read` | `GetJob` (includes `scheduling_status`, `project_alias`, `approval_id`, `cancel_pending`, `cancellation_outcome`, and attempt `profile_revision` / `image_digest`) |
+| `jobs:control` | `PauseJob`, `ResumeJob`, `CancelJob` (`POST /v1/jobs/{id}/cancel`) |
 | `devices:read` | `ListDevices`, `ListDeviceInfos`, `DiscoverProfile` |
 | `artifacts:read` | `ListArtifacts`, `GetArtifact`, `ReadArtifactRange`, `DownloadArtifact`, `FetchTestReport` |
+| `approvals:request` | `RequestApproval`, `GetApproval` (caller-scoped to `(owner, requester_subject)`) |
+| `approvals:decide` | **Human owner only (non-delegated):** `ListApprovals`, `GetApproval` (owner-scoped), `DecideApproval`, `RevokeApproval` (`fabric approvals ...`) |
+| `audit:read` | **Human owner only (non-delegated):** `ListAuditEvents` (`fabric audit ...`) |
 
 Foreign subjects receive `404 NOT_FOUND` on unknown or inaccessible sessions, snapshots, jobs, and artifacts. Blob deduplication is strictly partitioned by `(owner, subject)` using random opaque on-disk storage keys, so one subject can never infer whether another subject uploaded a file.
 
@@ -247,20 +251,76 @@ Reproducible programmatic acceptance tests are in [tests/e2e/step8_windows_test.
 | Installed profile revision changed | `Job.scheduling_status` | `PROFILE_REVISION_MISMATCH` | `refresh_discovery` | Re-run `DiscoverProfile` and submit with a new submission key. |
 | Requested CPU/memory/timeout too high | `Job.scheduling_status` | `INSUFFICIENT_CAPACITY` | `repair_inputs` | Lower requested limits within the advertised profile maximums. |
 
-### Step 9 MCP Tool Mapping
+### Step 9 MCP Tool Mapping (Implemented in `cmd/fabric-mcp` & `integrations/mcp`)
 
-Every MCP tool maps 1-to-1 onto existing typed `AgentClient` operations and HTTP v1.4.0 schemas in [api/v1/openapi.yaml](../api/v1/openapi.yaml):
+Every MCP tool maps 1-to-1 onto typed `AgentClient` operations and HTTP v1.5.0 schemas in [api/v1/openapi.yaml](../api/v1/openapi.yaml). Full schemas, valid/denial examples, size caps, and lost-response semantics are defined in [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md):
 
-| Proposed MCP tool | Backing `AgentClient` method(s) | Required scope(s) | Output bound / safety rule |
+| MCP tool | Backing `AgentClient` method(s) | Required scope(s) | Output bound / safety rule |
 | --- | --- | --- | --- |
-| `fabric_discover_profiles` | `ListDeviceInfos`, `DiscoverProfile` | `devices:read` | Returns device availability, host OS/arch, and `container.profiles[]` separately. |
-| `fabric_prepare_snapshot` | `PrepareSnapshot`, `BeginOrResumeUpload`, `UploadSnapshotBlobs`, `CommitSnapshot` | `workspaces:write` | Streams bytes client-side outside LLM context; returns manifest digest, counts, and excluded-file reasons only. |
-| `fabric_submit_tests` | `SubmitGoTest` | `jobs:submit`, `profiles:run` | Accepts only `snapshot_id`, `manifest_digest`, discovered `profile` revision, and bounded CPU/memory/timeout. |
-| `fabric_get_job` | `GetJob` | `jobs:read` | Returns job state, `scheduling_status`, `profile_revision`, `image_digest`, compact stdout summary, and artifact IDs. |
-| `fabric_get_test_report` | `FetchTestReport` | `artifacts:read` | Returns structured `gotest.Report` (`classification`, `evidence`, `summary`, `failures[]`) marked as untrusted workload data. |
-| `fabric_read_artifact_slice` | `ListArtifacts`, `ReadArtifactRange` | `artifacts:read` | Selective bounded byte-range reads of `diagnostic.txt` or `test-events.jsonl` (never dumps unbounded logs into model context). |
+| `fabric_discover_profiles` | `ListDeviceInfos` | `devices:read` | Reports host OS/arch separately from container target OS/arch; renders `READY`/`BUSY`/`STALE`/`OFFLINE`/`INCOMPATIBLE`/`REVOKED`; clamps limits to owner config. |
+| `fabric_prepare_snapshot` | `PrepareSnapshot`, `BeginOrResumeUploadWithProject`, `UploadSnapshotBlobs`, `CommitSnapshot` | `workspaces:write` | Enforces canonical owner project roots and Step 7 exclusions locally; journals `operation_id`; never returns raw source bytes; rejects mid-op edits with `RECAPTURE_REQUIRED`. |
+| `fabric_submit_tests` | `SubmitGoTest` (`SubmitJobWithApproval`) | `jobs:submit` + (`profiles:run` or approved `approval_id`) | Journals one stable `submission_key` per `operation_id` across disconnects and restarts; returns `APPROVAL_REQUIRED` with exact `approval_descriptor` when requestable. |
+| `fabric_get_job` | `GetJob` | `jobs:read` | Returns state, attempt, scheduling guidance, `suggested_poll_delay_ms`, `cancel_pending`, `cancellation_outcome`, bounded compact summary, and artifact refs (`untrusted_data: true`). |
+| `fabric_get_test_report` | `FetchTestReport` | `artifacts:read` | Returns structured `gotest.Report` with paginated bounded `failures[]`, evidence quality flags, `log_source: "persisted_artifact"`, and `untrusted_data: true`. |
+| `fabric_read_artifact_slice` | `ListArtifacts`, `GetArtifact`, `ReadArtifactRange` | `artifacts:read` | Bounded byte-range slice (clamped to `max_slice_bytes`, hard cap `16 KiB`) with `attempt_id`, `offset`, `length`, `has_more`, `next_offset`, `log_source: "persisted_artifact"`, `untrusted_data: true`. |
+| `fabric_cancel_job` | `CancelJob` | `jobs:control` | Idempotent `POST /v1/jobs/{id}/cancel` returning `CANCELLED`, `CANCEL_REQUESTED`, `ALREADY_CANCELLED`, or `ALREADY_TERMINAL`; distinct from MCP request cancellation. |
+| `fabric_request_approval` | `RequestApproval` | `approvals:request` | Journals `operation_id` and creates a bounded single-use `PENDING` request within delegation ceilings. |
+| `fabric_get_approval` | `GetApproval` | `approvals:request` | Caller-scoped lookup returning `PENDING`, `APPROVED`, `DENIED`, `EXPIRED`, `CONSUMED`, or `REVOKED`. |
 
-### Remaining Step 9 Requirements (Not Yet Implemented in Step 8)
+### Step 10 Handoff · Local Launch Configuration and Known Limitations
 
-- **Job cancellation (`POST /v1/jobs/{id}/cancel`):** Step 8 implements client upload cancellation (`DELETE /v1/workspace-uploads/{id}`), owner local stop (`worker stop`), and cooperative batch pause (`POST /v1/jobs/{id}/pause`), but does not yet add a caller-initiated cancellation endpoint for queued/running `go-test` jobs. Step 9 should add an idempotent `jobs:control` cancellation RPC/endpoint that notifies the Worker via `HeartbeatResponse` / `RenewLeaseResponse`.
-- **Interactive approval flow:** Step 8 enforces static per-caller `profiles:run` and `allowed_profiles` approval in `callers.json` and surfaces `403 APPROVAL_REQUIRED` with `guidance: "request_approval"`. Step 9 should add delegated agent identities, time-bounded interactive owner approval requests, and audit trails linking approvals to specific project roots and profiles.
+#### Redacted local MCP launch configuration (stored outside every project repository)
+
+Save the owner configuration privately outside any repository (for example, `%LOCALAPPDATA%\ComputeFabric\mcp\config.json` on Windows or `~/.config/compute-fabric/mcp.json` mode `0600` on Linux/macOS):
+
+```json
+{
+  "controller_url": "https://127.0.0.1:18443",
+  "trusted_ca_file": "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\step9\\ca.pem",
+  "token_file": "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\mcp\\delegated-agent.token",
+  "state_dir": "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\mcp\\state",
+  "projects": {
+    "calc-demo": {
+      "root": "C:\\Users\\<owner>\\projects\\calc-demo"
+    }
+  },
+  "limits": {
+    "max_cpu_cores": 2,
+    "max_memory_mib": 1024,
+    "max_timeout_seconds": 120,
+    "max_concurrent_requests": 4,
+    "max_response_bytes": 32768,
+    "max_slice_bytes": 8192,
+    "max_failures_per_page": 10,
+    "default_request_timeout_seconds": 30
+  }
+}
+```
+
+MCP client host entry (Claude Code / Codex stdio server config):
+
+```json
+{
+  "mcpServers": {
+    "compute-fabric": {
+      "command": "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\step9\\fabric-mcp.exe",
+      "args": ["--config", "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\mcp\\config.json"]
+    }
+  }
+}
+```
+
+#### Exact Step 10 owner prompt
+
+> “Run the tests for my current changes. Find the failure and verify the fix.”
+
+#### Required delegated permissions
+
+- **Preapproved test-and-fix agent:** `devices:read`, `workspaces:write`, `workspaces:read`, `jobs:submit`, `jobs:read`, `jobs:control`, `artifacts:read`, `profiles:run` with `type: "delegated"`, `delegation.allowed_projects: ["calc-demo"]`, `delegation.preapproved_profiles: ["go-test"]`, and explicit CPU/memory/timeout ceilings.
+- **Approval-gated test-and-fix agent:** Omit `profiles:run` and move `"go-test"` to `delegation.requestable_profiles` with `approvals:request`. The owner runs `fabric approvals inspect <P-id>` and `fabric approvals approve <P-id>` using a separate non-delegated owner token holding `approvals:decide` and `audit:read`.
+
+#### Known limitations carried into Step 10
+
+- **Log source is persisted output:** `fabric_read_artifact_slice` and `fabric_get_test_report` read persisted artifacts (`test-report.json`, `diagnostic.txt`, `test-events.jsonl`) committed when the attempt finishes; live streaming of stdout while a container is still running is not yet implemented.
+- **Protocol harness vs. live coding-agent sessions:** Step 9 verifies the real `fabric-mcp.exe` subprocess over stdio with the official MCP Go SDK protocol harness against local PostgreSQL 17, real Windows Docker Desktop WSL2 containers, and (opt-in) Oracle. Real interactive Claude Code and Codex conversation sessions are verified separately in Step 10.
+- **Single-tenant host boundary:** Per [ADR-006](adr/0006-isolated-container-execution.md), Docker Desktop WSL2 containers run owner-trusted project tests in an interactive Windows session; multi-tenant third-party code requires microVM-level isolation.

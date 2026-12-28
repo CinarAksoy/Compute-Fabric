@@ -59,6 +59,7 @@ type Worker struct {
 	connected, announcedReady, busy, denied, unsafe atomic.Bool
 	lastHeartbeat                                   atomic.Int64
 	pauseTarget                                     atomic.Value
+	cancelTarget                                    atomic.Value
 	kick                                            chan struct{}
 	lastAttempt                                     int64
 }
@@ -291,6 +292,10 @@ func (w *Worker) isPauseRequested(ref *pb.AttemptRef) bool {
 	v, ok := w.pauseTarget.Load().(string)
 	return ok && v != "" && v == attemptKey(ref)
 }
+func (w *Worker) isCancelRequested(ref *pb.AttemptRef) bool {
+	v, ok := w.cancelTarget.Load().(string)
+	return ok && v != "" && v == attemptKey(ref)
+}
 func (w *Worker) rpcError(err error) {
 	if err == nil {
 		return
@@ -351,6 +356,11 @@ func (w *Worker) heartbeat(ctx, ownerCtx context.Context) {
 			} else {
 				w.pauseTarget.Store("")
 			}
+			if target := reply.GetCancelRequestedAttempt(); target != nil {
+				w.cancelTarget.Store(attemptKey(target))
+			} else {
+				w.cancelTarget.Store("")
+			}
 			wasConnected := w.connected.Swap(true)
 			w.announcedReady.Store(availability == pb.Availability_AVAILABILITY_READY)
 			if !wasConnected {
@@ -387,6 +397,7 @@ func (w *Worker) pendingCheckpointPath() string {
 func (w *Worker) Run(ctx context.Context) error {
 	w.kick = make(chan struct{}, 1)
 	w.pauseTarget.Store("")
+	w.cancelTarget.Store("")
 	w.containerCaps.Store((*pb.ContainerCapabilities)(nil))
 	if err := w.Runner.Recover(); err != nil {
 		w.unsafe.Store(true)
@@ -489,6 +500,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			CheckpointVersion: caps.GetCheckpoint().GetVersion(),
 			WorkspaceVersion:  caps.GetWorkspace().GetVersion(),
 			ContainerVersion:  caps.GetContainer().GetVersion(),
+			CancelVersion:     scheduler.CancelVersion,
 		})
 		cancel()
 		if err != nil {
@@ -724,6 +736,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	reason := pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
 	var deadline, grantStart time.Duration
 	var manualPause atomic.Bool
+	var cancelRequested atomic.Bool
 	for execution.Clock() < offerEnd && w.refreshJob(ctx, offer.Job, selected) {
 		grantStart = execution.Clock()
 		call, cancel := rpcContext(ctx, offerEnd)
@@ -783,11 +796,14 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	isBatch := offer.Job.GetCommandId() == "batch"
 	isInventory := offer.Job.GetCommandId() == "inventory"
 	isGoTest := offer.Job.GetCommandId() == scheduler.ProfileIDGoTest
-	go func() { defer close(renewed); w.renew(runCtx, ref, grantStart, &liveUntil, &manualPause) }()
+	go func() {
+		defer close(renewed)
+		w.renew(runCtx, ref, grantStart, &liveUntil, &manualPause, &cancelRequested)
+	}()
 
 	var ownerInterrupted atomic.Bool
 	if isGoTest {
-		w.handleGoTest(ctx, runCtx, cancel, renewed, offer, ref, &liveUntil, &ownerInterrupted)
+		w.handleGoTest(ctx, runCtx, cancel, renewed, offer, ref, &liveUntil, &ownerInterrupted, &cancelRequested)
 		return
 	}
 	var checkpointUnavailable atomic.Bool
@@ -867,6 +883,10 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 
 	guard := execution.Guard{
 		Launch: func() bool {
+			if cancelRequested.Load() || w.isCancelRequested(ref) {
+				cancelRequested.Store(true)
+				return false
+			}
 			if !w.refreshActivity(ctx) {
 				ownerInterrupted.Store(true)
 				return false
@@ -888,6 +908,10 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 			return valid
 		},
 		Continue: func() bool {
+			if cancelRequested.Load() || w.isCancelRequested(ref) {
+				cancelRequested.Store(true)
+				return false
+			}
 			if isBatch {
 				// Hard stops (emergency stop, auth denial, cert expiry, lease deadline)
 				// immediately terminate even during a cooperative save.
@@ -954,6 +978,10 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		if checkpointUnavailable.Load() {
 			detail, _ := checkpointUnavailableDetail.Load().(string)
 			w.declineWithDetail(ref, pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE, detail)
+			return
+		}
+		if cancelRequested.Load() {
+			w.decline(ref, pb.DeclineReason_DECLINE_REASON_JOB_CANCELLED)
 			return
 		}
 		reason := pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
@@ -1033,7 +1061,11 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
 	}
 
-	if ownerInterrupted.Load() && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
+	if cancelRequested.Load() && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
+		outcome.Outcome = pb.ResultOutcome_RESULT_OUTCOME_CANCELLED
+		outcome.ExitCode = nil
+		outcome.LocalStopReason = nil
+	} else if ownerInterrupted.Load() && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
 		outcome.LocalStopReason = proto.String("OWNER_ACTIVITY")
 	}
 	report := &pb.ReportResultRequest{Attempt: ref, Result: outcome}
@@ -1184,7 +1216,7 @@ func (w *Worker) sendCheckpoint(pending *pendingCheckpoint, req *pb.CommitCheckp
 	}
 }
 
-func (w *Worker) renew(ctx context.Context, ref *pb.AttemptRef, previous time.Duration, deadline *atomic.Int64, manualPause *atomic.Bool) {
+func (w *Worker) renew(ctx context.Context, ref *pb.AttemptRef, previous time.Duration, deadline *atomic.Int64, manualPause, cancelRequested *atomic.Bool) {
 	sequence := uint32(1)
 	next := previous + 10*time.Second
 	for ctx.Err() == nil {
@@ -1209,6 +1241,9 @@ func (w *Worker) renew(ctx context.Context, ref *pb.AttemptRef, previous time.Du
 		if err == nil {
 			if reply.GetPauseRequested() && manualPause != nil {
 				manualPause.Store(true)
+			}
+			if reply.GetCancelRequested() && cancelRequested != nil {
+				cancelRequested.Store(true)
 			}
 			updated := grantDeadline(start, reply.Grant, scheduler.LeaseDuration) - stopMargin
 			if reply.RenewalSequence != sequence || execution.Clock()+cleanupMargin >= old || updated <= execution.Clock()+cleanupMargin {

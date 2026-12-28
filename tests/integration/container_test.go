@@ -397,11 +397,25 @@ func TestContainerUpgradeFromSchema4(t *testing.T) {
 
 	h.stop()
 	h.exec(`
+		DROP INDEX IF EXISTS idx_jobs_approval_id;
+		ALTER TABLE jobs DROP COLUMN IF EXISTS approval_id, DROP COLUMN IF EXISTS project_alias, DROP COLUMN IF EXISTS cancellation_outcome, DROP COLUMN IF EXISTS cancel_reason, DROP COLUMN IF EXISTS cancel_requested_at, DROP COLUMN IF EXISTS cancel_requested;
+		DROP TABLE IF EXISTS approvals;
+		DROP SEQUENCE IF EXISTS approval_ids;
+		ALTER TABLE snapshots DROP COLUMN IF EXISTS project_alias;
+		ALTER TABLE upload_sessions DROP COLUMN IF EXISTS project_alias;
+		ALTER TABLE audit_events DROP COLUMN IF EXISTS project_alias, DROP COLUMN IF EXISTS operation_id, DROP COLUMN IF EXISTS request_id, DROP COLUMN IF EXISTS metadata_json;
+		DROP INDEX IF EXISTS idx_audit_events_owner_time;
+		ALTER TABLE job_controls DROP CONSTRAINT job_controls_operation_check;
+		ALTER TABLE job_controls ADD CONSTRAINT job_controls_operation_check CHECK (operation IN ('PAUSE','RESUME'));
+		ALTER TABLE jobs DROP CONSTRAINT jobs_state_check;
+		ALTER TABLE jobs ADD CONSTRAINT jobs_state_check CHECK (state IN ('QUEUED','LEASED','RUNNING','CHECKPOINTING','PAUSED','SUCCEEDED','FAILED','LOST'));
+		ALTER TABLE attempts DROP CONSTRAINT attempts_state_check;
+		ALTER TABLE attempts ADD CONSTRAINT attempts_state_check CHECK (state IN ('OFFERED','RUNNING','CHECKPOINTING','CHECKPOINTED','DECLINED','EXPIRED','SUCCEEDED','FAILED','LOST'));
 		ALTER TABLE attempts DROP COLUMN profile_revision, DROP COLUMN image_digest;
-		DELETE FROM fabric_schema WHERE version = 5;
+		DELETE FROM fabric_schema WHERE version >= 5;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 5)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 6)
 	equal(t, h.job(cpuID), beforeCPU)
 	equal(t, h.job(invSub.JobID), beforeInv)
 

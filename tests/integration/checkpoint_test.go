@@ -347,8 +347,12 @@ func TestCheckpointUpgradeFromSchema2(t *testing.T) {
 	beforeGPU := h.job(gpuID)
 
 	h.stop()
-	// Revert schema 4 and schema 3 objects to simulate a populated schema-2 database.
+	// Revert schema 6, 5, 4 and schema 3 objects to simulate a populated schema-2 database.
 	h.exec(`
+		DROP INDEX IF EXISTS idx_jobs_approval_id;
+		ALTER TABLE jobs DROP COLUMN IF EXISTS approval_id, DROP COLUMN IF EXISTS project_alias, DROP COLUMN IF EXISTS cancellation_outcome, DROP COLUMN IF EXISTS cancel_reason, DROP COLUMN IF EXISTS cancel_requested_at, DROP COLUMN IF EXISTS cancel_requested;
+		DROP TABLE IF EXISTS approvals;
+		DROP SEQUENCE IF EXISTS approval_ids;
 		ALTER TABLE jobs DROP COLUMN snapshot_id, DROP COLUMN staging_failures, DROP COLUMN failure_detail;
 		DROP TABLE audit_events, artifact_uploads, artifacts, upload_session_blobs, upload_sessions, snapshot_blobs, snapshots, blobs;
 		DROP SEQUENCE artifact_upload_ids, artifact_ids, snapshot_ids, upload_session_ids;
@@ -369,7 +373,7 @@ func TestCheckpointUpgradeFromSchema2(t *testing.T) {
 		DELETE FROM fabric_schema WHERE version >= 3;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 5)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 6)
 	equal(t, h.job(cpuID), beforeCPU)
 	equal(t, h.job(gpuID), beforeGPU)
 	// Submission replay preserves original IDs.

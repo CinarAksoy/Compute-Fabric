@@ -129,8 +129,15 @@ func (s *Store) loadSessionView(ctx context.Context, tx pgx.Tx, sessionID int64,
 }
 
 func (s *Store) BeginUploadSession(ctx context.Context, owner, subject, key string, manifestVersion int, manifestDigest string, files []workspace.FileEntry, prov *workspace.Provenance) (out UploadSessionView, err error) {
+	return s.BeginUploadSessionWithProject(ctx, owner, subject, key, manifestVersion, manifestDigest, files, prov, "", "")
+}
+
+func (s *Store) BeginUploadSessionWithProject(ctx context.Context, owner, subject, key string, manifestVersion int, manifestDigest string, files []workspace.FileEntry, prov *workspace.Provenance, projectAlias, requestID string) (out UploadSessionView, err error) {
 	if s.storage.Volume == nil {
 		return out, ErrStorageUnavailable
+	}
+	if projectAlias != "" && !scheduler.ValidProjectAlias(projectAlias) {
+		return out, scheduler.Invalid()
 	}
 	canonical, computedDigest, totalBytes, err := workspace.ValidateManifest(manifestVersion, files, workspace.Limits{})
 	if err != nil || computedDigest != manifestDigest {
@@ -146,20 +153,27 @@ func (s *Store) BeginUploadSession(ctx context.Context, owner, subject, key stri
 			return out, err
 		}
 	}
+	var paPtr *string
+	if projectAlias != "" {
+		pa := projectAlias
+		paPtr = &pa
+	}
 
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		var sid int64
 		var savedDigest, state string
 		var savedManifest []byte
+		var savedProject *string
 		var snapID *int64
 		var expiresAt time.Time
 		var reusedCount int
 		var reusedBytes int64
-		qerr := tx.QueryRow(ctx, `SELECT id, manifest_digest, manifest_json, state, snapshot_id, expires_at, reused_blob_count, reused_bytes
+		qerr := tx.QueryRow(ctx, `SELECT id, manifest_digest, manifest_json, project_alias, state, snapshot_id, expires_at, reused_blob_count, reused_bytes
 			FROM upload_sessions WHERE owner=$1 AND subject=$2 AND idempotency_key=$3`, owner, subject, key).
-			Scan(&sid, &savedDigest, &savedManifest, &state, &snapID, &expiresAt, &reusedCount, &reusedBytes)
+			Scan(&sid, &savedDigest, &savedManifest, &savedProject, &state, &snapID, &expiresAt, &reusedCount, &reusedBytes)
 		if qerr == nil {
-			if savedDigest != manifestDigest || !bytes.Equal(savedManifest, canonical) {
+			sameProject := (savedProject == nil && paPtr == nil) || (savedProject != nil && paPtr != nil && *savedProject == *paPtr)
+			if savedDigest != manifestDigest || !bytes.Equal(savedManifest, canonical) || !sameProject {
 				return scheduler.Conflict()
 			}
 			if state == "OPEN" && !now.Before(expiresAt) {
@@ -219,16 +233,20 @@ func (s *Store) BeginUploadSession(ctx context.Context, owner, subject, key stri
 		}
 
 		if err := s.checkQuota(ctx, tx, now, owner, subject, neededBytes); err != nil {
-			recordAudit(ctx, tx, now, "caller", owner, subject, "upload.begin", key, "quota_exceeded", "")
+			recordAuditEvent(ctx, tx, now, AuditInput{
+				ActorType: "caller", Owner: owner, Subject: subject,
+				Action: "upload.begin", ResourceID: key, Outcome: "quota_exceeded",
+				ProjectAlias: projectAlias, OperationID: key, RequestID: requestID,
+			})
 			return err
 		}
 
 		expiresAt = now.Add(s.storage.UploadSessionTTL)
 		err := tx.QueryRow(ctx, `INSERT INTO upload_sessions(
-			owner,subject,idempotency_key,manifest_version,manifest_digest,manifest_json,provenance_json,
+			owner,subject,idempotency_key,manifest_version,manifest_digest,manifest_json,provenance_json,project_alias,
 			file_count,total_bytes,reused_blob_count,reused_bytes,reserved_bytes,state,created_at,expires_at
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'OPEN',$13,$14) RETURNING id`,
-			owner, subject, key, manifestVersion, manifestDigest, canonical, provBytes,
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'OPEN',$14,$15) RETURNING id`,
+			owner, subject, key, manifestVersion, manifestDigest, canonical, provBytes, paPtr,
 			len(files), totalBytes, reusedCount, reusedBytes, neededBytes, now, expiresAt,
 		).Scan(&sid)
 		if err != nil {
@@ -246,7 +264,11 @@ func (s *Store) BeginUploadSession(ctx context.Context, owner, subject, key stri
 				return err
 			}
 		}
-		recordAudit(ctx, tx, now, "caller", owner, subject, "upload.begin", ID("U", sid), "ok", "")
+		recordAuditEvent(ctx, tx, now, AuditInput{
+			ActorType: "caller", Owner: owner, Subject: subject,
+			Action: "upload.begin", ResourceID: ID("U", sid), Outcome: "ok",
+			ProjectAlias: projectAlias, OperationID: key, RequestID: requestID,
+		})
 		out, err = s.loadSessionView(ctx, tx, sid, "OPEN", manifestDigest, nil, expiresAt, reusedCount, reusedBytes, false)
 		return err
 	})
@@ -510,12 +532,13 @@ func (s *Store) CommitSnapshot(ctx context.Context, owner, subject string, sessi
 		var manifestVersion, fileCount int
 		var manifestDigest, state string
 		var manifestJSON, provJSON []byte
+		var projectAlias *string
 		var totalBytes int64
 		var snapID *int64
 		var expiresAt time.Time
-		if err := tx.QueryRow(ctx, `SELECT manifest_version, manifest_digest, manifest_json, provenance_json, file_count, total_bytes, state, snapshot_id, expires_at
+		if err := tx.QueryRow(ctx, `SELECT manifest_version, manifest_digest, manifest_json, provenance_json, project_alias, file_count, total_bytes, state, snapshot_id, expires_at
 			FROM upload_sessions WHERE id=$1 AND owner=$2 AND subject=$3`, sessionID, owner, subject).
-			Scan(&manifestVersion, &manifestDigest, &manifestJSON, &provJSON, &fileCount, &totalBytes, &state, &snapID, &expiresAt); err != nil {
+			Scan(&manifestVersion, &manifestDigest, &manifestJSON, &provJSON, &projectAlias, &fileCount, &totalBytes, &state, &snapID, &expiresAt); err != nil {
 			return rowError(err)
 		}
 		if manifestDigest != expectedDigest {
@@ -582,9 +605,9 @@ func (s *Store) CommitSnapshot(ctx context.Context, owner, subject string, sessi
 		snapExpires := now.Add(s.storage.SnapshotTTL)
 		var newSnapID int64
 		if err := tx.QueryRow(ctx, `INSERT INTO snapshots(
-			owner,subject,manifest_version,manifest_digest,manifest_json,provenance_json,file_count,total_bytes,created_at,expires_at
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
-			owner, subject, manifestVersion, manifestDigest, manifestJSON, provJSON, fileCount, totalBytes, now, snapExpires,
+			owner,subject,manifest_version,manifest_digest,manifest_json,provenance_json,project_alias,file_count,total_bytes,created_at,expires_at
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+			owner, subject, manifestVersion, manifestDigest, manifestJSON, provJSON, projectAlias, fileCount, totalBytes, now, snapExpires,
 		).Scan(&newSnapID); err != nil {
 			return err
 		}
@@ -596,7 +619,15 @@ func (s *Store) CommitSnapshot(ctx context.Context, owner, subject string, sessi
 		if _, err := tx.Exec(ctx, "UPDATE upload_sessions SET state='COMMITTED', snapshot_id=$1, reserved_bytes=0 WHERE id=$2", newSnapID, sessionID); err != nil {
 			return err
 		}
-		recordAudit(ctx, tx, now, "caller", owner, subject, "snapshot.commit", ID("S", newSnapID), "ok", manifestDigest)
+		pa := ""
+		if projectAlias != nil {
+			pa = *projectAlias
+		}
+		recordAuditEvent(ctx, tx, now, AuditInput{
+			ActorType: "caller", Owner: owner, Subject: subject,
+			Action: "snapshot.commit", ResourceID: ID("S", newSnapID), Outcome: "ok",
+			Detail: manifestDigest, ProjectAlias: pa,
+		})
 		out = CommitSnapshotView{
 			SnapshotID:     ID("S", newSnapID),
 			ManifestDigest: manifestDigest,
@@ -615,11 +646,12 @@ func (s *Store) GetSnapshot(ctx context.Context, owner, subject string, snapshot
 		var version, fileCount int
 		var digest string
 		var manifestJSON, provJSON []byte
+		var projectAlias *string
 		var totalBytes int64
 		var createdAt, expiresAt time.Time
-		if err := tx.QueryRow(ctx, `SELECT manifest_version, manifest_digest, manifest_json, provenance_json, file_count, total_bytes, created_at, expires_at
+		if err := tx.QueryRow(ctx, `SELECT manifest_version, manifest_digest, manifest_json, provenance_json, project_alias, file_count, total_bytes, created_at, expires_at
 			FROM snapshots WHERE id=$1 AND owner=$2 AND subject=$3`, snapshotID, owner, subject).
-			Scan(&version, &digest, &manifestJSON, &provJSON, &fileCount, &totalBytes, &createdAt, &expiresAt); err != nil {
+			Scan(&version, &digest, &manifestJSON, &provJSON, &projectAlias, &fileCount, &totalBytes, &createdAt, &expiresAt); err != nil {
 			return rowError(err)
 		}
 		var m workspace.Manifest
@@ -639,6 +671,9 @@ func (s *Store) GetSnapshot(ctx context.Context, owner, subject string, snapshot
 		}
 		if len(provJSON) > 0 {
 			out["provenance"] = json.RawMessage(provJSON)
+		}
+		if projectAlias != nil {
+			out["project_alias"] = *projectAlias
 		}
 		return nil
 	})
@@ -1393,6 +1428,11 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 			}
 			blobsToRemove = append(blobsToRemove, c.key)
 			stats.DeletedBlobs++
+		}
+
+		if s.storage.AuditRetention > 0 {
+			cutoff := now.Add(-s.storage.AuditRetention)
+			_, _ = tx.Exec(ctx, "DELETE FROM audit_events WHERE occurred_at < $1", cutoff)
 		}
 
 		if reconcileDisk {

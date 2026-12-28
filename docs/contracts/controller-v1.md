@@ -772,3 +772,57 @@ result {
   }
 }
 ```
+
+## 12. Step 9 additive delegated permissions, explicit cancellation, human approval, and audit contract
+
+Step 9 extends the HTTP API (`1.5.0`) and Worker protocol additively while preserving all Step 1–8 canonical `JobSpec` fingerprints, snapshots, artifacts, and static caller behavior:
+
+- **Delegated identity & project authorization:** Callers configured with `"type": "delegated"` carry an explicit `delegation` block (`allowed_projects`, `preapproved_profiles`, `requestable_profiles`, `prohibited_profiles`, and resource ceilings). Empty `preapproved_profiles` grants zero profiles. Delegated callers cannot hold `approvals:decide` or `audit:read`. Every upload session and snapshot carries `project_alias`, verified independently by the Controller at upload, approval request, approval decision, and job submission time.
+- **Explicit idempotent cancellation (`POST /v1/jobs/{id}/cancel`):** Requires `jobs:control`. Queued, paused, and offered jobs transition atomically to `CANCELLED` (`CANCELLED_BEFORE_LAUNCH`), preventing new launch grants (`AcceptAttempt` returns `FAILED_PRECONDITION`). Running jobs set `cancel_requested = true` while preserving the live Worker slot reservation until either the Worker reports `RESULT_OUTCOME_CANCELLED` (`TERMINATION_CONFIRMED`) or the lease expires (`WORKER_UNREACHABLE`, attempt `LOST`, job `CANCELLED`). Cancelled jobs are never retried automatically. Delegated project-scoped jobs require `ClaimWorkRequest.cancel_version = 1`.
+- **Human approvals (`POST /v1/approvals`, `GET /v1/approvals`, `GET /v1/approvals/{id}`, `POST /v1/approvals/{id}/decision`, `POST /v1/approvals/{id}/revoke`):** Agents with `approvals:request` request single-use grants bound to `(owner, requester_subject, project_alias, snapshot_id, manifest_digest, profile_*, limits, submission_key, spec_fingerprint, expires_at)`. Human owners with `approvals:decide` approve, deny, or revoke out of band; self-approval is rejected. Submission via `POST /v1/jobs` with `X-Fabric-Approval-Id` consumes the `APPROVED` grant atomically with `INSERT INTO jobs`; identical replays return the existing job, and concurrent or modified submissions cannot create a second job.
+- **Audit query (`GET /v1/audit-events`):** Requires non-delegated owner scope `audit:read`. Returns bounded owner-scoped events without raw credentials, source files, or unrestricted logs.
+
+```textproto ClaimWorkRequest
+workspace_version: 1
+container_version: 1
+cancel_version: 1
+```
+
+```textproto ClaimWorkResponse
+offer {
+  attempt { job_id: "J6" attempt_id: "A6" fencing_token: 1 }
+  job {
+    command_id: "go-test"
+    workspace_id: "demo"
+    requirements { logical_cpu_cores: 2 memory_mib: 1024 os: OPERATING_SYSTEM_ANY architecture: ARCHITECTURE_ANY }
+    timeout_seconds: 90
+    retry_policy { max_execution_attempts: 1 retry_on_failure: false retry_on_loss: false }
+    snapshot { snapshot_id: "S1" manifest_digest: "4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7" }
+    execution_profile { profile_id: "go-test" version: 1 revision: "c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d" target_os: OPERATING_SYSTEM_LINUX target_arch: ARCHITECTURE_AMD64 }
+  }
+  offer { expires_at { seconds: 1798452010 } remaining_ms: 10000 }
+  selected_image_digest: "sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191"
+}
+```
+
+```textproto HeartbeatResponse
+recorded_at { seconds: 1798452015 }
+next_heartbeat_ms: 5000
+cancel_requested_attempt { job_id: "J6" attempt_id: "A6" fencing_token: 1 }
+```
+
+```textproto RenewLeaseResponse
+grant { expires_at { seconds: 1798452032 } remaining_ms: 17000 }
+renewal_sequence: 1
+replayed: false
+cancel_requested: true
+```
+
+```textproto ReportResultRequest
+attempt { job_id: "J6" attempt_id: "A6" fencing_token: 1 }
+result {
+  outcome: RESULT_OUTCOME_CANCELLED
+  stdout { data: "" truncated: false }
+  stderr { data: "" truncated: false }
+}
+```

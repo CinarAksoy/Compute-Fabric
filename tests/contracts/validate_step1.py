@@ -268,6 +268,26 @@ def validate_shared_examples(document, pool, examples):
         raise ValueError("Worked HTTP and protobuf go-test container examples disagree")
     print("Container profile capability, version, target, revision, image digest, and test report examples agree")
 
+    cancel_job = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["goTestCancelled"]["value"]
+    cancel_claim = next(r for r in examples["ClaimWorkRequest"] if r.cancel_version == 1)
+    cancel_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.attempt.job_id == "J6")
+    cancel_hb = next(r for r in examples["HeartbeatResponse"] if r.HasField("cancel_requested_attempt"))
+    cancel_renew = next(r for r in examples["RenewLeaseResponse"] if r.cancel_requested)
+    cancel_report = next(r for r in examples["ReportResultRequest"] if r.attempt == cancel_offer.attempt)
+    if not (
+        cancel_claim.cancel_version == 1
+        and cancel_offer.attempt == cancel_hb.cancel_requested_attempt == cancel_report.attempt
+        and cancel_renew.cancel_requested
+        and cancel_job["job_id"] == cancel_offer.attempt.job_id
+        and cancel_job["state"] == "CANCELLED"
+        and cancel_job["cancellation_outcome"] == "TERMINATION_CONFIRMED"
+        and cancel_job["latest_attempt"]["state"] == "CANCELLED"
+        and cancel_job["latest_attempt"]["result"]["outcome"] == "CANCELLED"
+        and cancel_report.result.outcome == outcome_enum.values_by_name["RESULT_OUTCOME_CANCELLED"].number
+    ):
+        raise ValueError("Worked HTTP and protobuf Step 9 cancellation examples disagree")
+    print("Delegated cancellation, approval, and audit examples agree")
+
 
 def validate_enrollment_example(document):
     enrollment = document["paths"]["/v1/enrollments"]["post"]
