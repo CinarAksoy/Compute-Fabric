@@ -9,26 +9,33 @@ The first demo starts on a laptop. A job travels through the Oracle controller t
 | 0 · Validation | Check Oracle and home PC connectivity, architecture, GPU access, and competing tools. Interview 10–20 potential users | Record the actual test topology, setup experience, and user needs |
 | 1 · Core, month 1 | Linux controller, Windows/Linux worker prototypes, enrollment, mTLS, CLI, durable queue, logs, heartbeat, basic authorization | Complete a real job across two devices |
 | 2 · Intelligent compute, month 2 | Idle detection, GPU/RAM filtering, preemption, cooperative checkpoint SDK, resume | Show that returning to the PC releases resources |
-| 3 · Execution, month 3 | Workspace sync, artifacts, trusted container runtime, policies, Python SDK, recovery | Document crash-test results and isolation boundaries |
+| 3 · Execution, month 3 | Workspace sync, artifacts, trusted container runtime, policies, recovery | Run the failed-test and corrected-rerun workflow and document isolation boundaries |
 | 4 · Agents and services, month 4 | MCP, agent identity, basic approvals, registry and health checks, agent state and monitoring | An agent on Oracle uses the home GPU for a job |
 | 5 · Beta, months 5–6 | Dashboard, tray, installer, documentation, benchmarks, fixes, macOS prototype, external tests | Measure setup success, repeat use, and concrete benefits |
-| 6 · Later releases | Advanced checkpointing and migration, stronger isolation, replay and evaluation, TypeScript SDK, mobile, managed controller, Teams | Validate prerequisites as each capability enters scope |
+| 6 · Later releases | Advanced checkpointing and migration, stronger isolation, replay and evaluation, Python and TypeScript SDKs, mobile, managed controller, Teams | Validate prerequisites as each capability enters scope |
 
 Month estimates assume a single developer and are provisional.
 
-## First engineering tasks
+## Implementation sequence
 
-Follow the [Controller Step 1 implementation plan](plans/controller-step-1.md) for the first two tasks, including the HTTP and Worker contracts and their review criteria.
+The [Controller Step 1 plan](plans/controller-step-1.md) covers the HTTP and Worker contracts and their review criteria.
 
-Use the [Controller Step 2 implementation plan](plans/controller-step-2.md) to build and verify the local Controller core before the Oracle deployment in task 3.
+The [Controller Step 2 plan](plans/controller-step-2.md) covers the local Controller core and PostgreSQL verification.
 
 The [Step 3 Worker and CLI plan](plans/controller-step-3.md) records the local CPU workflow. [Step 4](plans/controller-step-4.md) covers Oracle deployment and remote failure tests. [Step 5](plans/controller-step-5.md) begins intelligent compute with owner activity, GPU placement, and measured resource release. [Step 6](plans/controller-step-6.md) adds cooperative checkpoint and resume with a 10,000-record CPU batch.
 
-1. Review [ADR-001](adr/0001-controller-and-worker-boundaries.md) for controller, worker, transport, and deployment boundaries.
-2. Review [ADR-002](adr/0002-job-attempt-and-lease-protocol.md) for the job state machine, lease and fencing semantics, retry rules, and checkpoint protocol. Specify the versioned API and worker protocol before building the scheduler.
-3. Stand up the controller skeleton on Oracle. Enroll the home worker securely and observe its heartbeat.
-4. Run a CPU job from the CLI and verify logs and results. Discover GPU capability, then run a compatible remote GPU job.
-5. Build an idle-aware batch demo that checkpoints and resumes. Automate owner-return and disconnection scenarios. Exercise eligible job rescheduling on a Linux CPU worker.
+### Coding-agent workflow
+
+The owner asks a coding agent to run tests and explain failures. The agent selects authorized project files, submits an approved workload, and retrieves structured results. The CLI supports diagnostics and manual recovery.
+
+| Step | Deliverable | Acceptance |
+| --- | --- | --- |
+| [7 · Workspaces and artifacts](plans/controller-step-7.md) | Immutable snapshots and scoped, resumable file transfer | A programmatic client verifies a remote inventory after the Worker disconnects |
+| [8 · Isolated execution](plans/controller-step-8.md) | An owner-approved container profile for project tests | A client identifies a failing Go test from a report, submits a corrected snapshot, and verifies the passing run |
+| 9 · MCP and agent permissions | Agent identity, scoped tools, and approval requests | An agent can use the same operations within its delegated permissions |
+| 10 · Coding-agent integration | Real Claude Code and Codex workflows | The owner requests a test run in conversation and receives the result and evidence |
+
+Steps 7–8 use a programmatic test client before MCP integration. The working sequence prioritizes the agent workflow ahead of standalone SDKs. Keep the Step 5–6 physical GPU, input, and sleep/resume trials visible in their verification records.
 
 Track OS and GPU capabilities by platform, beginning with Windows RTX and Linux. Validate outbound connectivity, sleep and recovery behavior, and controller backup. Consider Wake-on-LAN only on compatible networks and hardware. Keep unverified platform assumptions visible in test results.
 

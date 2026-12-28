@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: Compute Fabric Controller API
-  version: 1.2.0
+  version: 1.3.0
   description: |
-    CPU, opt-in GPU, and cooperative checkpointing v1 job contract. All requests use HTTPS. See
-    ../../docs/contracts/controller-v1.md for transaction, normalization,
-    enrollment recovery, checkpointing, and Worker protocol rules.
+    CPU, opt-in GPU, cooperative checkpointing, and workspace snapshot/artifact
+    v1 job contract. All requests use HTTPS. See ../../docs/contracts/controller-v1.md
+    for transaction, normalization, enrollment recovery, checkpointing, workspace
+    snapshot, artifact, and Worker protocol rules.
 servers:
   - url: https://fabric.example.net
 paths:
@@ -92,6 +93,28 @@ paths:
                             version: 1
                             format_version: 1
                             runtime_version: 1
+                inventory:
+                  value:
+                    devices:
+                      - device_id: W1
+                        display_name: home-worker
+                        registration_status: ACTIVE
+                        availability: READY
+                        last_heartbeat_at: '2026-12-28T10:00:00Z'
+                        fresh: true
+                        slot_reserved: false
+                        capabilities:
+                          os: WINDOWS
+                          architecture: AMD64
+                          logical_cpu_cores: 4
+                          memory_mib: 4096
+                          supported_commands:
+                            - {command_id: sum, workspace_id: demo}
+                            - {command_id: inventory, workspace_id: demo}
+                          workspace:
+                            version: 1
+                            max_snapshot_bytes: 67108864
+                            max_artifact_bytes: 16777216
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -150,6 +173,16 @@ paths:
                   requirements: {logical_cpu_cores: 1, memory_mib: 64}
                   timeout_seconds: 300
                   checkpoint_policy: {version: 1, format_version: 1, runtime_version: 1}
+              inventory:
+                value:
+                  command_id: inventory
+                  arguments: []
+                  workspace_id: demo
+                  requirements: {logical_cpu_cores: 1, memory_mib: 64}
+                  timeout_seconds: 60
+                  snapshot:
+                    snapshot_id: S1
+                    manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
       responses:
         '201':
           description: Newly committed job
@@ -306,6 +339,38 @@ paths:
                       state: CHECKPOINTED
                       lease_expires_at: '2026-12-28T10:00:32Z'
                       committed_checkpoint_id: C1
+                inventoryCompleted:
+                  value:
+                    job_id: J4
+                    state: SUCCEEDED
+                    spec:
+                      command_id: inventory
+                      arguments: []
+                      workspace_id: demo
+                      requirements: {logical_cpu_cores: 1, memory_mib: 64, os: ANY, architecture: ANY}
+                      timeout_seconds: 60
+                      retry_policy: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+                      snapshot:
+                        snapshot_id: S1
+                        manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                    execution_attempts_used: 1
+                    latest_attempt:
+                      attempt_id: A4
+                      worker_id: W1
+                      fencing_token: '1'
+                      state: SUCCEEDED
+                      lease_expires_at: '2026-12-28T10:00:32Z'
+                      result:
+                        outcome: EXITED
+                        exit_code: 0
+                        stdout: {data: eyJmaWxlX2NvdW50IjoxLCJ0b3RhbF9ieXRlcyI6MTN9Cg==, truncated: false}
+                        stderr: {data: '', truncated: false}
+                        artifacts:
+                          - artifact_id: R1
+                            name: inventory.json
+                            media_type: application/json
+                            size: 358
+                            sha256: 97a25f21301795e6fa42dcf173b1afa418ad572c984843a99e0babba0ca8da38
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -426,6 +491,431 @@ paths:
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMedia'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/workspace-uploads:
+    post:
+      operationId: beginWorkspaceUpload
+      summary: Begin or resume a scoped workspace snapshot upload session
+      description: Requires workspaces:write. Idempotent per (owner, subject, Idempotency-Key). Deduplication is strictly scoped to (owner, subject).
+      security:
+        - callerBearer: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._~-]+$'
+          example: upload-01
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BeginWorkspaceUploadRequest'}
+            example:
+              manifest_version: 1
+              manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+              files:
+                - {path: main.go, size: 13, sha256: df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47}
+              provenance: {git_revision: 0123456789abcdef0123456789abcdef01234567, dirty: true}
+      responses:
+        '201':
+          description: Upload session opened
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UploadSessionResponse'}
+              example:
+                session_id: U1
+                state: OPEN
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                replayed: false
+                expires_at: '2026-12-28T11:00:00Z'
+                missing_blobs:
+                  - {sha256: df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47, size: 13, confirmed_offset: 0}
+                reused_blob_count: 0
+                reused_bytes: 0
+                chunk_size_bytes: 262144
+        '200':
+          description: Existing upload session replayed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UploadSessionResponse'}
+              example:
+                session_id: U1
+                state: OPEN
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                replayed: true
+                expires_at: '2026-12-28T11:00:00Z'
+                missing_blobs:
+                  - {sha256: df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47, size: 13, confirmed_offset: 0}
+                reused_blob_count: 0
+                reused_bytes: 0
+                chunk_size_bytes: 262144
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: Idempotency key conflict
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: IDEMPOTENCY_CONFLICT, message: Upload key is already in use.}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '507': {$ref: '#/components/responses/QuotaExceeded'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/workspace-uploads/{id}:
+    get:
+      operationId: getWorkspaceUpload
+      summary: Inspect an upload session and confirmed blob offsets
+      description: Requires workspaces:write. Scoped to owning (owner, subject).
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/UploadSessionID'}
+          example: U1
+      responses:
+        '200':
+          description: Current upload session status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UploadSessionResponse'}
+              example:
+                session_id: U1
+                state: OPEN
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                replayed: false
+                expires_at: '2026-12-28T11:00:00Z'
+                missing_blobs:
+                  - {sha256: df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47, size: 13, confirmed_offset: 7}
+                reused_blob_count: 0
+                reused_bytes: 0
+                chunk_size_bytes: 262144
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    delete:
+      operationId: cancelWorkspaceUpload
+      summary: Cancel an open workspace upload session and release quota
+      description: Requires workspaces:write. Independent of job cancellation.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/UploadSessionID'}
+          example: U1
+      responses:
+        '200':
+          description: Upload session cancelled
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CancelUploadResponse'}
+              example: {session_id: U1, state: CANCELLED}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Session already committed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: STATE_CONFLICT, message: Committed upload session cannot be cancelled.}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/workspace-uploads/{id}/blobs/{digest}:
+    patch:
+      operationId: uploadWorkspaceBlobChunk
+      summary: Upload a bounded binary chunk for a missing blob at an explicit offset
+      description: Requires workspaces:write. Supports resumable uploads and idempotent overlapping chunks; rejects conflicting bytes or gaps.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/UploadSessionID'}
+          example: U1
+        - name: digest
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/SHA256Hex'}
+          example: df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47
+        - name: Upload-Offset
+          in: header
+          required: true
+          schema: {type: integer, minimum: 0}
+          example: 0
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Chunk accepted and verified offset updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlobChunkResponse'}
+              example:
+                session_id: U1
+                sha256: df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47
+                confirmed_offset: 13
+                size: 13
+                complete: true
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Offset gap or conflicting overlapping bytes
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: OFFSET_CONFLICT, message: Upload offset does not match or overlaps with different bytes.}
+        '410': {$ref: '#/components/responses/Expired'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '422': {$ref: '#/components/responses/IntegrityError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/workspace-uploads/{id}/commit:
+    post:
+      operationId: commitWorkspaceUpload
+      summary: Commit an immutable workspace snapshot after all blobs are verified
+      description: Requires workspaces:write. Idempotent for matching manifest_digest.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/UploadSessionID'}
+          example: U1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CommitSnapshotRequest'}
+            example:
+              manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+      responses:
+        '201':
+          description: Immutable snapshot committed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CommitSnapshotResponse'}
+              example:
+                snapshot_id: S1
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                file_count: 1
+                total_bytes: 13
+                expires_at: '2026-12-29T10:00:00Z'
+                replayed: false
+        '200':
+          description: Previously committed snapshot replayed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CommitSnapshotResponse'}
+              example:
+                snapshot_id: S1
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                file_count: 1
+                total_bytes: 13
+                expires_at: '2026-12-29T10:00:00Z'
+                replayed: true
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Missing blobs or conflicting manifest digest
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: STATE_CONFLICT, message: Upload session is incomplete.}
+        '410': {$ref: '#/components/responses/Expired'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMedia'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/snapshots/{id}:
+    get:
+      operationId: getSnapshot
+      summary: Inspect metadata for a committed workspace snapshot
+      description: Requires workspaces:read. Scoped to owning (owner, subject).
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/SnapshotID'}
+          example: S1
+      responses:
+        '200':
+          description: Snapshot metadata and canonical manifest entries
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Snapshot'}
+              example:
+                snapshot_id: S1
+                manifest_version: 1
+                manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                file_count: 1
+                total_bytes: 13
+                files:
+                  - {path: main.go, size: 13, sha256: df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47}
+                provenance: {git_revision: 0123456789abcdef0123456789abcdef01234567, dirty: true}
+                created_at: '2026-12-28T10:00:00Z'
+                expires_at: '2026-12-29T10:00:00Z'
+                expired: false
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/jobs/{id}/artifacts:
+    get:
+      operationId: listJobArtifacts
+      summary: List committed artifacts for a job attempt
+      description: Requires artifacts:read. Defaults to latest attempt; specify attempt_id explicitly for historical attempts.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/JobID'}
+          example: J4
+        - name: attempt_id
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/AttemptID'}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - name: cursor
+          in: query
+          required: false
+          schema: {type: string, maxLength: 64}
+      responses:
+        '200':
+          description: Paginated list of committed artifacts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArtifactList'}
+              example:
+                job_id: J4
+                attempt_id: A4
+                artifacts:
+                  - artifact_id: R1
+                    job_id: J4
+                    attempt_id: A4
+                    name: inventory.json
+                    media_type: application/json
+                    size: 358
+                    sha256: 97a25f21301795e6fa42dcf173b1afa418ad572c984843a99e0babba0ca8da38
+                    created_at: '2026-12-28T10:00:05Z'
+                    expires_at: '2026-12-29T10:00:05Z'
+                    expired: false
+                next_cursor: ''
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/jobs/{id}/artifacts/{artifact_id}:
+    get:
+      operationId: getJobArtifact
+      summary: Inspect metadata for one committed job artifact
+      description: Requires artifacts:read. Shows expiry state explicitly.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/JobID'}
+          example: J4
+        - name: artifact_id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ArtifactID'}
+          example: R1
+      responses:
+        '200':
+          description: Artifact metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Artifact'}
+              example:
+                artifact_id: R1
+                job_id: J4
+                attempt_id: A4
+                name: inventory.json
+                media_type: application/json
+                size: 358
+                sha256: 97a25f21301795e6fa42dcf173b1afa418ad572c984843a99e0babba0ca8da38
+                created_at: '2026-12-28T10:00:05Z'
+                expires_at: '2026-12-29T10:00:05Z'
+                expired: false
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/jobs/{id}/artifacts/{artifact_id}/content:
+    get:
+      operationId: downloadJobArtifact
+      summary: Stream verified artifact bytes with HTTP Range support
+      description: Requires artifacts:read. Supports Range header for resumable retrieval. Returns 410 if expired.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/JobID'}
+          example: J4
+        - name: artifact_id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ArtifactID'}
+          example: R1
+        - name: Range
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Full artifact stream
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '206':
+          description: Requested byte range
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '410': {$ref: '#/components/responses/Expired'}
+        '416':
+          description: Invalid or out-of-bounds byte range
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {code: RANGE_NOT_SATISFIABLE, message: Requested byte range is outside artifact bounds.}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /v1/enrollments:
     post:
       operationId: enrollWorker
@@ -508,6 +998,15 @@ components:
     CheckpointID:
       type: string
       pattern: '^C[1-9][0-9]{0,17}$'
+    UploadSessionID:
+      type: string
+      pattern: '^U[1-9][0-9]{0,17}$'
+    SnapshotID:
+      type: string
+      pattern: '^S[1-9][0-9]{0,17}$'
+    ArtifactID:
+      type: string
+      pattern: '^R[1-9][0-9]{0,17}$'
     SHA256Hex:
       type: string
       pattern: '^[0-9a-f]{64}$'
@@ -532,8 +1031,161 @@ components:
       additionalProperties: false
       required: [command_id, workspace_id]
       properties:
-        command_id: {type: string, enum: [sum, gpu_demo, batch]}
+        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory]}
         workspace_id: {type: string, const: demo}
+    WorkspaceCapabilities:
+      type: object
+      additionalProperties: false
+      required: [version, max_snapshot_bytes, max_artifact_bytes]
+      properties:
+        version: {type: integer, const: 1}
+        max_snapshot_bytes: {type: integer, minimum: 1, maximum: 1073741824}
+        max_artifact_bytes: {type: integer, minimum: 1, maximum: 268435456}
+    SnapshotRef:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id, manifest_digest]
+      properties:
+        snapshot_id: {$ref: '#/components/schemas/SnapshotID'}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+    SnapshotFileEntry:
+      type: object
+      additionalProperties: false
+      required: [path, size, sha256]
+      properties:
+        path: {type: string, minLength: 1, maxLength: 240}
+        size: {type: integer, minimum: 0, maximum: 16777216}
+        sha256: {$ref: '#/components/schemas/SHA256Hex'}
+    SnapshotProvenance:
+      type: object
+      additionalProperties: false
+      properties:
+        git_revision: {type: string, pattern: '^[0-9a-f]{40}$'}
+        dirty: {type: boolean}
+    BeginWorkspaceUploadRequest:
+      type: object
+      additionalProperties: false
+      required: [manifest_version, manifest_digest, files]
+      properties:
+        manifest_version: {type: integer, const: 1}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        files:
+          type: array
+          maxItems: 2000
+          items: {$ref: '#/components/schemas/SnapshotFileEntry'}
+        provenance: {$ref: '#/components/schemas/SnapshotProvenance'}
+    MissingBlob:
+      type: object
+      additionalProperties: false
+      required: [sha256, size, confirmed_offset]
+      properties:
+        sha256: {$ref: '#/components/schemas/SHA256Hex'}
+        size: {type: integer, minimum: 0, maximum: 16777216}
+        confirmed_offset: {type: integer, minimum: 0, maximum: 16777216}
+    UploadSessionResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id, state, manifest_digest, replayed, expires_at, missing_blobs, reused_blob_count, reused_bytes, chunk_size_bytes]
+      properties:
+        session_id: {$ref: '#/components/schemas/UploadSessionID'}
+        state: {type: string, enum: [OPEN, COMMITTED, CANCELLED, EXPIRED]}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        snapshot_id: {$ref: '#/components/schemas/SnapshotID'}
+        replayed: {type: boolean}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+        missing_blobs:
+          type: array
+          items: {$ref: '#/components/schemas/MissingBlob'}
+        reused_blob_count: {type: integer, minimum: 0}
+        reused_bytes: {type: integer, minimum: 0}
+        chunk_size_bytes: {type: integer, minimum: 1}
+    CancelUploadResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id, state]
+      properties:
+        session_id: {$ref: '#/components/schemas/UploadSessionID'}
+        state: {type: string, const: CANCELLED}
+    BlobChunkResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id, sha256, confirmed_offset, size, complete]
+      properties:
+        session_id: {$ref: '#/components/schemas/UploadSessionID'}
+        sha256: {$ref: '#/components/schemas/SHA256Hex'}
+        confirmed_offset: {type: integer, minimum: 0}
+        size: {type: integer, minimum: 0}
+        complete: {type: boolean}
+    CommitSnapshotRequest:
+      type: object
+      additionalProperties: false
+      required: [manifest_digest]
+      properties:
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+    CommitSnapshotResponse:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id, manifest_digest, file_count, total_bytes, expires_at, replayed]
+      properties:
+        snapshot_id: {$ref: '#/components/schemas/SnapshotID'}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        file_count: {type: integer, minimum: 0}
+        total_bytes: {type: integer, minimum: 0}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+        replayed: {type: boolean}
+    Snapshot:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id, manifest_version, manifest_digest, file_count, total_bytes, files, created_at, expires_at, expired]
+      properties:
+        snapshot_id: {$ref: '#/components/schemas/SnapshotID'}
+        manifest_version: {type: integer, const: 1}
+        manifest_digest: {$ref: '#/components/schemas/SHA256Hex'}
+        file_count: {type: integer, minimum: 0}
+        total_bytes: {type: integer, minimum: 0}
+        files:
+          type: array
+          items: {$ref: '#/components/schemas/SnapshotFileEntry'}
+        provenance: {$ref: '#/components/schemas/SnapshotProvenance'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+        expired: {type: boolean}
+    ArtifactRef:
+      type: object
+      additionalProperties: false
+      required: [artifact_id, name, media_type, size, sha256]
+      properties:
+        artifact_id: {$ref: '#/components/schemas/ArtifactID'}
+        name: {type: string, minLength: 1, maxLength: 128}
+        media_type: {type: string, minLength: 1, maxLength: 128}
+        size: {type: integer, minimum: 0}
+        sha256: {$ref: '#/components/schemas/SHA256Hex'}
+    Artifact:
+      type: object
+      additionalProperties: false
+      required: [artifact_id, job_id, attempt_id, name, media_type, size, sha256, created_at, expires_at, expired]
+      properties:
+        artifact_id: {$ref: '#/components/schemas/ArtifactID'}
+        job_id: {$ref: '#/components/schemas/JobID'}
+        attempt_id: {$ref: '#/components/schemas/AttemptID'}
+        name: {type: string, minLength: 1, maxLength: 128}
+        media_type: {type: string, minLength: 1, maxLength: 128}
+        size: {type: integer, minimum: 0}
+        sha256: {$ref: '#/components/schemas/SHA256Hex'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+        expired: {type: boolean}
+    ArtifactList:
+      type: object
+      additionalProperties: false
+      required: [job_id, attempt_id, artifacts, next_cursor]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobID'}
+        attempt_id: {$ref: '#/components/schemas/AttemptID'}
+        artifacts:
+          type: array
+          items: {$ref: '#/components/schemas/Artifact'}
+        next_cursor: {type: string, maxLength: 64}
     CheckpointCapabilities:
       type: object
       additionalProperties: false
@@ -577,11 +1229,12 @@ components:
         memory_mib: {type: integer, minimum: 0, maximum: 1048576}
         supported_commands:
           type: array
-          maxItems: 3
+          maxItems: 4
           uniqueItems: true
           items: {$ref: '#/components/schemas/CommandWorkspace'}
         gpu: {$ref: '#/components/schemas/GpuCapabilities'}
         checkpoint: {$ref: '#/components/schemas/CheckpointCapabilities'}
+        workspace: {$ref: '#/components/schemas/WorkspaceCapabilities'}
     GpuID:
       type: string
       pattern: '^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -666,11 +1319,11 @@ components:
       additionalProperties: false
       required: [command_id, arguments, workspace_id, requirements, timeout_seconds]
       properties:
-        command_id: {type: string, enum: [sum, gpu_demo, batch]}
+        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory]}
         arguments:
-          description: Sum endpoints (2 ints 1..1000000); GPU demo count (1..1000000) and rounds (1..1000); batch record count (1 int 1..1000000). Canonical decimal strings.
+          description: Sum endpoints (2 ints 1..1000000); GPU demo count (1..1000000) and rounds (1..1000); batch record count (1 int 1..1000000); inventory empty. Canonical decimal strings.
           type: array
-          minItems: 1
+          minItems: 0
           maxItems: 2
           items: {type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$'}
         workspace_id: {type: string, const: demo}
@@ -680,11 +1333,12 @@ components:
           $ref: '#/components/schemas/RetryPolicy'
           default: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
         checkpoint_policy: {$ref: '#/components/schemas/CheckpointPolicy'}
+        snapshot: {$ref: '#/components/schemas/SnapshotRef'}
       allOf:
         - if:
             properties: {command_id: {const: gpu_demo}}
           then:
-            not: {required: [checkpoint_policy]}
+            not: {anyOf: [{required: [checkpoint_policy]}, {required: [snapshot]}]}
             properties:
               requirements: {required: [gpu]}
               arguments:
@@ -697,6 +1351,7 @@ components:
             properties: {command_id: {const: batch}}
           then:
             required: [checkpoint_policy]
+            not: {required: [snapshot]}
             properties:
               requirements: {not: {required: [gpu]}}
               arguments:
@@ -705,12 +1360,22 @@ components:
         - if:
             properties: {command_id: {const: sum}}
           then:
-            not: {required: [checkpoint_policy]}
+            not: {anyOf: [{required: [checkpoint_policy]}, {required: [snapshot]}]}
             properties:
               requirements: {not: {required: [gpu]}}
               arguments:
                 minItems: 2
                 maxItems: 2
+        - if:
+            properties: {command_id: {const: inventory}}
+          then:
+            required: [snapshot]
+            not: {required: [checkpoint_policy]}
+            properties:
+              requirements: {not: {required: [gpu]}}
+              arguments:
+                minItems: 0
+                maxItems: 0
     JobSpec:
       allOf:
         - {$ref: '#/components/schemas/SubmitJob'}
@@ -766,7 +1431,7 @@ components:
       enum: [OFFERED, RUNNING, CHECKPOINTING, CHECKPOINTED, DECLINED, EXPIRED, SUCCEEDED, FAILED, LOST]
     DeclineReason:
       type: string
-      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER, CHECKPOINT_UNAVAILABLE]
+      enum: [LOCAL_POLICY, RESOURCES_UNAVAILABLE, COMMAND_UNAVAILABLE, GRANT_TOO_LATE, OTHER, CHECKPOINT_UNAVAILABLE, STAGING_FAILED]
     CapturedOutput:
       type: object
       additionalProperties: false
@@ -786,18 +1451,23 @@ components:
       additionalProperties: false
       required: [outcome, stdout, stderr]
       properties:
-        outcome: {type: string, enum: [EXITED, START_FAILED, TIMED_OUT, LOCAL_STOP]}
+        outcome: {type: string, enum: [EXITED, START_FAILED, TIMED_OUT, LOCAL_STOP, TRANSFER_FAILED]}
         exit_code: {type: integer, minimum: -2147483648, maximum: 2147483647}
         local_stop_reason: {type: string, const: OWNER_ACTIVITY}
         stdout: {$ref: '#/components/schemas/CapturedOutput'}
         stderr: {$ref: '#/components/schemas/CapturedOutput'}
+        artifacts:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/ArtifactRef'}
+        failure_detail: {type: string, minLength: 1, maxLength: 256}
       allOf:
         - if:
             properties: {outcome: {const: EXITED}}
           then:
             required: [exit_code]
         - if:
-            properties: {outcome: {const: START_FAILED}}
+            properties: {outcome: {enum: [START_FAILED, TRANSFER_FAILED]}}
           then:
             not: {required: [exit_code]}
         - if:
@@ -846,6 +1516,7 @@ components:
         pause_pending: {type: boolean}
         resume_eligible: {type: boolean}
         unavailable_reason: {type: string, minLength: 1, maxLength: 128}
+        failure_detail: {type: string, minLength: 1, maxLength: 256}
         current_checkpoint: {$ref: '#/components/schemas/CheckpointRef'}
         latest_attempt:
           oneOf:
@@ -887,9 +1558,36 @@ components:
       properties:
         code:
           type: string
-          enum: [INVALID_ARGUMENT, UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, IDEMPOTENCY_CONFLICT, STATE_CONFLICT, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, UNAVAILABLE]
+          enum: [INVALID_ARGUMENT, UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, IDEMPOTENCY_CONFLICT, STATE_CONFLICT, OFFSET_CONFLICT, EXPIRED, INTEGRITY_ERROR, QUOTA_EXCEEDED, RANGE_NOT_SATISFIABLE, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, UNAVAILABLE]
         message: {type: string, minLength: 1, maxLength: 256}
+        request_id: {type: string, minLength: 1, maxLength: 64}
+        retryable: {type: boolean}
+        retry_after_seconds: {type: integer, minimum: 1, maximum: 3600}
   responses:
+    NotFound:
+      description: Unknown or inaccessible resource
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: NOT_FOUND, message: Resource not found.}
+    Expired:
+      description: Upload session, snapshot, or artifact has expired
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: EXPIRED, message: Resource has expired.}
+    IntegrityError:
+      description: Content size or SHA-256 digest verification failed
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: INTEGRITY_ERROR, message: Uploaded content failed integrity verification.}
+    QuotaExceeded:
+      description: Subject or Controller storage quota exceeded
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: QUOTA_EXCEEDED, message: Storage quota exceeded.}
     InvalidRequest:
       description: Malformed or invalid request, including unsupported command or arguments
       content:

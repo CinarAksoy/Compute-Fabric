@@ -71,3 +71,18 @@ func (w Worker) BeginCheckpoint(ctx context.Context, r *pb.BeginCheckpointReques
 func (w Worker) CommitCheckpoint(ctx context.Context, r *pb.CommitCheckpointRequest) (*pb.CommitCheckpointResponse, error) {
 	return w.Store.CommitCheckpoint(ctx, worker(ctx), r)
 }
+func (w Worker) GetSnapshotManifest(ctx context.Context, r *pb.GetSnapshotManifestRequest) (*pb.GetSnapshotManifestResponse, error) {
+	return w.Store.GetSnapshotManifest(ctx, worker(ctx), r)
+}
+func (w Worker) ReadSnapshotBlobChunk(ctx context.Context, r *pb.ReadSnapshotBlobChunkRequest) (*pb.ReadSnapshotBlobChunkResponse, error) {
+	return w.Store.ReadSnapshotBlobChunk(ctx, worker(ctx), r)
+}
+func (w Worker) BeginArtifactUpload(ctx context.Context, r *pb.BeginArtifactUploadRequest) (*pb.BeginArtifactUploadResponse, error) {
+	return w.Store.BeginArtifactUpload(ctx, worker(ctx), r)
+}
+func (w Worker) WriteArtifactChunk(ctx context.Context, r *pb.WriteArtifactChunkRequest) (*pb.WriteArtifactChunkResponse, error) {
+	return w.Store.WriteArtifactChunk(ctx, worker(ctx), r)
+}
+func (w Worker) CommitArtifact(ctx context.Context, r *pb.CommitArtifactRequest) (*pb.CommitArtifactResponse, error) {
+	return w.Store.CommitArtifact(ctx, worker(ctx), r)
+}

@@ -66,6 +66,8 @@ func equal(t testing.TB, got, want any) {
 type harness struct {
 	t                  *testing.T
 	dsn                string
+	dir                string
+	artifactDir        string
 	db                 *pgx.Conn
 	env                []string
 	cmd                *exec.Cmd
@@ -123,23 +125,29 @@ func newHarness(t *testing.T) *harness {
 	})
 	must(t, buildErr)
 	dir := t.TempDir()
+	artDir := filepath.Join(dir, "artifacts")
+	must(t, os.MkdirAll(artDir, 0700))
 	roots := makePKI(t, dir)
 	callers := []map[string]any{
-		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest(token)), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read"}},
-		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("rotated")), "scopes": []string{"jobs:read", "jobs:submit", "jobs:control"}},
-		{"owner": "owner", "subject": "other", "sha256": hex.EncodeToString(store.Digest("foreign")), "scopes": []string{"jobs:read", "jobs:control"}},
-		{"owner": "other", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("other-owner")), "scopes": []string{"jobs:read", "jobs:control", "devices:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest(token)), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("rotated")), "scopes": []string{"jobs:read", "jobs:submit", "jobs:control", "workspaces:write", "workspaces:read", "artifacts:read"}},
+		{"owner": "owner", "subject": "other", "sha256": hex.EncodeToString(store.Digest("foreign")), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "workspaces:write", "workspaces:read", "artifacts:read"}},
+		{"owner": "other", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("other-owner")), "scopes": []string{"jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read"}},
 		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("limited")), "scopes": []string{"devices:read"}},
 		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("no-control")), "scopes": []string{"jobs:submit", "jobs:read", "devices:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("ws-write-only")), "scopes": []string{"workspaces:write"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("ws-read-only")), "scopes": []string{"workspaces:read"}},
+		{"owner": "owner", "subject": "subject", "sha256": hex.EncodeToString(store.Digest("art-read-only")), "scopes": []string{"artifacts:read"}},
 	}
 	data, err := json.Marshal(callers)
 	must(t, err)
 	must(t, os.WriteFile(filepath.Join(dir, "callers.json"), data, 0600))
-	h := &harness{t: t, dsn: dsn, db: db, roots: roots,
+	h := &harness{t: t, dsn: dsn, dir: dir, artifactDir: artDir, db: db, roots: roots,
 		client: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}, Timeout: 5 * time.Second}}
 	h.env = append(os.Environ(), "FABRIC_DATABASE_URL="+dsn, "FABRIC_HTTP_ADDR=127.0.0.1:0", "FABRIC_GRPC_ADDR=127.0.0.1:0",
 		"FABRIC_TLS_CERT="+filepath.Join(dir, "server.pem"), "FABRIC_TLS_KEY="+filepath.Join(dir, "server.key"),
-		"FABRIC_CA_CERT="+filepath.Join(dir, "ca.pem"), "FABRIC_CA_KEY="+filepath.Join(dir, "ca.key"), "FABRIC_CALLERS_FILE="+filepath.Join(dir, "callers.json"))
+		"FABRIC_CA_CERT="+filepath.Join(dir, "ca.pem"), "FABRIC_CA_KEY="+filepath.Join(dir, "ca.key"),
+		"FABRIC_CALLERS_FILE="+filepath.Join(dir, "callers.json"), "FABRIC_ARTIFACT_DIR="+artDir)
 	t.Cleanup(h.stop)
 	h.start()
 	return h

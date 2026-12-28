@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/artifact"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
@@ -23,11 +24,32 @@ var gpuMigration string
 //go:embed 003.sql
 var checkpointMigration string
 
+//go:embed 004.sql
+var workspaceMigration string
+
 const lockID int64 = 60824101
+
+const (
+	DefaultGlobalBudgetBytes int64 = 512 << 20 // 512 MiB
+	DefaultSubjectQuotaBytes int64 = 256 << 20 // 256 MiB
+	DefaultUploadSessionTTL        = time.Hour
+	DefaultSnapshotTTL             = 24 * time.Hour
+	DefaultArtifactTTL             = 24 * time.Hour
+)
+
+type StorageConfig struct {
+	Volume            *artifact.Volume
+	GlobalBudgetBytes int64
+	SubjectQuotaBytes int64
+	UploadSessionTTL  time.Duration
+	SnapshotTTL       time.Duration
+	ArtifactTTL       time.Duration
+}
 
 type Store struct {
 	pool           *pgxpool.Pool
 	evaluationTime func(context.Context, pgx.Tx) (time.Time, error)
+	storage        StorageConfig
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
@@ -44,7 +66,17 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if err != nil {
 		return nil, errors.New("database pool initialization failed")
 	}
-	s := &Store{pool: pool, evaluationTime: databaseTime}
+	s := &Store{
+		pool:           pool,
+		evaluationTime: databaseTime,
+		storage: StorageConfig{
+			GlobalBudgetBytes: DefaultGlobalBudgetBytes,
+			SubjectQuotaBytes: DefaultSubjectQuotaBytes,
+			UploadSessionTTL:  DefaultUploadSessionTTL,
+			SnapshotTTL:       DefaultSnapshotTTL,
+			ArtifactTTL:       DefaultArtifactTTL,
+		},
+	}
 	if err = pool.Ping(ctx); err != nil {
 		s.Close()
 		return nil, errors.New("database unreachable")
@@ -57,6 +89,27 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 }
 
 func (s *Store) Close() { s.pool.Close() }
+
+func (s *Store) ConfigureStorage(cfg StorageConfig) {
+	if cfg.GlobalBudgetBytes <= 0 {
+		cfg.GlobalBudgetBytes = DefaultGlobalBudgetBytes
+	}
+	if cfg.SubjectQuotaBytes <= 0 {
+		cfg.SubjectQuotaBytes = DefaultSubjectQuotaBytes
+	}
+	if cfg.UploadSessionTTL <= 0 {
+		cfg.UploadSessionTTL = DefaultUploadSessionTTL
+	}
+	if cfg.SnapshotTTL <= 0 {
+		cfg.SnapshotTTL = DefaultSnapshotTTL
+	}
+	if cfg.ArtifactTTL <= 0 {
+		cfg.ArtifactTTL = DefaultArtifactTTL
+	}
+	s.storage = cfg
+}
+
+func (s *Store) Volume() *artifact.Volume { return s.storage.Volume }
 
 func (s *Store) migrate(ctx context.Context) error {
 	tx, err := s.pool.Begin(ctx)
@@ -99,7 +152,15 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (3)"); err != nil {
 			return err
 		}
+		fallthrough
 	case 3:
+		if _, err = tx.Exec(ctx, workspaceMigration); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (4)"); err != nil {
+			return err
+		}
+	case 4:
 	default:
 		return errors.New("unsupported schema version")
 	}
@@ -147,7 +208,14 @@ func databaseTime(ctx context.Context, tx pgx.Tx) (now time.Time, err error) {
 }
 
 func (s *Store) Recover(ctx context.Context) error {
-	return s.transaction(ctx, func(pgx.Tx, time.Time) error { return nil })
+	if err := s.transaction(ctx, func(pgx.Tx, time.Time) error { return nil }); err != nil {
+		return err
+	}
+	if s.storage.Volume != nil {
+		_, err := s.CleanupStorage(ctx, false)
+		return err
+	}
+	return nil
 }
 
 func Digest(token string) []byte { sum := sha256.Sum256([]byte(token)); return sum[:] }

@@ -19,14 +19,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	WorkerService_Heartbeat_FullMethodName        = "/fabric.worker.v1.WorkerService/Heartbeat"
-	WorkerService_ClaimWork_FullMethodName        = "/fabric.worker.v1.WorkerService/ClaimWork"
-	WorkerService_AcceptAttempt_FullMethodName    = "/fabric.worker.v1.WorkerService/AcceptAttempt"
-	WorkerService_RejectAttempt_FullMethodName    = "/fabric.worker.v1.WorkerService/RejectAttempt"
-	WorkerService_RenewLease_FullMethodName       = "/fabric.worker.v1.WorkerService/RenewLease"
-	WorkerService_ReportResult_FullMethodName     = "/fabric.worker.v1.WorkerService/ReportResult"
-	WorkerService_BeginCheckpoint_FullMethodName  = "/fabric.worker.v1.WorkerService/BeginCheckpoint"
-	WorkerService_CommitCheckpoint_FullMethodName = "/fabric.worker.v1.WorkerService/CommitCheckpoint"
+	WorkerService_Heartbeat_FullMethodName             = "/fabric.worker.v1.WorkerService/Heartbeat"
+	WorkerService_ClaimWork_FullMethodName             = "/fabric.worker.v1.WorkerService/ClaimWork"
+	WorkerService_AcceptAttempt_FullMethodName         = "/fabric.worker.v1.WorkerService/AcceptAttempt"
+	WorkerService_RejectAttempt_FullMethodName         = "/fabric.worker.v1.WorkerService/RejectAttempt"
+	WorkerService_RenewLease_FullMethodName            = "/fabric.worker.v1.WorkerService/RenewLease"
+	WorkerService_ReportResult_FullMethodName          = "/fabric.worker.v1.WorkerService/ReportResult"
+	WorkerService_BeginCheckpoint_FullMethodName       = "/fabric.worker.v1.WorkerService/BeginCheckpoint"
+	WorkerService_CommitCheckpoint_FullMethodName      = "/fabric.worker.v1.WorkerService/CommitCheckpoint"
+	WorkerService_GetSnapshotManifest_FullMethodName   = "/fabric.worker.v1.WorkerService/GetSnapshotManifest"
+	WorkerService_ReadSnapshotBlobChunk_FullMethodName = "/fabric.worker.v1.WorkerService/ReadSnapshotBlobChunk"
+	WorkerService_BeginArtifactUpload_FullMethodName   = "/fabric.worker.v1.WorkerService/BeginArtifactUpload"
+	WorkerService_WriteArtifactChunk_FullMethodName    = "/fabric.worker.v1.WorkerService/WriteArtifactChunk"
+	WorkerService_CommitArtifact_FullMethodName        = "/fabric.worker.v1.WorkerService/CommitArtifact"
 )
 
 // WorkerServiceClient is the client API for WorkerService service.
@@ -45,6 +50,11 @@ type WorkerServiceClient interface {
 	ReportResult(ctx context.Context, in *ReportResultRequest, opts ...grpc.CallOption) (*ReportResultResponse, error)
 	BeginCheckpoint(ctx context.Context, in *BeginCheckpointRequest, opts ...grpc.CallOption) (*BeginCheckpointResponse, error)
 	CommitCheckpoint(ctx context.Context, in *CommitCheckpointRequest, opts ...grpc.CallOption) (*CommitCheckpointResponse, error)
+	GetSnapshotManifest(ctx context.Context, in *GetSnapshotManifestRequest, opts ...grpc.CallOption) (*GetSnapshotManifestResponse, error)
+	ReadSnapshotBlobChunk(ctx context.Context, in *ReadSnapshotBlobChunkRequest, opts ...grpc.CallOption) (*ReadSnapshotBlobChunkResponse, error)
+	BeginArtifactUpload(ctx context.Context, in *BeginArtifactUploadRequest, opts ...grpc.CallOption) (*BeginArtifactUploadResponse, error)
+	WriteArtifactChunk(ctx context.Context, in *WriteArtifactChunkRequest, opts ...grpc.CallOption) (*WriteArtifactChunkResponse, error)
+	CommitArtifact(ctx context.Context, in *CommitArtifactRequest, opts ...grpc.CallOption) (*CommitArtifactResponse, error)
 }
 
 type workerServiceClient struct {
@@ -135,6 +145,56 @@ func (c *workerServiceClient) CommitCheckpoint(ctx context.Context, in *CommitCh
 	return out, nil
 }
 
+func (c *workerServiceClient) GetSnapshotManifest(ctx context.Context, in *GetSnapshotManifestRequest, opts ...grpc.CallOption) (*GetSnapshotManifestResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetSnapshotManifestResponse)
+	err := c.cc.Invoke(ctx, WorkerService_GetSnapshotManifest_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerServiceClient) ReadSnapshotBlobChunk(ctx context.Context, in *ReadSnapshotBlobChunkRequest, opts ...grpc.CallOption) (*ReadSnapshotBlobChunkResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReadSnapshotBlobChunkResponse)
+	err := c.cc.Invoke(ctx, WorkerService_ReadSnapshotBlobChunk_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerServiceClient) BeginArtifactUpload(ctx context.Context, in *BeginArtifactUploadRequest, opts ...grpc.CallOption) (*BeginArtifactUploadResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BeginArtifactUploadResponse)
+	err := c.cc.Invoke(ctx, WorkerService_BeginArtifactUpload_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerServiceClient) WriteArtifactChunk(ctx context.Context, in *WriteArtifactChunkRequest, opts ...grpc.CallOption) (*WriteArtifactChunkResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(WriteArtifactChunkResponse)
+	err := c.cc.Invoke(ctx, WorkerService_WriteArtifactChunk_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerServiceClient) CommitArtifact(ctx context.Context, in *CommitArtifactRequest, opts ...grpc.CallOption) (*CommitArtifactResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CommitArtifactResponse)
+	err := c.cc.Invoke(ctx, WorkerService_CommitArtifact_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WorkerServiceServer is the server API for WorkerService service.
 // All implementations must embed UnimplementedWorkerServiceServer
 // for forward compatibility.
@@ -151,6 +211,11 @@ type WorkerServiceServer interface {
 	ReportResult(context.Context, *ReportResultRequest) (*ReportResultResponse, error)
 	BeginCheckpoint(context.Context, *BeginCheckpointRequest) (*BeginCheckpointResponse, error)
 	CommitCheckpoint(context.Context, *CommitCheckpointRequest) (*CommitCheckpointResponse, error)
+	GetSnapshotManifest(context.Context, *GetSnapshotManifestRequest) (*GetSnapshotManifestResponse, error)
+	ReadSnapshotBlobChunk(context.Context, *ReadSnapshotBlobChunkRequest) (*ReadSnapshotBlobChunkResponse, error)
+	BeginArtifactUpload(context.Context, *BeginArtifactUploadRequest) (*BeginArtifactUploadResponse, error)
+	WriteArtifactChunk(context.Context, *WriteArtifactChunkRequest) (*WriteArtifactChunkResponse, error)
+	CommitArtifact(context.Context, *CommitArtifactRequest) (*CommitArtifactResponse, error)
 	mustEmbedUnimplementedWorkerServiceServer()
 }
 
@@ -184,6 +249,21 @@ func (UnimplementedWorkerServiceServer) BeginCheckpoint(context.Context, *BeginC
 }
 func (UnimplementedWorkerServiceServer) CommitCheckpoint(context.Context, *CommitCheckpointRequest) (*CommitCheckpointResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CommitCheckpoint not implemented")
+}
+func (UnimplementedWorkerServiceServer) GetSnapshotManifest(context.Context, *GetSnapshotManifestRequest) (*GetSnapshotManifestResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetSnapshotManifest not implemented")
+}
+func (UnimplementedWorkerServiceServer) ReadSnapshotBlobChunk(context.Context, *ReadSnapshotBlobChunkRequest) (*ReadSnapshotBlobChunkResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReadSnapshotBlobChunk not implemented")
+}
+func (UnimplementedWorkerServiceServer) BeginArtifactUpload(context.Context, *BeginArtifactUploadRequest) (*BeginArtifactUploadResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method BeginArtifactUpload not implemented")
+}
+func (UnimplementedWorkerServiceServer) WriteArtifactChunk(context.Context, *WriteArtifactChunkRequest) (*WriteArtifactChunkResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method WriteArtifactChunk not implemented")
+}
+func (UnimplementedWorkerServiceServer) CommitArtifact(context.Context, *CommitArtifactRequest) (*CommitArtifactResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CommitArtifact not implemented")
 }
 func (UnimplementedWorkerServiceServer) mustEmbedUnimplementedWorkerServiceServer() {}
 func (UnimplementedWorkerServiceServer) testEmbeddedByValue()                       {}
@@ -350,6 +430,96 @@ func _WorkerService_CommitCheckpoint_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _WorkerService_GetSnapshotManifest_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetSnapshotManifestRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).GetSnapshotManifest(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_GetSnapshotManifest_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).GetSnapshotManifest(ctx, req.(*GetSnapshotManifestRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerService_ReadSnapshotBlobChunk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadSnapshotBlobChunkRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).ReadSnapshotBlobChunk(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_ReadSnapshotBlobChunk_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).ReadSnapshotBlobChunk(ctx, req.(*ReadSnapshotBlobChunkRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerService_BeginArtifactUpload_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BeginArtifactUploadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).BeginArtifactUpload(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_BeginArtifactUpload_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).BeginArtifactUpload(ctx, req.(*BeginArtifactUploadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerService_WriteArtifactChunk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WriteArtifactChunkRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).WriteArtifactChunk(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_WriteArtifactChunk_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).WriteArtifactChunk(ctx, req.(*WriteArtifactChunkRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerService_CommitArtifact_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CommitArtifactRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).CommitArtifact(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_CommitArtifact_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).CommitArtifact(ctx, req.(*CommitArtifactRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // WorkerService_ServiceDesc is the grpc.ServiceDesc for WorkerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -388,6 +558,26 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CommitCheckpoint",
 			Handler:    _WorkerService_CommitCheckpoint_Handler,
+		},
+		{
+			MethodName: "GetSnapshotManifest",
+			Handler:    _WorkerService_GetSnapshotManifest_Handler,
+		},
+		{
+			MethodName: "ReadSnapshotBlobChunk",
+			Handler:    _WorkerService_ReadSnapshotBlobChunk_Handler,
+		},
+		{
+			MethodName: "BeginArtifactUpload",
+			Handler:    _WorkerService_BeginArtifactUpload_Handler,
+		},
+		{
+			MethodName: "WriteArtifactChunk",
+			Handler:    _WorkerService_WriteArtifactChunk_Handler,
+		},
+		{
+			MethodName: "CommitArtifact",
+			Handler:    _WorkerService_CommitArtifact_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

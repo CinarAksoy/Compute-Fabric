@@ -1,0 +1,737 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
+	"github.com/CinarAksoy/Compute-Fabric/internal/workspace"
+)
+
+// APIError is a structured Controller error carrying retry guidance and safe
+// request correlation IDs.
+type APIError struct {
+	Status            int    `json:"-"`
+	Code              string `json:"code"`
+	Message           string `json:"message"`
+	RequestID         string `json:"request_id,omitempty"`
+	Retryable         bool   `json:"retryable,omitempty"`
+	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
+}
+
+func (e *APIError) Error() string {
+	if e.RequestID != "" {
+		return fmt.Sprintf("Controller HTTP %d %s (%s): %s", e.Status, e.Code, e.RequestID, e.Message)
+	}
+	return fmt.Sprintf("Controller HTTP %d %s: %s", e.Status, e.Code, e.Message)
+}
+
+// AgentClient provides typed, context-aware workspace snapshot, job submission,
+// and verified artifact retrieval operations for programmatic clients and the
+// future MCP server.
+type AgentClient struct {
+	HTTP      *HTTP
+	Token     string
+	ChunkSize int
+}
+
+func NewAgentClient(httpClient *HTTP, token string) *AgentClient {
+	return &AgentClient{
+		HTTP:      httpClient,
+		Token:     token,
+		ChunkSize: workspace.DefaultChunkSize,
+	}
+}
+
+func (c *AgentClient) chunkSize(serverSuggested int) int {
+	n := c.ChunkSize
+	if n <= 0 {
+		n = workspace.DefaultChunkSize
+	}
+	if serverSuggested > 0 && serverSuggested < n {
+		n = serverSuggested
+	}
+	return n
+}
+
+func parseAPIError(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	var apiErr APIError
+	if json.Unmarshal(body, &apiErr) == nil && apiErr.Code != "" {
+		apiErr.Status = resp.StatusCode
+		if apiErr.RequestID == "" {
+			apiErr.RequestID = resp.Header.Get("X-Request-Id")
+		}
+		return &apiErr
+	}
+	return &APIError{
+		Status:    resp.StatusCode,
+		Code:      http.StatusText(resp.StatusCode),
+		Message:   strings.TrimSpace(string(body)),
+		RequestID: resp.Header.Get("X-Request-Id"),
+		Retryable: resp.StatusCode == 503,
+	}
+}
+
+func (c *AgentClient) doJSON(ctx context.Context, method, path, key string, body any, out any) error {
+	var raw []byte
+	var err error
+	if body != nil {
+		raw, err = json.Marshal(body)
+		if err != nil {
+			return err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.HTTP.URL+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.HTTP.Client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrUnavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 && resp.StatusCode != 201 {
+		return parseAPIError(resp)
+	}
+	if out == nil {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return ErrUnavailable
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("invalid Controller reply: %w", err)
+	}
+	return nil
+}
+
+// --- 1. Prepare snapshot ---
+
+func (c *AgentClient) PrepareSnapshot(ctx context.Context, opts workspace.PrepareOptions) (*workspace.PreparedSnapshot, error) {
+	return workspace.Prepare(ctx, opts)
+}
+
+// --- 2. Begin or resume upload & stream blobs ---
+
+type MissingBlob struct {
+	SHA256          string `json:"sha256"`
+	Size            int64  `json:"size"`
+	ConfirmedOffset int64  `json:"confirmed_offset"`
+}
+
+type UploadSession struct {
+	SessionID       string        `json:"session_id"`
+	State           string        `json:"state"`
+	ManifestDigest  string        `json:"manifest_digest"`
+	SnapshotID      string        `json:"snapshot_id,omitempty"`
+	Replayed        bool          `json:"replayed"`
+	ExpiresAt       time.Time     `json:"expires_at"`
+	MissingBlobs    []MissingBlob `json:"missing_blobs"`
+	ReusedBlobCount int           `json:"reused_blob_count"`
+	ReusedBytes     int64         `json:"reused_bytes"`
+	ChunkSizeBytes  int           `json:"chunk_size_bytes"`
+}
+
+func (c *AgentClient) BeginOrResumeUpload(ctx context.Context, idempotencyKey string, prepared *workspace.PreparedSnapshot) (*UploadSession, error) {
+	reqBody := map[string]any{
+		"manifest_version": prepared.Manifest.Version,
+		"manifest_digest":  prepared.ManifestDigest,
+		"files":            prepared.Manifest.Files,
+	}
+	if prepared.Provenance != nil {
+		reqBody["provenance"] = prepared.Provenance
+	}
+	var out UploadSession
+	if err := c.doJSON(ctx, "POST", "/v1/workspace-uploads", idempotencyKey, reqBody, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) GetUploadSession(ctx context.Context, sessionID string) (*UploadSession, error) {
+	var out UploadSession
+	if err := c.doJSON(ctx, "GET", "/v1/workspace-uploads/"+sessionID, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) CancelUploadSession(ctx context.Context, sessionID string) error {
+	return c.doJSON(ctx, "DELETE", "/v1/workspace-uploads/"+sessionID, "", nil, nil)
+}
+
+type BlobChunkAck struct {
+	SessionID       string `json:"session_id"`
+	SHA256          string `json:"sha256"`
+	ConfirmedOffset int64  `json:"confirmed_offset"`
+	Size            int64  `json:"size"`
+	Complete        bool   `json:"complete"`
+}
+
+type UploadStats struct {
+	BytesTransmitted int64
+	BlobsUploaded    int
+	BlobsReused      int
+	BytesReused      int64
+	ChunksSent       int
+}
+
+type UploadOptions struct {
+	ChunkSize       int
+	HookAfterChunk  func(sha string, confirmedOffset int64) error // Optional test hook for interruption/restart tests.
+	MaxChunkRetries int
+}
+
+func (c *AgentClient) UploadBlobChunk(ctx context.Context, sessionID, sha string, offset int64, data []byte) (*BlobChunkAck, error) {
+	req, err := http.NewRequestWithContext(ctx, "PATCH", c.HTTP.URL+"/v1/workspace-uploads/"+sessionID+"/blobs/"+sha, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+	req.ContentLength = int64(len(data))
+	resp, err := c.HTTP.Client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrUnavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, parseAPIError(resp)
+	}
+	var ack BlobChunkAck
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if err != nil || json.Unmarshal(raw, &ack) != nil {
+		return nil, errors.New("invalid blob chunk reply")
+	}
+	return &ack, nil
+}
+
+// UploadSnapshotBlobs streams every missing blob in session from its confirmed
+// offset in bounded chunks, verifying that the local file has not changed
+// since PrepareSnapshot.
+func (c *AgentClient) UploadSnapshotBlobs(ctx context.Context, session *UploadSession, prepared *workspace.PreparedSnapshot, opts UploadOptions) (*UploadStats, error) {
+	stats := &UploadStats{
+		BlobsReused: session.ReusedBlobCount,
+		BytesReused: session.ReusedBytes,
+	}
+	chunkLen := opts.ChunkSize
+	if chunkLen <= 0 {
+		chunkLen = c.chunkSize(session.ChunkSizeBytes)
+	}
+	buf := make([]byte, chunkLen)
+
+	for _, missing := range session.MissingBlobs {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		src, ok := prepared.Blobs[missing.SHA256]
+		if !ok {
+			return stats, fmt.Errorf("prepared snapshot missing local source for blob %s", missing.SHA256)
+		}
+		if err := workspace.VerifyBlobSource(src); err != nil {
+			return stats, err
+		}
+		// Handle empty blobs explicitly in one zero-byte PATCH at offset 0.
+		if missing.Size == 0 {
+			ack, err := c.UploadBlobChunk(ctx, session.SessionID, missing.SHA256, 0, []byte{})
+			if err != nil {
+				return stats, err
+			}
+			stats.ChunksSent++
+			if ack.Complete {
+				stats.BlobsUploaded++
+			}
+			if opts.HookAfterChunk != nil {
+				if herr := opts.HookAfterChunk(missing.SHA256, ack.ConfirmedOffset); herr != nil {
+					return stats, herr
+				}
+			}
+			continue
+		}
+
+		f, err := os.Open(src.LocalPath)
+		if err != nil {
+			return stats, workspace.ErrSourceChanged
+		}
+		offset := missing.ConfirmedOffset
+		// Re-hash from start to verify the file bytes match the originally prepared digest!
+		h := sha256.New()
+		if offset > 0 {
+			if _, err := io.CopyN(h, f, offset); err != nil {
+				_ = f.Close()
+				return stats, workspace.ErrSourceChanged
+			}
+		}
+		for offset < missing.Size {
+			if err := ctx.Err(); err != nil {
+				_ = f.Close()
+				return stats, err
+			}
+			if err := workspace.VerifyBlobSource(src); err != nil {
+				_ = f.Close()
+				return stats, err
+			}
+			want := int(min(int64(len(buf)), missing.Size-offset))
+			nr, rerr := io.ReadFull(f, buf[:want])
+			if rerr != nil {
+				_ = f.Close()
+				return stats, workspace.ErrSourceChanged
+			}
+			_, _ = h.Write(buf[:nr])
+			if offset+int64(nr) == missing.Size {
+				if hex.EncodeToString(h.Sum(nil)) != missing.SHA256 {
+					_ = f.Close()
+					return stats, workspace.ErrSourceChanged
+				}
+			}
+			ack, uerr := c.UploadBlobChunk(ctx, session.SessionID, missing.SHA256, offset, buf[:nr])
+			if uerr != nil {
+				_ = f.Close()
+				return stats, uerr
+			}
+			stats.BytesTransmitted += int64(nr)
+			stats.ChunksSent++
+			offset = ack.ConfirmedOffset
+			if opts.HookAfterChunk != nil {
+				if herr := opts.HookAfterChunk(missing.SHA256, offset); herr != nil {
+					_ = f.Close()
+					return stats, herr
+				}
+			}
+		}
+		_ = f.Close()
+		stats.BlobsUploaded++
+	}
+	return stats, nil
+}
+
+// --- 3. Commit and inspect snapshot ---
+
+type CommittedSnapshot struct {
+	SnapshotID     string    `json:"snapshot_id"`
+	ManifestDigest string    `json:"manifest_digest"`
+	FileCount      int       `json:"file_count"`
+	TotalBytes     int64     `json:"total_bytes"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	Replayed       bool      `json:"replayed"`
+}
+
+func (c *AgentClient) CommitSnapshot(ctx context.Context, sessionID, manifestDigest string) (*CommittedSnapshot, error) {
+	var out CommittedSnapshot
+	if err := c.doJSON(ctx, "POST", "/v1/workspace-uploads/"+sessionID+"/commit", "", map[string]string{"manifest_digest": manifestDigest}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+type SnapshotDetail struct {
+	SnapshotID      string                `json:"snapshot_id"`
+	ManifestVersion int                   `json:"manifest_version"`
+	ManifestDigest  string                `json:"manifest_digest"`
+	FileCount       int                   `json:"file_count"`
+	TotalBytes      int64                 `json:"total_bytes"`
+	Files           []workspace.FileEntry `json:"files"`
+	Provenance      *workspace.Provenance `json:"provenance,omitempty"`
+	CreatedAt       time.Time             `json:"created_at"`
+	ExpiresAt       time.Time             `json:"expires_at"`
+	Expired         bool                  `json:"expired"`
+}
+
+func (c *AgentClient) GetSnapshot(ctx context.Context, snapshotID string) (*SnapshotDetail, error) {
+	var out SnapshotDetail
+	if err := c.doJSON(ctx, "GET", "/v1/snapshots/"+snapshotID, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// --- 4. Discover devices, submit, and inspect jobs ---
+
+type DeviceList struct {
+	Devices []json.RawMessage `json:"devices"`
+}
+
+func (c *AgentClient) ListDevices(ctx context.Context) ([]json.RawMessage, error) {
+	var out DeviceList
+	if err := c.doJSON(ctx, "GET", "/v1/devices", "", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Devices, nil
+}
+
+type SubmitJobResponse struct {
+	JobID    string `json:"job_id"`
+	Replayed bool   `json:"replayed"`
+}
+
+func (c *AgentClient) SubmitJob(ctx context.Context, idempotencyKey string, spec scheduler.Spec) (*SubmitJobResponse, error) {
+	var out SubmitJobResponse
+	if err := c.doJSON(ctx, "POST", "/v1/jobs", idempotencyKey, spec, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+type ArtifactSummary struct {
+	ArtifactID string `json:"artifact_id"`
+	Name       string `json:"name"`
+	MediaType  string `json:"media_type"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
+}
+
+type CapturedOutput struct {
+	Data      []byte `json:"data"`
+	Truncated bool   `json:"truncated"`
+}
+
+type JobResult struct {
+	Outcome         string            `json:"outcome"`
+	ExitCode        *int32            `json:"exit_code,omitempty"`
+	LocalStopReason string            `json:"local_stop_reason,omitempty"`
+	FailureDetail   string            `json:"failure_detail,omitempty"`
+	Stdout          CapturedOutput    `json:"stdout"`
+	Stderr          CapturedOutput    `json:"stderr"`
+	Artifacts       []ArtifactSummary `json:"artifacts,omitempty"`
+}
+
+type AttemptDetail struct {
+	AttemptID           string     `json:"attempt_id"`
+	WorkerID            string     `json:"worker_id"`
+	FencingToken        string     `json:"fencing_token"`
+	State               string     `json:"state"`
+	LeaseExpiresAt      time.Time  `json:"lease_expires_at"`
+	SelectedGPU         string     `json:"selected_gpu_id,omitempty"`
+	ResumeCheckpoint    string     `json:"resume_checkpoint_id,omitempty"`
+	CommittedCheckpoint string     `json:"committed_checkpoint_id,omitempty"`
+	DeclineReason       string     `json:"decline_reason,omitempty"`
+	DeclineDetail       string     `json:"decline_detail,omitempty"`
+	Result              *JobResult `json:"result,omitempty"`
+}
+
+type JobDetail struct {
+	JobID                 string         `json:"job_id"`
+	State                 string         `json:"state"`
+	Spec                  scheduler.Spec `json:"spec"`
+	ExecutionAttemptsUsed int            `json:"execution_attempts_used"`
+	FailureDetail         string         `json:"failure_detail,omitempty"`
+	LatestAttempt         *AttemptDetail `json:"latest_attempt"`
+}
+
+func (c *AgentClient) GetJob(ctx context.Context, jobID string) (*JobDetail, error) {
+	var out JobDetail
+	if err := c.doJSON(ctx, "GET", "/v1/jobs/"+jobID, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// --- 5. List and retrieve artifacts ---
+
+type ArtifactInfo struct {
+	ArtifactID string    `json:"artifact_id"`
+	JobID      string    `json:"job_id"`
+	AttemptID  string    `json:"attempt_id"`
+	Name       string    `json:"name"`
+	MediaType  string    `json:"media_type"`
+	Size       int64     `json:"size"`
+	SHA256     string    `json:"sha256"`
+	CreatedAt  time.Time `json:"created_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Expired    bool      `json:"expired"`
+}
+
+type ArtifactList struct {
+	JobID      string         `json:"job_id"`
+	AttemptID  string         `json:"attempt_id"`
+	Artifacts  []ArtifactInfo `json:"artifacts"`
+	NextCursor string         `json:"next_cursor"`
+}
+
+type ListArtifactsOptions struct {
+	AttemptID string
+	Limit     int
+	Cursor    string
+}
+
+func (c *AgentClient) ListArtifacts(ctx context.Context, jobID string, opts ListArtifactsOptions) (*ArtifactList, error) {
+	params := url.Values{}
+	if opts.AttemptID != "" {
+		params.Set("attempt_id", opts.AttemptID)
+	}
+	if opts.Limit > 0 {
+		params.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.Cursor != "" {
+		params.Set("cursor", opts.Cursor)
+	}
+	path := "/v1/jobs/" + jobID + "/artifacts"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out ArtifactList
+	if err := c.doJSON(ctx, "GET", path, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) GetArtifact(ctx context.Context, jobID, artifactID string) (*ArtifactInfo, error) {
+	var out ArtifactInfo
+	if err := c.doJSON(ctx, "GET", "/v1/jobs/"+jobID+"/artifacts/"+artifactID, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ReadArtifactRange fetches a bounded inclusive byte range [start, end] of an
+// artifact directly over HTTPS without reading the whole object into memory.
+func (c *AgentClient) ReadArtifactRange(ctx context.Context, jobID, artifactID string, start, end int64) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", c.HTTP.URL+"/v1/jobs/"+jobID+"/artifacts/"+artifactID+"/content", nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if end >= start {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	} else if start > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
+	}
+	resp, err := c.HTTP.Client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		return nil, "", ErrUnavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 && resp.StatusCode != 206 {
+		return nil, "", parseAPIError(resp)
+	}
+	maxRead := int64(16 << 20)
+	if end >= start {
+		maxRead = end - start + 1
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRead+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		return nil, "", ErrUnavailable
+	}
+	if int64(len(data)) > maxRead {
+		return nil, "", errors.New("server returned more bytes than requested range")
+	}
+	return data, resp.Header.Get("X-Content-SHA256"), nil
+}
+
+type DownloadOptions struct {
+	ChunkSize      int64
+	PartialPath    string // Optional explicit temp file path for resumable download across calls/restarts.
+	HookAfterChunk func(downloaded int64) error
+}
+
+type DownloadStats struct {
+	Artifact       ArtifactInfo
+	BytesFetched   int64
+	ResumedFrom    int64
+	ChunksFetched  int
+	VerifiedSHA256 string
+}
+
+// DownloadArtifact streams a verified artifact to destPath in bounded HTTP
+// Range chunks, supporting resumption from a partial file, verifying the final
+// byte count and SHA-256 against Controller metadata, and atomically publishing
+// destPath.
+func (c *AgentClient) DownloadArtifact(ctx context.Context, jobID, artifactID, destPath string, opts DownloadOptions) (*DownloadStats, error) {
+	if !filepath.IsAbs(destPath) {
+		return nil, errors.New("destination path must be absolute")
+	}
+	meta, err := c.GetArtifact(ctx, jobID, artifactID)
+	if err != nil {
+		return nil, err
+	}
+	if meta.Expired {
+		return nil, &APIError{Status: 410, Code: "EXPIRED", Message: "Artifact has expired."}
+	}
+	chunk := opts.ChunkSize
+	if chunk <= 0 {
+		chunk = int64(workspace.DefaultChunkSize)
+	}
+	partial := opts.PartialPath
+	if partial == "" {
+		partial = destPath + ".part"
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(partial), 0700); err != nil {
+		return nil, err
+	}
+	var offset int64
+	if info, err := os.Stat(partial); err == nil && info.Mode().IsRegular() {
+		if info.Size() <= meta.Size {
+			offset = info.Size()
+		} else {
+			_ = os.Remove(partial)
+		}
+	}
+	stats := &DownloadStats{
+		Artifact:    *meta,
+		ResumedFrom: offset,
+	}
+
+	f, err := os.OpenFile(partial, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return stats, err
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		_ = f.Close()
+		return stats, err
+	}
+
+	if meta.Size == 0 {
+		// Still perform an authenticated content request so 410/403/404 are enforced.
+		_, _, rerr := c.ReadArtifactRange(ctx, jobID, artifactID, 0, -1)
+		if rerr != nil {
+			_ = f.Close()
+			return stats, rerr
+		}
+		stats.ChunksFetched++
+	} else {
+		for offset < meta.Size {
+			if err := ctx.Err(); err != nil {
+				_ = f.Close()
+				return stats, err
+			}
+			end := min(offset+chunk-1, meta.Size-1)
+			data, hdrSHA, rerr := c.ReadArtifactRange(ctx, jobID, artifactID, offset, end)
+			if rerr != nil {
+				_ = f.Close()
+				return stats, rerr
+			}
+			if hdrSHA != "" && hdrSHA != meta.SHA256 {
+				_ = f.Close()
+				return stats, errors.New("artifact digest changed during download")
+			}
+			want := end - offset + 1
+			if int64(len(data)) != want {
+				_ = f.Close()
+				return stats, ErrUnavailable
+			}
+			if _, werr := f.Write(data); werr != nil {
+				_ = f.Close()
+				return stats, werr
+			}
+			offset += int64(len(data))
+			stats.BytesFetched += int64(len(data))
+			stats.ChunksFetched++
+			if opts.HookAfterChunk != nil {
+				if herr := opts.HookAfterChunk(offset); herr != nil {
+					_ = f.Sync()
+					_ = f.Close()
+					return stats, herr
+				}
+			}
+		}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return stats, err
+	}
+	// Verify full content length and SHA-256 before publishing destPath.
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return stats, err
+	}
+	h := sha256.New()
+	n, err := io.CopyBuffer(h, f, make([]byte, 32*1024))
+	_ = f.Close()
+	if err != nil {
+		return stats, err
+	}
+	gotSHA := hex.EncodeToString(h.Sum(nil))
+	if n != meta.Size || gotSHA != meta.SHA256 {
+		_ = os.Remove(partial)
+		return stats, workspace.ErrIntegrity
+	}
+	// Atomically publish to destPath without buffering content in RAM.
+	if err := os.Rename(partial, destPath); err != nil {
+		// On Windows os.Rename fails if destination already exists or crosses volumes.
+		_ = os.Remove(destPath)
+		if rerr := os.Rename(partial, destPath); rerr != nil {
+			if cerr := copyFileAtomic(partial, destPath); cerr != nil {
+				return stats, cerr
+			}
+			_ = os.Remove(partial)
+		}
+	}
+	stats.VerifiedSHA256 = gotSHA
+	return stats, nil
+}
+
+func copyFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".artifact-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		_ = tmp.Close()
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := io.CopyBuffer(tmp, in, make([]byte, 32*1024)); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(dst)
+		if err2 := os.Rename(tmpPath, dst); err2 != nil {
+			return err2
+		}
+	}
+	ok = true
+	return nil
+}

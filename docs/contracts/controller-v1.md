@@ -513,3 +513,160 @@ checkpoint {
   generation: 1
 }
 ```
+
+## 10. Step 7 additive workspace snapshots and artifacts contract
+
+The [workspace snapshots and artifacts decision](../adr/0005-workspace-snapshots-and-artifacts.md) extends v1 additively for immutable project snapshots and verifiable output artifacts. The OpenAPI document version is 1.3.0. Existing `sum`, `gpu_demo`, and `batch` canonical JSON representations, SHA-256 fingerprints, results, and stop behavior are unchanged.
+
+- **Permissions and isolation.** Workspace and artifact permissions are separated from job submission: `workspaces:write` governs upload session creation, inspection, chunk writes, cancellation, and commit; `workspaces:read` governs snapshot inspection; `artifacts:read` governs artifact listing, inspection, and range retrieval. Every session, blob, snapshot, job, and artifact is scoped to `(owner, subject)`. Deduplication uses per-`(owner, subject)` keys and opaque on-disk storage keys so a second subject can never enumerate, fetch, attach, or infer the existence of another subject's blobs.
+- **Submission and capability gating.** `inventory` in workspace `demo` accepts empty `arguments: []` and requires `snapshot: {snapshot_id, manifest_digest}` while forbidding `requirements.gpu` and `checkpoint_policy`. `sum`, `gpu_demo`, and `batch` forbid `snapshot`. Workers advertise `capabilities.workspace: {version: 1, max_snapshot_bytes, max_artifact_bytes}` and `{command_id: "inventory", workspace_id: "demo"}` only when the trusted inventory binary is configured. Scheduling requires `ClaimWorkRequest.workspace_version = 1` and matching workspace capabilities; legacy Workers (`workspace_version = 0`) never receive `inventory` offers or replays.
+- **Staging and fenced publication.** The Worker accepts the lease (`AcceptAttemptRequest.snapshot_id` matching the offer's snapshot) before calling `GetSnapshotManifest` and `ReadSnapshotBlobChunk` (bounded 32 KiB chunks, preserving the 65,536-byte gRPC message limit). Owner activity, lease authority, and SHA-256 digests are verified throughout staging and before launch. Pre-launch staging failures confirm non-launch and decline with `DECLINE_REASON_STAGING_FAILED` (bounded to 3 per job). After exit, the Worker uploads declared outputs via `BeginArtifactUpload`, `WriteArtifactChunk`, and `CommitArtifact`, and commits their references atomically with `ReportResult`. Required outputs (`inventory.json` for `inventory` exit 0) must be present for `SUCCEEDED`; transfer failures report `RESULT_OUTCOME_TRANSFER_FAILED`.
+
+The following illustrative workspace snapshot and artifact messages correspond to the OpenAPI `inventory` and `inventoryCompleted` examples.
+
+```textproto HeartbeatRequest
+capabilities {
+  os: OPERATING_SYSTEM_WINDOWS
+  architecture: ARCHITECTURE_AMD64
+  logical_cpu_cores: 4
+  memory_mib: 4096
+  supported_commands { command_id: "sum" workspace_id: "demo" }
+  supported_commands { command_id: "inventory" workspace_id: "demo" }
+  workspace { version: 1 max_snapshot_bytes: 67108864 max_artifact_bytes: 16777216 }
+}
+availability: AVAILABILITY_READY
+```
+
+```textproto ClaimWorkRequest
+workspace_version: 1
+```
+
+```textproto ClaimWorkResponse
+offer {
+  attempt { job_id: "J4" attempt_id: "A4" fencing_token: 1 }
+  job {
+    command_id: "inventory"
+    workspace_id: "demo"
+    requirements {
+      logical_cpu_cores: 1
+      memory_mib: 64
+      os: OPERATING_SYSTEM_ANY
+      architecture: ARCHITECTURE_ANY
+    }
+    timeout_seconds: 60
+    retry_policy { max_execution_attempts: 1 }
+    snapshot {
+      snapshot_id: "S1"
+      manifest_digest: "4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7"
+    }
+  }
+  offer { expires_at { seconds: 1798452010 } remaining_ms: 10000 }
+}
+```
+
+```textproto AcceptAttemptRequest
+attempt { job_id: "J4" attempt_id: "A4" fencing_token: 1 }
+snapshot_id: "S1"
+```
+
+```textproto GetSnapshotManifestRequest
+attempt { job_id: "J4" attempt_id: "A4" fencing_token: 1 }
+snapshot_id: "S1"
+offset: 0
+limit: 100
+```
+
+```textproto GetSnapshotManifestResponse
+snapshot_id: "S1"
+manifest_version: 1
+manifest_digest: "4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7"
+total_files: 1
+total_bytes: 13
+files {
+  path: "main.go"
+  size: 13
+  sha256: "df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47"
+}
+next_offset: 1
+done: true
+```
+
+```textproto ReadSnapshotBlobChunkRequest
+attempt { job_id: "J4" attempt_id: "A4" fencing_token: 1 }
+snapshot_id: "S1"
+sha256: "df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47"
+offset: 0
+max_bytes: 32768
+```
+
+```textproto ReadSnapshotBlobChunkResponse
+data: "package main\n"
+offset: 0
+next_offset: 13
+total_size: 13
+eof: true
+```
+
+```textproto BeginArtifactUploadRequest
+attempt { job_id: "J4" attempt_id: "A4" fencing_token: 1 }
+name: "inventory.json"
+media_type: "application/json"
+size: 358
+sha256: "97a25f21301795e6fa42dcf173b1afa418ad572c984843a99e0babba0ca8da38"
+```
+
+```textproto BeginArtifactUploadResponse
+upload_id: "T1"
+confirmed_offset: 0
+expires_at { seconds: 1798455600 }
+replayed: false
+chunk_size_bytes: 32768
+```
+
+```textproto WriteArtifactChunkRequest
+attempt { job_id: "J4" attempt_id: "A4" fencing_token: 1 }
+upload_id: "T1"
+offset: 0
+data: "{\"version\":1,\"snapshot_id\":\"S1\",\"manifest_digest\":\"4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7\",\"computed_manifest_digest\":\"4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7\",\"file_count\":1,\"total_bytes\":13,\"files\":[{\"path\":\"main.go\",\"size\":13,\"sha256\":\"df1d036cbbf3df46e2045071e082245ece204c7f53ecf0a4e022bff9bb228f47\"}]}"
+```
+
+```textproto WriteArtifactChunkResponse
+upload_id: "T1"
+confirmed_offset: 358
+complete: true
+```
+
+```textproto CommitArtifactRequest
+attempt { job_id: "J4" attempt_id: "A4" fencing_token: 1 }
+upload_id: "T1"
+sha256: "97a25f21301795e6fa42dcf173b1afa418ad572c984843a99e0babba0ca8da38"
+size: 358
+```
+
+```textproto CommitArtifactResponse
+artifact {
+  artifact_id: "R1"
+  name: "inventory.json"
+  media_type: "application/json"
+  size: 358
+  sha256: "97a25f21301795e6fa42dcf173b1afa418ad572c984843a99e0babba0ca8da38"
+}
+replayed: false
+```
+
+```textproto ReportResultRequest
+attempt { job_id: "J4" attempt_id: "A4" fencing_token: 1 }
+result {
+  outcome: RESULT_OUTCOME_EXITED
+  exit_code: 0
+  stdout { data: "{\"file_count\":1,\"total_bytes\":13}\n" truncated: false }
+  stderr { data: "" truncated: false }
+  artifacts {
+    artifact_id: "R1"
+    name: "inventory.json"
+    media_type: "application/json"
+    size: 358
+    sha256: "97a25f21301795e6fa42dcf173b1afa418ad572c984843a99e0babba0ca8da38"
+  }
+}
+```

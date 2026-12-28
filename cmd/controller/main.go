@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/artifact"
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/store"
@@ -73,11 +75,59 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("Controller database connection or schema initialization failed: " + safeDatabaseError(err))
 	}
 	defer db.Close()
+	if artDir := os.Getenv("FABRIC_ARTIFACT_DIR"); artDir != "" {
+		vol, err := artifact.OpenVolume(artDir)
+		if err != nil {
+			return fmt.Errorf("artifact volume initialization failed: %w", err)
+		}
+		cfg := store.StorageConfig{Volume: vol}
+		if v := os.Getenv("FABRIC_STORAGE_BUDGET_BYTES"); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err != nil || n <= 0 {
+				return errors.New("invalid FABRIC_STORAGE_BUDGET_BYTES")
+			} else {
+				cfg.GlobalBudgetBytes = n
+			}
+		}
+		if v := os.Getenv("FABRIC_SUBJECT_QUOTA_BYTES"); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err != nil || n <= 0 {
+				return errors.New("invalid FABRIC_SUBJECT_QUOTA_BYTES")
+			} else {
+				cfg.SubjectQuotaBytes = n
+			}
+		}
+		if v := os.Getenv("FABRIC_UPLOAD_SESSION_TTL"); v != "" {
+			if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+				return errors.New("invalid FABRIC_UPLOAD_SESSION_TTL")
+			} else {
+				cfg.UploadSessionTTL = d
+			}
+		}
+		if v := os.Getenv("FABRIC_SNAPSHOT_TTL"); v != "" {
+			if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+				return errors.New("invalid FABRIC_SNAPSHOT_TTL")
+			} else {
+				cfg.SnapshotTTL = d
+			}
+		}
+		if v := os.Getenv("FABRIC_ARTIFACT_TTL"); v != "" {
+			if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+				return errors.New("invalid FABRIC_ARTIFACT_TTL")
+			} else {
+				cfg.ArtifactTTL = d
+			}
+		}
+		db.ConfigureStorage(cfg)
+	}
 	if len(args) > 0 {
 		return admin(startup, db, args)
 	}
 	if err = db.Recover(startup); err != nil {
 		return errors.New("Controller startup recovery failed")
+	}
+	if db.Volume() != nil {
+		if _, err = db.CleanupStorage(startup, true); err != nil {
+			return errors.New("Controller artifact disk reconciliation failed")
+		}
 	}
 	httpListener, err := net.Listen("tcp", os.Getenv("FABRIC_HTTP_ADDR"))
 	if err != nil {
@@ -94,7 +144,7 @@ func run(ctx context.Context, args []string) error {
 	workerTLS.ClientAuth = tls.RequireAndVerifyClientCert
 	workerTLS.ClientCAs = authority.Roots
 	httpServer := &http.Server{Handler: transport.HTTP{Store: db, Callers: callers, Authority: authority}.Handler(),
-		TLSConfig: httpTLS, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
+		TLSConfig: httpTLS, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 35 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
 		ErrorLog: log.New(io.Discard, "", 0)}
 	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(workerTLS)), grpc.MaxRecvMsgSize(65536), grpc.MaxSendMsgSize(65536), grpc.UnaryInterceptor(transport.WorkerAuth))
 	pb.RegisterWorkerServiceServer(grpcServer, transport.Worker{Store: db})
@@ -155,8 +205,15 @@ func safeDatabaseError(err error) string {
 }
 
 func admin(ctx context.Context, db *store.Store, args []string) error {
+	if len(args) == 1 && args[0] == "verify-storage" {
+		out, err := db.VerifyStorageIntegrity(ctx)
+		if err != nil {
+			return fmt.Errorf("storage verification failed: %w", err)
+		}
+		return json.NewEncoder(os.Stdout).Encode(out)
+	}
 	if len(args) != 2 {
-		return errors.New("usage: controller [issue-token OWNER | inspect-token - | revoke-token - | revoke-device W1]")
+		return errors.New("usage: controller [issue-token OWNER | inspect-token - | revoke-token - | revoke-device W1 | verify-storage]")
 	}
 	var out any
 	var err error

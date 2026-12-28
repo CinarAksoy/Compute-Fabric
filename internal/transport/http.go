@@ -3,9 +3,12 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"mime"
@@ -20,6 +23,7 @@ import (
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/store"
+	"github.com/CinarAksoy/Compute-Fabric/internal/workspace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -30,6 +34,24 @@ type HTTP struct {
 	Authority *identity.Authority
 }
 
+const (
+	maxJobBodyBytes      = 16384
+	maxManifestBodyBytes = 512 << 10
+	maxBlobChunkBytes    = 1 << 20
+)
+
+type requestIDKey struct{}
+
+func newRequestID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "req_" + hex.EncodeToString(b[:])
+}
+
+func requestID(w http.ResponseWriter) string {
+	return w.Header().Get("X-Request-Id")
+}
+
 func (h HTTP) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/jobs", h.submit)
@@ -38,8 +60,23 @@ func (h HTTP) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/jobs/{id}/resume", h.resumeJob)
 	mux.HandleFunc("GET /v1/devices", h.devices)
 	mux.HandleFunc("POST /v1/enrollments", h.enroll)
+	mux.HandleFunc("POST /v1/workspace-uploads", h.beginUpload)
+	mux.HandleFunc("GET /v1/workspace-uploads/{id}", h.getUpload)
+	mux.HandleFunc("DELETE /v1/workspace-uploads/{id}", h.cancelUpload)
+	mux.HandleFunc("PATCH /v1/workspace-uploads/{id}/blobs/{digest}", h.uploadBlobChunk)
+	mux.HandleFunc("POST /v1/workspace-uploads/{id}/commit", h.commitSnapshot)
+	mux.HandleFunc("GET /v1/snapshots/{id}", h.getSnapshot)
+	mux.HandleFunc("GET /v1/jobs/{id}/artifacts", h.listArtifacts)
+	mux.HandleFunc("GET /v1/jobs/{id}/artifacts/{artifact_id}", h.getArtifact)
+	mux.HandleFunc("GET /v1/jobs/{id}/artifacts/{artifact_id}/content", h.downloadArtifact)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		rid := newRequestID()
+		w.Header().Set("X-Request-Id", rid)
+		timeout := 5 * time.Second
+		if strings.Contains(r.URL.Path, "/blobs/") || strings.HasSuffix(r.URL.Path, "/content") {
+			timeout = 30 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), requestIDKey{}, rid), timeout)
 		defer cancel()
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -53,10 +90,38 @@ func failure(w http.ResponseWriter, code int, kind, message string) {
 	if code == 401 {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 	}
-	writeJSON(w, code, map[string]string{"code": kind, "message": message})
+	payload := map[string]any{
+		"code":      kind,
+		"message":   message,
+		"retryable": code == 503,
+	}
+	if rid := requestID(w); rid != "" {
+		payload["request_id"] = rid
+	}
+	if code == 503 {
+		payload["retry_after_seconds"] = 1
+	}
+	writeJSON(w, code, payload)
 }
 func invalid(w http.ResponseWriter) { failure(w, 400, "INVALID_ARGUMENT", "Invalid request fields.") }
 func handleError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrExpired):
+		failure(w, 410, "EXPIRED", "Resource has expired.")
+		return
+	case errors.Is(err, store.ErrQuotaExceeded):
+		failure(w, 507, "QUOTA_EXCEEDED", "Storage quota exceeded.")
+		return
+	case errors.Is(err, store.ErrOffsetConflict):
+		failure(w, 409, "OFFSET_CONFLICT", "Upload offset does not match or overlaps with conflicting bytes.")
+		return
+	case errors.Is(err, store.ErrIntegrity):
+		failure(w, 422, "INTEGRITY_ERROR", "Uploaded content failed integrity verification.")
+		return
+	case errors.Is(err, store.ErrStorageUnavailable):
+		failure(w, 503, "UNAVAILABLE", "Artifact storage is temporarily unavailable.")
+		return
+	}
 	switch status.Code(err) {
 	case codes.InvalidArgument:
 		invalid(w)
@@ -65,11 +130,11 @@ func handleError(w http.ResponseWriter, err error) {
 	case codes.PermissionDenied:
 		failure(w, 403, "FORBIDDEN", "Required scope is missing.")
 	case codes.NotFound:
-		failure(w, 404, "NOT_FOUND", "Job not found.")
+		failure(w, 404, "NOT_FOUND", "Resource not found.")
 	case codes.AlreadyExists:
 		failure(w, 409, "IDEMPOTENCY_CONFLICT", "Submission key is already in use.")
 	case codes.FailedPrecondition:
-		failure(w, 409, "STATE_CONFLICT", "Job cannot perform the requested transition in its current state.")
+		failure(w, 409, "STATE_CONFLICT", "Resource cannot perform the requested transition in its current state.")
 	default:
 		failure(w, 503, "UNAVAILABLE", "Controller temporarily unavailable.")
 	}
@@ -152,12 +217,15 @@ func value(d *json.Decoder, depth int) (any, error) {
 	}
 }
 func body(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
+	return bodyLimit(w, r, maxJobBodyBytes)
+}
+func bodyLimit(w http.ResponseWriter, r *http.Request, limit int64) (map[string]any, bool) {
 	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) {
 		failure(w, 415, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json encoded as UTF-8.")
 		return nil, false
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16384))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		failure(w, 413, "PAYLOAD_TOO_LARGE", "Request body too large.")
@@ -232,17 +300,40 @@ var keyPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,128}$`)
 var argumentPattern = regexp.MustCompile(`^(?:[1-9][0-9]{0,5}|1000000)$`)
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
 
+func integer64(v any, lo, hi int64) (int64, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	s := string(n)
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		exponent, err := strconv.Atoi(s[i+1:])
+		if err != nil || exponent > 16384 || exponent < -16384 {
+			return 0, false
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return 0, false
+	}
+	u := r.Num().Int64()
+	return u, u >= lo && u <= hi
+}
+
 func normalize(m map[string]any) (scheduler.Spec, error) {
-	s := scheduler.Spec{Command: "sum", Workspace: "demo", Requirements: scheduler.Requirements{OS: "ANY", Arch: "ANY"}, Retry: scheduler.Retry{Max: 1}}
-	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy", "checkpoint_policy"}) ||
-		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo" && m["command_id"] != "batch") || m["workspace_id"] != "demo" {
+	s := scheduler.Spec{Command: "sum", Workspace: "demo", Arguments: []string{}, Requirements: scheduler.Requirements{OS: "ANY", Arch: "ANY"}, Retry: scheduler.Retry{Max: 1}}
+	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy", "checkpoint_policy", "snapshot"}) ||
+		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo" && m["command_id"] != "batch" && m["command_id"] != "inventory") || m["workspace_id"] != "demo" {
 		return s, scheduler.Invalid()
 	}
 	s.Command = m["command_id"].(string)
 	a, ok := m["arguments"].([]any)
 	expectedArgs := 2
-	if s.Command == "batch" {
+	switch s.Command {
+	case "batch":
 		expectedArgs = 1
+	case "inventory":
+		expectedArgs = 0
 	}
 	if !ok || len(a) != expectedArgs {
 		return s, scheduler.Invalid()
@@ -325,6 +416,23 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 		}
 		s.Checkpoint = &scheduler.CheckpointPolicy{Version: v, FormatVersion: fv, RuntimeVersion: rv}
 	} else if s.Command == "batch" {
+		return s, scheduler.Invalid()
+	}
+	if raw, exists := m["snapshot"]; exists {
+		sn, ok := raw.(map[string]any)
+		if s.Command != "inventory" || !ok || !fields(sn, []string{"snapshot_id", "manifest_digest"}, nil) {
+			return s, scheduler.Invalid()
+		}
+		sid, ok1 := sn["snapshot_id"].(string)
+		digest, ok2 := sn["manifest_digest"].(string)
+		if !ok1 || !ok2 || !scheduler.ValidSHA256(digest) {
+			return s, scheduler.Invalid()
+		}
+		if _, err := scheduler.ParseID(sid, 'S'); err != nil {
+			return s, scheduler.Invalid()
+		}
+		s.Snapshot = &scheduler.SnapshotRef{SnapshotID: sid, ManifestDigest: digest}
+	} else if s.Command == "inventory" {
 		return s, scheduler.Invalid()
 	}
 	s.Timeout, valid = integer(m["timeout_seconds"], 1, 300)
@@ -504,4 +612,396 @@ func (h HTTP) enroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 201, out)
+}
+
+func (h HTTP) beginUpload(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "workspaces:write")
+	if !ok {
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !keyPattern.MatchString(keys[0]) {
+		invalid(w)
+		return
+	}
+	m, ok := bodyLimit(w, r, maxManifestBodyBytes)
+	if !ok {
+		return
+	}
+	if !fields(m, []string{"manifest_version", "manifest_digest", "files"}, []string{"provenance"}) {
+		invalid(w)
+		return
+	}
+	ver, ok := integer(m["manifest_version"], workspace.ManifestVersion, workspace.ManifestVersion)
+	if !ok {
+		invalid(w)
+		return
+	}
+	digest, ok := m["manifest_digest"].(string)
+	if !ok || !scheduler.ValidSHA256(digest) {
+		invalid(w)
+		return
+	}
+	rawFiles, ok := m["files"].([]any)
+	if !ok || len(rawFiles) > workspace.DefaultMaxFiles {
+		invalid(w)
+		return
+	}
+	files := make([]workspace.FileEntry, 0, len(rawFiles))
+	for _, rf := range rawFiles {
+		fm, ok := rf.(map[string]any)
+		if !ok || !fields(fm, []string{"path", "size", "sha256"}, nil) {
+			invalid(w)
+			return
+		}
+		p, ok1 := fm["path"].(string)
+		sz, ok2 := integer64(fm["size"], 0, workspace.DefaultMaxFile)
+		sha, ok3 := fm["sha256"].(string)
+		if !ok1 || !ok2 || !ok3 || !scheduler.ValidSHA256(sha) {
+			invalid(w)
+			return
+		}
+		files = append(files, workspace.FileEntry{Path: p, Size: sz, SHA256: sha})
+	}
+	var prov *workspace.Provenance
+	if rawProv, exists := m["provenance"]; exists {
+		pm, ok := rawProv.(map[string]any)
+		if !ok || !fields(pm, nil, []string{"git_revision", "dirty"}) {
+			invalid(w)
+			return
+		}
+		p := &workspace.Provenance{}
+		if v, has := pm["git_revision"]; has {
+			s, ok := v.(string)
+			if !ok {
+				invalid(w)
+				return
+			}
+			p.GitRevision = s
+		}
+		if v, has := pm["dirty"]; has {
+			b, ok := v.(bool)
+			if !ok {
+				invalid(w)
+				return
+			}
+			p.Dirty = &b
+		}
+		if err := workspace.ValidateProvenance(p); err != nil {
+			invalid(w)
+			return
+		}
+		prov = p
+	}
+	out, err := h.Store.BeginUploadSession(r.Context(), c.Owner, c.Subject, keys[0], int(ver), digest, files, prov)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	code := 201
+	if out.Replayed {
+		code = 200
+	}
+	w.Header().Set("Location", "/v1/workspace-uploads/"+out.SessionID)
+	writeJSON(w, code, out)
+}
+
+func (h HTTP) getUpload(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "workspaces:write")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'U')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetUploadSession(r.Context(), c.Owner, c.Subject, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) cancelUpload(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "workspaces:write")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'U')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	if err := h.Store.CancelUploadSession(r.Context(), c.Owner, c.Subject, id); err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"session_id": store.ID("U", id), "state": "CANCELLED"})
+}
+
+func (h HTTP) uploadBlobChunk(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "workspaces:write")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'U')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	digest := r.PathValue("digest")
+	if !scheduler.ValidSHA256(digest) {
+		invalid(w)
+		return
+	}
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/octet-stream" {
+		failure(w, 415, "UNSUPPORTED_MEDIA_TYPE", "Expected application/octet-stream.")
+		return
+	}
+	rawOff := r.Header.Values("Upload-Offset")
+	if len(rawOff) != 1 {
+		invalid(w)
+		return
+	}
+	offset, err := strconv.ParseInt(rawOff[0], 10, 64)
+	if err != nil || offset < 0 {
+		invalid(w)
+		return
+	}
+	limited := http.MaxBytesReader(w, r.Body, maxBlobChunkBytes)
+	out, err := h.Store.WriteUploadBlobChunk(r.Context(), c.Owner, c.Subject, id, digest, offset, limited, maxBlobChunkBytes)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			failure(w, 413, "PAYLOAD_TOO_LARGE", "Blob chunk exceeds limit.")
+			return
+		}
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) commitSnapshot(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "workspaces:write")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'U')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	if !fields(m, []string{"manifest_digest"}, nil) {
+		invalid(w)
+		return
+	}
+	digest, ok := m["manifest_digest"].(string)
+	if !ok || !scheduler.ValidSHA256(digest) {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.CommitSnapshot(r.Context(), c.Owner, c.Subject, id, digest)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	code := 201
+	if out.Replayed {
+		code = 200
+	}
+	w.Header().Set("Location", "/v1/snapshots/"+out.SnapshotID)
+	writeJSON(w, code, out)
+}
+
+func (h HTTP) getSnapshot(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "workspaces:read")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'S')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetSnapshot(r.Context(), c.Owner, c.Subject, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) listArtifacts(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "artifacts:read")
+	if !ok {
+		return
+	}
+	jobID, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	q := r.URL.Query()
+	var attemptID *int64
+	if rawAtt := q.Get("attempt_id"); rawAtt != "" {
+		aid, err := scheduler.ParseID(rawAtt, 'A')
+		if err != nil {
+			invalid(w)
+			return
+		}
+		attemptID = &aid
+	}
+	limit := 50
+	if rawLim := q.Get("limit"); rawLim != "" {
+		v, err := strconv.Atoi(rawLim)
+		if err != nil || v < 1 || v > 100 {
+			invalid(w)
+			return
+		}
+		limit = v
+	}
+	var cursor int64
+	if rawCur := q.Get("cursor"); rawCur != "" {
+		v, err := strconv.ParseInt(rawCur, 10, 64)
+		if err != nil || v < 0 {
+			invalid(w)
+			return
+		}
+		cursor = v
+	}
+	out, err := h.Store.ListJobArtifacts(r.Context(), c.Owner, c.Subject, jobID, attemptID, limit, cursor)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) getArtifact(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "artifacts:read")
+	if !ok {
+		return
+	}
+	jobID, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	artID, err := scheduler.ParseID(r.PathValue("artifact_id"), 'R')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetJobArtifact(r.Context(), c.Owner, c.Subject, jobID, artID)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func parseByteRange(hdr string, size int64) (start, end int64, hasRange bool, err error) {
+	if hdr == "" {
+		return 0, size - 1, false, nil
+	}
+	if !strings.HasPrefix(hdr, "bytes=") {
+		return 0, 0, true, errors.New("invalid range unit")
+	}
+	spec := strings.TrimPrefix(hdr, "bytes=")
+	if strings.Contains(spec, ",") {
+		return 0, 0, true, errors.New("multi-range not supported")
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 || size == 0 {
+		return 0, 0, true, errors.New("invalid range")
+	}
+	if parts[0] == "" {
+		// Suffix range: bytes=-N
+		suffix, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, 0, true, errors.New("invalid suffix")
+		}
+		if suffix >= size {
+			return 0, size - 1, true, nil
+		}
+		return size - suffix, size - 1, true, nil
+	}
+	s, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || s < 0 || s >= size {
+		return 0, 0, true, errors.New("start out of range")
+	}
+	if parts[1] == "" {
+		return s, size - 1, true, nil
+	}
+	e, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || e < s {
+		return 0, 0, true, errors.New("end out of range")
+	}
+	if e >= size {
+		e = size - 1
+	}
+	return s, e, true, nil
+}
+
+func (h HTTP) downloadArtifact(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "artifacts:read")
+	if !ok {
+		return
+	}
+	jobID, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	artID, err := scheduler.ParseID(r.PathValue("artifact_id"), 'R')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	meta, pf, err := h.Store.OpenJobArtifactContent(r.Context(), c.Owner, c.Subject, jobID, artID)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	defer pf.Close()
+
+	start, end, hasRange, rerr := parseByteRange(r.Header.Get("Range"), meta.Size)
+	if rerr != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
+		failure(w, 416, "RANGE_NOT_SATISFIABLE", "Requested byte range is outside artifact bounds.")
+		return
+	}
+
+	w.Header().Set("Content-Type", meta.MediaType)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("ETag", `"sha256:`+meta.SHA256+`"`)
+	w.Header().Set("X-Content-SHA256", meta.SHA256)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if meta.Size == 0 {
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(200)
+		return
+	}
+	length := end - start + 1
+	if _, err := pf.Seek(start, io.SeekStart); err != nil {
+		handleError(w, err)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	if hasRange {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.Size))
+		w.WriteHeader(206)
+	} else {
+		w.WriteHeader(200)
+	}
+	_, _ = io.CopyBuffer(w, io.LimitReader(pf, length), make([]byte, 32*1024))
 }

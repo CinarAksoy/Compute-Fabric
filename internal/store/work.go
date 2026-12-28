@@ -45,7 +45,7 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		if err != nil {
 			return err
 		}
-		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointVersion {
+		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointVersion || r.GetWorkspaceVersion() > scheduler.WorkspaceVersion {
 			return scheduler.Invalid()
 		}
 		if !d.fresh(now) {
@@ -71,6 +71,10 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 				return err
 			}
 			if spec.Checkpoint != nil && r.GetCheckpointVersion() != scheduler.CheckpointVersion {
+				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
+				return nil
+			}
+			if spec.Snapshot != nil && r.GetWorkspaceVersion() != scheduler.WorkspaceVersion {
 				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
 				return nil
 			}
@@ -102,9 +106,20 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			if err != nil {
 				return err
 			}
-			gpu, eligible := scheduler.SelectDeviceWithCheckpoint(spec.Proto(), &caps, r.GetGpuVersion(), r.GetCheckpointVersion(), now.Sub(*d.Heartbeat), "")
+			gpu, eligible := scheduler.SelectDeviceWithFeatures(spec.Proto(), &caps, r.GetGpuVersion(), r.GetCheckpointVersion(), r.GetWorkspaceVersion(), now.Sub(*d.Heartbeat), "")
 			if !eligible {
 				continue
+			}
+			if j.SnapshotID != nil {
+				var totalBytes int64
+				var expiresAt time.Time
+				err = tx.QueryRow(ctx, "SELECT total_bytes, expires_at FROM snapshots WHERE id=$1", *j.SnapshotID).Scan(&totalBytes, &expiresAt)
+				if err != nil {
+					continue
+				}
+				if uint64(totalBytes) > caps.GetWorkspace().GetMaxSnapshotBytes() {
+					continue
+				}
 			}
 			if j.CurrentCheckpoint != nil {
 				cp, err := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint)
@@ -192,6 +207,9 @@ func (s *Store) Accept(ctx context.Context, w identity.Worker, r *pb.AcceptAttem
 		if (a.ResumeCheckpoint == nil && r.ResumeCheckpointId != nil) || (a.ResumeCheckpoint != nil && r.GetResumeCheckpointId() != ID("C", *a.ResumeCheckpoint)) {
 			return scheduler.Precondition()
 		}
+		if (j.SnapshotID == nil && r.SnapshotId != nil) || (j.SnapshotID != nil && r.GetSnapshotId() != ID("S", *j.SnapshotID)) {
+			return scheduler.Precondition()
+		}
 		if a.State == "RUNNING" {
 			out = &pb.AcceptAttemptResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), Replayed: true, PauseRequested: j.PauseRequested}
 			return nil
@@ -225,13 +243,16 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		if err != nil {
 			return err
 		}
-		if !r.GetConfirmedNeverLaunched() || r.Reason < 1 || r.Reason > 6 {
+		if !r.GetConfirmedNeverLaunched() || r.Reason < 1 || r.Reason > 7 {
 			return scheduler.Invalid()
 		}
 		if r.Detail != nil && !scheduler.ValidDetail(*r.Detail) {
 			return scheduler.Invalid()
 		}
 		if r.Reason == pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE && a.ResumeCheckpoint == nil {
+			return scheduler.Invalid()
+		}
+		if r.Reason == pb.DeclineReason_DECLINE_REASON_STAGING_FAILED && j.SnapshotID == nil {
 			return scheduler.Invalid()
 		}
 		if a.State == "DECLINED" {
@@ -255,6 +276,8 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		nextJobState := "QUEUED"
 		var pauseReason *string
 		var unavailable *string
+		stagingFailures := j.StagingFailures
+		var failureDetail *string
 		if r.Reason == pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE {
 			nextJobState = "PAUSED"
 			reason := "MANUAL"
@@ -264,6 +287,16 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 				detail = *r.Detail
 			}
 			unavailable = &detail
+		} else if r.Reason == pb.DeclineReason_DECLINE_REASON_STAGING_FAILED {
+			stagingFailures++
+			detail := "STAGING_FAILED"
+			if r.Detail != nil {
+				detail = *r.Detail
+			}
+			if stagingFailures >= scheduler.MaxStagingFailures {
+				nextJobState = "FAILED"
+				failureDetail = &detail
+			}
 		} else if j.PauseRequested {
 			nextJobState = "PAUSED"
 			reason := "MANUAL"
@@ -274,8 +307,10 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		}
 		if nextJobState == "PAUSED" {
 			_, err = tx.Exec(ctx, "UPDATE jobs SET state='PAUSED',used=$1,pause_reason=$2,unavailable_reason=$3,pause_requested=false,pause_requested_attempt=NULL WHERE id=$4", j.Used, pauseReason, unavailable, j.ID)
+		} else if nextJobState == "FAILED" {
+			_, err = tx.Exec(ctx, "UPDATE jobs SET state='FAILED',used=$1,staging_failures=$2,failure_detail=$3,pause_requested=false,pause_requested_attempt=NULL WHERE id=$4", j.Used, stagingFailures, failureDetail, j.ID)
 		} else {
-			_, err = tx.Exec(ctx, "UPDATE jobs SET state='QUEUED',used=$1 WHERE id=$2", j.Used, j.ID)
+			_, err = tx.Exec(ctx, "UPDATE jobs SET state='QUEUED',used=$1,staging_failures=$2 WHERE id=$3", j.Used, stagingFailures, j.ID)
 		}
 		if err != nil {
 			return err
@@ -521,6 +556,9 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		result.ProtoReflect().SetUnknown(nil)
 		result.Stdout.ProtoReflect().SetUnknown(nil)
 		result.Stderr.ProtoReflect().SetUnknown(nil)
+		for _, art := range result.Artifacts {
+			art.ProtoReflect().SetUnknown(nil)
+		}
 		if a.Result != nil {
 			var saved pb.Result
 			if err = proto.Unmarshal(a.Result, &saved); err != nil {
@@ -535,13 +573,50 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		if a.State != "RUNNING" && a.State != "CHECKPOINTING" {
 			return scheduler.Precondition()
 		}
+		spec, err := scheduler.ParseSpec(j.Spec)
+		if err != nil {
+			return err
+		}
+		// Verify every referenced artifact belongs to this (job, attempt) and
+		// matches its staged immutable record. Enforce required outputs for
+		// successful inventory runs so a failed upload cannot mark the job SUCCEEDED.
+		var committedArtifactIDs []int64
+		hasInventoryJSON := false
+		for _, art := range result.Artifacts {
+			artID, err := scheduler.ParseID(art.ArtifactId, 'R')
+			if err != nil {
+				return scheduler.Invalid()
+			}
+			var dbName, dbMedia, dbSHA string
+			var dbSize int64
+			err = tx.QueryRow(ctx, "SELECT name, media_type, size, sha256 FROM artifacts WHERE id=$1 AND job=$2 AND attempt=$3", artID, j.ID, a.ID).Scan(&dbName, &dbMedia, &dbSize, &dbSHA)
+			if err != nil {
+				return scheduler.Precondition()
+			}
+			if dbName != art.Name || dbMedia != art.MediaType || uint64(dbSize) != art.Size || dbSHA != art.Sha256 {
+				return scheduler.Precondition()
+			}
+			if dbName == "inventory.json" {
+				hasInventoryJSON = true
+			}
+			committedArtifactIDs = append(committedArtifactIDs, artID)
+		}
 		jobState, attemptState := "SUCCEEDED", "SUCCEEDED"
 		if r.Result.Outcome != pb.ResultOutcome_RESULT_OUTCOME_EXITED || r.Result.GetExitCode() != 0 {
-			spec, err := scheduler.ParseSpec(j.Spec)
-			if err != nil {
-				return err
-			}
 			jobState, attemptState = scheduler.AfterFailure(spec, j.Used, false), "FAILED"
+		} else if spec.Command == "inventory" && !hasInventoryJSON {
+			return scheduler.Invalid()
+		}
+		if len(committedArtifactIDs) > 0 {
+			exp := now.Add(s.storage.ArtifactTTL)
+			for _, artID := range committedArtifactIDs {
+				if _, err = tx.Exec(ctx, "UPDATE artifacts SET committed=true, expires_at=$1 WHERE id=$2", exp, artID); err != nil {
+					return err
+				}
+				if _, err = tx.Exec(ctx, "UPDATE artifact_uploads SET state='COMMITTED' WHERE artifact_id=$1", artID); err != nil {
+					return err
+				}
+			}
 		}
 		payload, err := proto.Marshal(result)
 		if err != nil {
@@ -550,8 +625,11 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		if _, err = tx.Exec(ctx, "UPDATE attempts SET state=$1,result=$2,ack_job=$3 WHERE id=$4", attemptState, payload, jobState, a.ID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL WHERE id=$2", jobState, j.ID); err != nil {
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL,failure_detail=$2 WHERE id=$3", jobState, result.FailureDetail, j.ID); err != nil {
 			return err
+		}
+		if len(committedArtifactIDs) > 0 {
+			recordAudit(ctx, tx, now, "worker", j.Owner, j.Subject, "artifacts.commit_with_result", ID("A", a.ID), attemptState, "")
 		}
 		out = &pb.ReportResultResponse{JobState: scheduler.JobState(jobState), AttemptState: scheduler.AttemptState(attemptState)}
 		return nil

@@ -16,6 +16,8 @@ import (
 
 type Job struct {
 	ID                 int64
+	Owner              string
+	Subject            string
 	State              string
 	Spec               []byte
 	Used               int
@@ -28,6 +30,9 @@ type Job struct {
 	PauseCount         int
 	ZeroProgressPauses int
 	UnavailableReason  *string
+	SnapshotID         *int64
+	StagingFailures    int
+	FailureDetail      *string
 }
 
 type Attempt struct {
@@ -93,13 +98,13 @@ func (c Checkpoint) JSON() map[string]any {
 	}
 }
 
-const jobFields = "id,state,spec,used,latest,fence,current_checkpoint,pause_reason,pause_requested,pause_requested_attempt,pause_count,zero_progress_pauses,unavailable_reason"
+const jobFields = "id,owner,subject,state,spec,used,latest,fence,current_checkpoint,pause_reason,pause_requested,pause_requested_attempt,pause_count,zero_progress_pauses,unavailable_reason,snapshot_id,staging_failures,failure_detail"
 const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id,resume_checkpoint,committed_checkpoint,pause_reason,checkpoint_payload,decline_detail"
 const checkpointFields = "id,job,attempt,device,generation,format_version,runtime_version,processed_records,total_records,input_digest,manifest_digest,segment_count,total_bytes,pause_reason,created_at"
 
 func scanJob(row pgx.Row) (Job, error) {
 	var j Job
-	err := row.Scan(&j.ID, &j.State, &j.Spec, &j.Used, &j.Latest, &j.Fence, &j.CurrentCheckpoint, &j.PauseReason, &j.PauseRequested, &j.PauseRequestedAtt, &j.PauseCount, &j.ZeroProgressPauses, &j.UnavailableReason)
+	err := row.Scan(&j.ID, &j.Owner, &j.Subject, &j.State, &j.Spec, &j.Used, &j.Latest, &j.Fence, &j.CurrentCheckpoint, &j.PauseReason, &j.PauseRequested, &j.PauseRequestedAtt, &j.PauseCount, &j.ZeroProgressPauses, &j.UnavailableReason, &j.SnapshotID, &j.StagingFailures, &j.FailureDetail)
 	return j, err
 }
 
@@ -134,8 +139,39 @@ func (s *Store) Submit(ctx context.Context, owner, subject, key string, canonica
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		err = tx.QueryRow(ctx, "INSERT INTO jobs(owner,subject,submission_key,spec,fingerprint) VALUES($1,$2,$3,$4,$5) RETURNING id", owner, subject, key, canonical, Digest(string(canonical))).Scan(&n)
+		spec, err := scheduler.ParseSpec(canonical)
+		if err != nil {
+			return err
+		}
+		var snapID *int64
+		if spec.Snapshot != nil {
+			sid, err := scheduler.ParseID(spec.Snapshot.SnapshotID, 'S')
+			if err != nil {
+				return scheduler.Invalid()
+			}
+			var digest string
+			var expiresAt time.Time
+			err = tx.QueryRow(ctx, "SELECT manifest_digest, expires_at FROM snapshots WHERE id=$1 AND owner=$2 AND subject=$3", sid, owner, subject).Scan(&digest, &expiresAt)
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Foreign or nonexistent snapshot returns 404 so other subjects cannot enumerate snapshots.
+				return missing()
+			}
+			if err != nil {
+				return err
+			}
+			if !now.Before(expiresAt) {
+				return ErrExpired
+			}
+			if digest != spec.Snapshot.ManifestDigest {
+				return scheduler.Invalid()
+			}
+			snapID = &sid
+		}
+		err = tx.QueryRow(ctx, "INSERT INTO jobs(owner,subject,submission_key,spec,fingerprint,snapshot_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", owner, subject, key, canonical, Digest(string(canonical)), snapID).Scan(&n)
 		id = ID("J", n)
+		if err == nil && snapID != nil {
+			recordAudit(ctx, tx, now, "caller", owner, subject, "job.submit_snapshot", id, "ok", spec.Snapshot.SnapshotID)
+		}
 		return err
 	})
 	return
@@ -153,6 +189,9 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 		}
 		if j.PauseRequested {
 			out["pause_pending"] = true
+		}
+		if j.FailureDetail != nil {
+			out["failure_detail"] = *j.FailureDetail
 		}
 		var cp *Checkpoint
 		if j.CurrentCheckpoint != nil {
@@ -222,6 +261,22 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 			}
 			if r.LocalStopReason != nil {
 				result["local_stop_reason"] = *r.LocalStopReason
+			}
+			if r.FailureDetail != nil {
+				result["failure_detail"] = *r.FailureDetail
+			}
+			if len(r.Artifacts) > 0 {
+				arts := make([]map[string]any, 0, len(r.Artifacts))
+				for _, art := range r.Artifacts {
+					arts = append(arts, map[string]any{
+						"artifact_id": art.ArtifactId,
+						"name":        art.Name,
+						"media_type":  art.MediaType,
+						"size":        art.Size,
+						"sha256":      art.Sha256,
+					})
+				}
+				result["artifacts"] = arts
 			}
 			attempt["result"] = result
 		}

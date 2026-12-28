@@ -141,10 +141,11 @@ def validate_shared_examples(document, pool, examples):
 
     gpu = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["gpuCompleted"]["value"]
     device = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["gpu"]["value"]["devices"][0]
-    gpu_offer = examples["ClaimWorkResponse"][2].offer
-    gpu_accept = examples["AcceptAttemptRequest"][-1]
-    gpu_report = examples["ReportResultRequest"][-1]
-    gpu_caps = examples["HeartbeatRequest"][1].capabilities.gpu
+    gpu_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.job.command_id == "gpu_demo")
+    gpu_accept = next(r for r in examples["AcceptAttemptRequest"] if r.HasField("selected_gpu_id"))
+    gpu_report = next(r for r in examples["ReportResultRequest"] if r.attempt == gpu_offer.attempt)
+    gpu_caps = next(r.capabilities.gpu for r in examples["HeartbeatRequest"] if r.capabilities.HasField("gpu"))
+    gpu_claim = next(r for r in examples["ClaimWorkRequest"] if r.gpu_version == 1)
     gpu_spec = MessageToDict(gpu_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
     gpu_spec["requirements"]["os"] = gpu_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
     gpu_spec["requirements"]["architecture"] = gpu_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
@@ -153,7 +154,7 @@ def validate_shared_examples(document, pool, examples):
     gpu_result = gpu["latest_attempt"]["result"]
     gpu_output = json.loads(gpu_report.result.stdout.data)
     if not (
-        examples["ClaimWorkRequest"][1].gpu_version == 1 == gpu_caps.version
+        gpu_claim.gpu_version == 1 == gpu_caps.version
         and gpu_offer.attempt == gpu_accept.attempt == gpu_report.attempt
         and gpu["job_id"] == gpu_offer.attempt.job_id
         and gpu["latest_attempt"]["attempt_id"] == gpu_offer.attempt.attempt_id
@@ -169,11 +170,12 @@ def validate_shared_examples(document, pool, examples):
 
     batch = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batchPaused"]["value"]
     batch_device = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batch"]["value"]["devices"][0]
-    batch_offer = examples["ClaimWorkResponse"][-1].offer
+    batch_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.job.command_id == "batch")
     batch_begin = examples["BeginCheckpointRequest"][-1]
     batch_commit = examples["CommitCheckpointRequest"][-1]
     batch_commit_resp = examples["CommitCheckpointResponse"][-1]
-    batch_caps = examples["HeartbeatRequest"][-1].capabilities.checkpoint
+    batch_caps = next(r.capabilities.checkpoint for r in examples["HeartbeatRequest"] if r.capabilities.HasField("checkpoint"))
+    batch_claim = next(r for r in examples["ClaimWorkRequest"] if r.checkpoint_version == 1)
     batch_spec = MessageToDict(batch_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
     batch_spec["requirements"]["os"] = batch_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
     batch_spec["requirements"]["architecture"] = batch_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
@@ -183,7 +185,7 @@ def validate_shared_examples(document, pool, examples):
     if batch_spec != batch["spec"] or MessageToDict(batch_caps, preserving_proto_field_name=True, always_print_fields_with_no_presence=True) != batch_device["capabilities"]["checkpoint"]:
         raise ValueError("Batch normalized request or checkpoint capability examples disagree")
     if not (
-        examples["ClaimWorkRequest"][-1].checkpoint_version == 1 == batch_caps.version
+        batch_claim.checkpoint_version == 1 == batch_caps.version
         and batch_offer.attempt == batch_begin.attempt == batch_commit.attempt
         and batch["job_id"] == batch_offer.attempt.job_id
         and batch["latest_attempt"]["attempt_id"] == batch_offer.attempt.attempt_id
@@ -195,6 +197,41 @@ def validate_shared_examples(document, pool, examples):
     ):
         raise ValueError("Worked HTTP and protobuf batch checkpoint examples disagree")
     print("Batch checkpoint capability, version, normalized request, manifest, and commit examples agree")
+
+    inv = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["inventoryCompleted"]["value"]
+    inv_device = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["inventory"]["value"]["devices"][0]
+    inv_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.job.command_id == "inventory")
+    inv_accept = next(r for r in examples["AcceptAttemptRequest"] if r.HasField("snapshot_id"))
+    inv_manifest = examples["GetSnapshotManifestResponse"][-1]
+    inv_blob = examples["ReadSnapshotBlobChunkResponse"][-1]
+    inv_commit_art = examples["CommitArtifactResponse"][-1]
+    inv_report = next(r for r in examples["ReportResultRequest"] if r.attempt == inv_offer.attempt)
+    inv_caps = next(r.capabilities.workspace for r in examples["HeartbeatRequest"] if r.capabilities.HasField("workspace"))
+    inv_claim = next(r for r in examples["ClaimWorkRequest"] if r.workspace_version == 1)
+    inv_spec = MessageToDict(inv_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    inv_spec["requirements"]["os"] = inv_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
+    inv_spec["requirements"]["architecture"] = inv_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
+    inv_caps_dict = MessageToDict(inv_caps, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    inv_caps_dict["max_snapshot_bytes"] = int(inv_caps_dict["max_snapshot_bytes"])
+    inv_caps_dict["max_artifact_bytes"] = int(inv_caps_dict["max_artifact_bytes"])
+    if inv_spec != inv["spec"] or inv_caps_dict != inv_device["capabilities"]["workspace"]:
+        raise ValueError("Inventory normalized request or workspace capability examples disagree")
+    art_dict = MessageToDict(inv_commit_art.artifact, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    art_dict["size"] = int(art_dict["size"])
+    if not (
+        inv_claim.workspace_version == 1 == inv_caps.version
+        and inv_offer.attempt == inv_accept.attempt == inv_report.attempt
+        and inv_accept.snapshot_id == inv_offer.job.snapshot.snapshot_id == inv_manifest.snapshot_id
+        and inv_manifest.manifest_digest == inv_offer.job.snapshot.manifest_digest
+        and len(inv_blob.data) == inv_manifest.files[0].size
+        and inv["job_id"] == inv_offer.attempt.job_id
+        and inv["latest_attempt"]["attempt_id"] == inv_offer.attempt.attempt_id
+        and inv["latest_attempt"]["result"]["artifacts"] == [art_dict]
+        and len(inv_report.result.artifacts) == 1
+        and inv_report.result.artifacts[0] == inv_commit_art.artifact
+    ):
+        raise ValueError("Worked HTTP and protobuf inventory snapshot/artifact examples disagree")
+    print("Workspace snapshot, capability, version, manifest, blob transfer, and artifact examples agree")
 
 
 def validate_enrollment_example(document):

@@ -233,6 +233,9 @@ func (s *Store) Devices(ctx context.Context, owner string) (out []map[string]any
 				if c.Checkpoint != nil {
 					item["capabilities"].(map[string]any)["checkpoint"] = map[string]any{"version": c.Checkpoint.Version, "format_version": c.Checkpoint.FormatVersion, "runtime_version": c.Checkpoint.RuntimeVersion}
 				}
+				if c.Workspace != nil {
+					item["capabilities"].(map[string]any)["workspace"] = map[string]any{"version": c.Workspace.Version, "max_snapshot_bytes": c.Workspace.MaxSnapshotBytes, "max_artifact_bytes": c.Workspace.MaxArtifactBytes}
+				}
 			}
 			out = append(out, item)
 		}

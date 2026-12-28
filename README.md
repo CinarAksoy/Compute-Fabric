@@ -29,8 +29,8 @@ One root `go.mod` gives the executables a shared dependency list. Each directory
 
 | Directory | What belongs here |
 | --- | --- |
-| `cmd/{fabric,controller,worker,sum,gpu_demo,batch}/` | CLI, Controller, Worker, standalone CPU demo, opt-in NVIDIA CUDA demo, and cooperative checkpoint batch executable. |
-| `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, checkpoint, artifact, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
+| `cmd/{fabric,controller,worker,sum,gpu_demo,batch,inventory}/` | CLI, Controller, Worker, standalone CPU demo, opt-in NVIDIA CUDA demo, cooperative checkpoint batch executable, and allowlisted snapshot inventory executable. |
+| `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, checkpoint, workspace, artifact, client, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
 | `proto/` and `api/` | Versioned Worker protocol definitions and HTTP API contracts, respectively. |
 | `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and MCP adapter. |
 | `apps/{dashboard,tray}/` and `deploy/` | Future user interfaces and deployment files. |
@@ -47,6 +47,7 @@ One root `go.mod` gives the executables a shared dependency list. Each directory
 | [Proposed interfaces](docs/interfaces.md) | CLI examples, Python SDK sketch, REST and MCP operations |
 | [Controller v1 contract](docs/contracts/controller-v1.md) | CPU and versioned GPU job API, Worker messages, state transitions, failure cases and verification |
 | [Worker and CLI local setup](docs/worker-local.md) | Enroll a Worker, submit `sum`, stop locally and retrieve results |
+| [Programmatic agent client guide](docs/agent-client.md) | Scoped Go client operations for snapshots, resumable transfers, verified artifacts, and backup/restore |
 | [Delivery and acceptance](docs/roadmap.md) | First demo, development order, open decisions, and measurable release gates |
 
 The English guides organize the [original Turkish product and technical design, v1.0](Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf), dated 12 December 2026, by Çınar Aksoy.

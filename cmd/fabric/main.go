@@ -28,11 +28,20 @@ type output struct {
 	Data      []byte `json:"data"`
 	Truncated bool   `json:"truncated"`
 }
+type artifactRef struct {
+	ID        string `json:"artifact_id"`
+	Name      string `json:"name"`
+	MediaType string `json:"media_type"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+}
 type result struct {
 	Outcome         string `json:"outcome"`
 	ExitCode        *int32 `json:"exit_code"`
 	LocalStopReason string `json:"local_stop_reason"`
+	FailureDetail   string `json:"failure_detail"`
 	Stdout, Stderr  output
+	Artifacts       []artifactRef `json:"artifacts"`
 }
 type checkpointInfo struct {
 	ID               string `json:"checkpoint_id"`
@@ -203,8 +212,14 @@ func run(args []string) error {
 				if r.LocalStopReason != "" {
 					fmt.Println("Interruption:", r.LocalStopReason)
 				}
+				if r.FailureDetail != "" {
+					fmt.Println("Failure detail:", r.FailureDetail)
+				}
 				if r.ExitCode != nil {
 					fmt.Println("Exit code:", *r.ExitCode)
+				}
+				for _, art := range r.Artifacts {
+					fmt.Printf("Artifact: %s %s (%s, %d bytes, sha256=%s)\n", art.ID, art.Name, art.MediaType, art.Size, art.SHA256)
 				}
 				fmt.Printf("stdout (truncated=%t):\n", r.Stdout.Truncated)
 				os.Stdout.Write(r.Stdout.Data)

@@ -123,6 +123,10 @@ func run(args []string) error {
 		if batchExecutable != "" && !filepath.IsAbs(batchExecutable) {
 			return errors.New("FABRIC_BATCH_EXECUTABLE must be an absolute path")
 		}
+		inventoryExecutable := os.Getenv("FABRIC_INVENTORY_EXECUTABLE")
+		if inventoryExecutable != "" && !filepath.IsAbs(inventoryExecutable) {
+			return errors.New("FABRIC_INVENTORY_EXECUTABLE must be an absolute path")
+		}
 		identity, pair, err := client.LoadIdentity(dir, h.Roots)
 		if err != nil {
 			return err
@@ -143,7 +147,7 @@ func run(args []string) error {
 		if err = os.Remove(filepath.Join(dir, "stop")); err != nil && !os.IsNotExist(err) {
 			return errors.New("cannot clear owner stop")
 		}
-		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable, BatchExecutable: batchExecutable}
+		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable, BatchExecutable: batchExecutable, InventoryExecutable: inventoryExecutable}
 		return w.Run(ctx)
 	default:
 		return errors.New("unknown Worker command")

@@ -347,8 +347,11 @@ func TestCheckpointUpgradeFromSchema2(t *testing.T) {
 	beforeGPU := h.job(gpuID)
 
 	h.stop()
-	// Revert schema 3 objects to simulate a populated schema-2 database.
+	// Revert schema 4 and schema 3 objects to simulate a populated schema-2 database.
 	h.exec(`
+		ALTER TABLE jobs DROP COLUMN snapshot_id, DROP COLUMN staging_failures, DROP COLUMN failure_detail;
+		DROP TABLE audit_events, artifact_uploads, artifacts, upload_session_blobs, upload_sessions, snapshot_blobs, snapshots, blobs;
+		DROP SEQUENCE artifact_upload_ids, artifact_ids, snapshot_ids, upload_session_ids;
 		DROP TABLE job_controls;
 		ALTER TABLE attempts DROP COLUMN resume_checkpoint, DROP COLUMN committed_checkpoint, DROP COLUMN pause_reason, DROP COLUMN checkpoint_payload, DROP COLUMN decline_detail;
 		ALTER TABLE jobs DROP COLUMN current_checkpoint, DROP COLUMN pause_reason, DROP COLUMN pause_requested, DROP COLUMN pause_requested_attempt, DROP COLUMN pause_count, DROP COLUMN zero_progress_pauses, DROP COLUMN unavailable_reason;
@@ -362,10 +365,10 @@ func TestCheckpointUpgradeFromSchema2(t *testing.T) {
 		ALTER TABLE jobs ADD CONSTRAINT jobs_state_check CHECK (state IN ('QUEUED','LEASED','RUNNING','SUCCEEDED','FAILED','LOST'));
 		ALTER TABLE attempts DROP CONSTRAINT attempts_state_check;
 		ALTER TABLE attempts ADD CONSTRAINT attempts_state_check CHECK (state IN ('OFFERED','RUNNING','DECLINED','EXPIRED','SUCCEEDED','FAILED','LOST'));
-		DELETE FROM fabric_schema WHERE version=3;
+		DELETE FROM fabric_schema WHERE version >= 3;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 3)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 4)
 	equal(t, h.job(cpuID), beforeCPU)
 	equal(t, h.job(gpuID), beforeGPU)
 	// Submission replay preserves original IDs.

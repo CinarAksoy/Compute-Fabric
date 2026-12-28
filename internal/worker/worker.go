@@ -46,6 +46,11 @@ type Worker struct {
 	GPUExecutable                                   string
 	BatchExecutable                                 string
 	BatchExtraArgs                                  []string // Test-only pacing/barrier flags; never populated from job args.
+	InventoryExecutable                             string
+	MaxSnapshotBytes                                uint64
+	MaxArtifactBytes                                uint64
+	HookAfterStaging                                func(ref *pb.AttemptRef, inputDir string) error // Test hook.
+	HookFailArtifactUpload                          bool                                            // Test hook.
 	CheckpointGrace                                 time.Duration
 	ManualCheckpointGrace                           time.Duration
 	activityRefresh                                 chan chan bool
@@ -157,6 +162,14 @@ func (w *Worker) capabilities() *pb.Capabilities {
 		}
 		c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: "batch", WorkspaceId: "demo"})
 	}
+	if w.InventoryExecutable != "" && w.inventoryRunner().Configured() {
+		c.Workspace = &pb.WorkspaceCapabilities{
+			Version:          scheduler.WorkspaceVersion,
+			MaxSnapshotBytes: w.maxSnapshotBytes(),
+			MaxArtifactBytes: w.maxArtifactBytes(),
+		}
+		c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: "inventory", WorkspaceId: "demo"})
+	}
 	return c
 }
 func (w *Worker) gpuRunner() execution.Runner {
@@ -167,6 +180,11 @@ func (w *Worker) gpuRunner() execution.Runner {
 func (w *Worker) batchRunner() execution.Runner {
 	runner := w.Runner
 	runner.Executable = w.BatchExecutable
+	return runner
+}
+func (w *Worker) inventoryRunner() execution.Runner {
+	runner := w.Runner
+	runner.Executable = w.InventoryExecutable
 	return runner
 }
 func (w *Worker) available(ctx context.Context, busy bool) pb.Availability {
@@ -365,6 +383,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		reply, err := w.Client.ClaimWork(call, &pb.ClaimWorkRequest{
 			GpuVersion:        caps.GetGpu().GetVersion(),
 			CheckpointVersion: caps.GetCheckpoint().GetVersion(),
+			WorkspaceVersion:  caps.GetWorkspace().GetVersion(),
 		})
 		cancel()
 		if err != nil {
@@ -453,6 +472,11 @@ func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) b
 		}
 		_, err := demo.BatchArguments(j.Arguments)
 		return err == nil
+	case "inventory":
+		if w.InventoryExecutable == "" || !w.inventoryRunner().Ready() || j.Snapshot == nil || len(j.Arguments) != 0 {
+			return false
+		}
+		return scheduler.ValidSHA256(j.Snapshot.ManifestDigest)
 	default:
 		_, err := demo.Sum(j.Arguments)
 		return err == nil
@@ -566,13 +590,18 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		id := resume.CheckpointId
 		resumeID = &id
 	}
+	var snapshotID *string
+	if snap := offer.Job.GetSnapshot(); snap != nil {
+		id := snap.SnapshotId
+		snapshotID = &id
+	}
 	reason := pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
 	var deadline, grantStart time.Duration
 	var manualPause atomic.Bool
 	for execution.Clock() < offerEnd && w.refreshJob(ctx, offer.Job, selected) {
 		grantStart = execution.Clock()
 		call, cancel := rpcContext(ctx, offerEnd)
-		ack, err := w.Client.AcceptAttempt(call, &pb.AcceptAttemptRequest{Attempt: ref, SelectedGpuId: offer.SelectedGpuId, ResumeCheckpointId: resumeID})
+		ack, err := w.Client.AcceptAttempt(call, &pb.AcceptAttemptRequest{Attempt: ref, SelectedGpuId: offer.SelectedGpuId, ResumeCheckpointId: resumeID, SnapshotId: snapshotID})
 		cancel()
 		if err == nil {
 			deadline = grantDeadline(grantStart, ack.Grant, scheduler.LeaseDuration) - stopMargin
@@ -613,6 +642,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	runCtx, cancel := context.WithCancel(ctx)
 	renewed := make(chan struct{})
 	isBatch := offer.Job.GetCommandId() == "batch"
+	isInventory := offer.Job.GetCommandId() == "inventory"
 	go func() { defer close(renewed); w.renew(runCtx, ref, grantStart, &liveUntil, &manualPause) }()
 
 	var ownerInterrupted atomic.Bool
@@ -625,6 +655,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	var runner execution.Runner
 	var args []string
 	var layout checkpoint.Layout
+	var staged attemptWorkspace
 	if isBatch {
 		var layoutErr error
 		layout, layoutErr = checkpoint.PrepareLayout(w.Runner.Workspace, ref.JobId, ref.AttemptId)
@@ -654,6 +685,33 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		}
 		if len(w.BatchExtraArgs) > 0 {
 			args = append(args, w.BatchExtraArgs...)
+		}
+	} else if isInventory {
+		var stageErr error
+		staged, stageErr = w.stageSnapshot(runCtx, ref, offer.Job.Snapshot, &liveUntil, &ownerInterrupted)
+		if stageErr != nil {
+			slog.Warn("snapshot staging failed before launch", "attempt", ref.AttemptId, "error", stageErr.Error())
+			if ownerInterrupted.Load() && w.Idle != nil {
+				w.Idle.Reset(execution.Clock())
+			}
+			cancel()
+			<-renewed
+			declineReason := pb.DeclineReason_DECLINE_REASON_STAGING_FAILED
+			if ownerInterrupted.Load() || !w.idleAllowed() {
+				declineReason = pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
+			}
+			w.declineWithDetail(ref, declineReason, sanitizeDetail(stageErr))
+			return
+		}
+		runner = w.inventoryRunner()
+		runner.Workspace = staged.Scratch
+		args = []string{
+			"--input", staged.Input,
+			"--output", staged.Output,
+			"--job-id", ref.JobId,
+			"--attempt-id", ref.AttemptId,
+			"--snapshot-id", offer.Job.Snapshot.SnapshotId,
+			"--manifest-digest", offer.Job.Snapshot.ManifestDigest,
 		}
 	} else {
 		runner, args = w.Runner, offer.Job.Arguments
@@ -740,11 +798,14 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	if ownerInterrupted.Load() && w.Idle != nil {
 		w.Idle.Reset(execution.Clock())
 	}
-	cancel()
-	<-renewed
 	if errors.Is(err, execution.ErrNotLaunched) {
+		cancel()
+		<-renewed
 		if isBatch {
 			checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
+		}
+		if isInventory {
+			staged.Cleanup()
 		}
 		if checkpointUnavailable.Load() {
 			detail, _ := checkpointUnavailableDetail.Load().(string)
@@ -759,10 +820,39 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		return
 	}
 	if err != nil {
+		cancel()
+		<-renewed
+		if isInventory {
+			staged.Cleanup()
+		}
 		w.unsafe.Store(true)
 		slog.Error("process cleanup uncertain; admission blocked", "attempt", ref.AttemptId)
 		return
 	}
+
+	// Keep the lease active while uploading bounded declared outputs for
+	// snapshot-backed jobs, then stop lease renewal and clean up the private attempt dir.
+	if isInventory {
+		succeeded := outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == 0
+		if outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED {
+			arts, uploadErr := w.uploadDeclaredArtifacts(runCtx, ref, offer.Job.CommandId, staged.Output, succeeded, &liveUntil)
+			if uploadErr != nil {
+				slog.Error("artifact upload failed", "attempt", ref.AttemptId, "error", uploadErr.Error())
+				if succeeded {
+					// A failed required upload must never produce a SUCCEEDED job.
+					outcome.Outcome = pb.ResultOutcome_RESULT_OUTCOME_TRANSFER_FAILED
+					outcome.ExitCode = nil
+					detail := sanitizeDetail(uploadErr)
+					outcome.FailureDetail = &detail
+				}
+			} else if len(arts) > 0 {
+				outcome.Artifacts = arts
+			}
+		}
+		staged.Cleanup()
+	}
+	cancel()
+	<-renewed
 
 	// Cooperative checkpoint path for batch jobs.
 	if isBatch && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == int32(checkpoint.ExitCodeCheckpointed) {

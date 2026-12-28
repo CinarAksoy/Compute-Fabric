@@ -106,20 +106,20 @@ func pki(t *testing.T, dir string) (*x509.CertPool, tls.Certificate) {
 }
 
 type harness struct {
-	t                                       *testing.T
-	dir, state, workspace, cliState         string
-	controller, worker, fabric, sum, helper string
-	controllerEnv, workerEnv, cliEnv        []string
-	httpAddr, grpcAddr                      string
-	roots                                   *x509.CertPool
-	pair                                    tls.Certificate
-	db                                      *pgx.Conn
-	ctl, work                               *exec.Cmd
-	ctlLog, workerLog                       string
-	http                                    *client.HTTP
-	proxy                                   *httptest.Server
-	drop                                    atomic.Bool
-	dropPath                                atomic.Value
+	t                                            *testing.T
+	dir, state, workspace, cliState, artifactDir string
+	controller, worker, fabric, sum, helper      string
+	controllerEnv, workerEnv, cliEnv             []string
+	httpAddr, grpcAddr                           string
+	roots                                        *x509.CertPool
+	pair                                         tls.Certificate
+	db                                           *pgx.Conn
+	ctl, work                                    *exec.Cmd
+	ctlLog, workerLog                            string
+	http                                         *client.HTTP
+	proxy                                        *httptest.Server
+	drop                                         atomic.Bool
+	dropPath                                     atomic.Value
 }
 
 func newHarness(t *testing.T) *harness {
@@ -162,22 +162,25 @@ func newHarness(t *testing.T) *harness {
 		}
 		return path
 	}
-	h := &harness{t: t, dir: dir, state: filepath.Join(dir, "worker-state"), workspace: filepath.Join(dir, "demo"), cliState: filepath.Join(dir, "cli-state"), db: db, httpAddr: port(t), grpcAddr: port(t)}
+	h := &harness{t: t, dir: dir, state: filepath.Join(dir, "worker-state"), workspace: filepath.Join(dir, "demo"), cliState: filepath.Join(dir, "cli-state"), artifactDir: filepath.Join(dir, "artifacts"), db: db, httpAddr: port(t), grpcAddr: port(t)}
 	h.controller = build("controller", "./cmd/controller")
 	h.worker = build("worker", "./cmd/worker")
 	h.fabric = build("fabric", "./cmd/fabric")
 	h.sum = build("sum", "./cmd/sum")
 	h.helper = build("process", "./tests/helpers/process")
 	must(t, os.Mkdir(h.workspace, 0700))
+	must(t, os.Mkdir(h.artifactDir, 0700))
 	h.roots, h.pair = pki(t, dir)
 	digest := sha256.Sum256([]byte(callerToken))
 	foreignDigest := sha256.Sum256([]byte("runtime-foreign-caller"))
+	limitedDigest := sha256.Sum256([]byte("runtime-no-artifacts"))
 	callers, _ := json.Marshal([]map[string]any{
-		{"owner": "runtime-owner", "subject": "runtime-cli", "sha256": hex.EncodeToString(digest[:]), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read"}},
-		{"owner": "runtime-owner", "subject": "foreign-cli", "sha256": hex.EncodeToString(foreignDigest[:]), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read"}},
+		{"owner": "runtime-owner", "subject": "runtime-cli", "sha256": hex.EncodeToString(digest[:]), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read"}},
+		{"owner": "runtime-owner", "subject": "foreign-cli", "sha256": hex.EncodeToString(foreignDigest[:]), "scopes": []string{"jobs:submit", "jobs:read", "jobs:control", "devices:read", "workspaces:write", "workspaces:read", "artifacts:read"}},
+		{"owner": "runtime-owner", "subject": "runtime-cli", "sha256": hex.EncodeToString(limitedDigest[:]), "scopes": []string{"jobs:submit", "jobs:read", "devices:read"}},
 	})
 	must(t, os.WriteFile(filepath.Join(dir, "callers.json"), callers, 0600))
-	h.controllerEnv = append(os.Environ(), "FABRIC_DATABASE_URL="+u.String(), "FABRIC_HTTP_ADDR="+h.httpAddr, "FABRIC_GRPC_ADDR="+h.grpcAddr, "FABRIC_TLS_CERT="+filepath.Join(dir, "server.pem"), "FABRIC_TLS_KEY="+filepath.Join(dir, "server.key"), "FABRIC_CA_CERT="+filepath.Join(dir, "ca.pem"), "FABRIC_CA_KEY="+filepath.Join(dir, "ca.key"), "FABRIC_CALLERS_FILE="+filepath.Join(dir, "callers.json"))
+	h.controllerEnv = append(os.Environ(), "FABRIC_DATABASE_URL="+u.String(), "FABRIC_HTTP_ADDR="+h.httpAddr, "FABRIC_GRPC_ADDR="+h.grpcAddr, "FABRIC_TLS_CERT="+filepath.Join(dir, "server.pem"), "FABRIC_TLS_KEY="+filepath.Join(dir, "server.key"), "FABRIC_CA_CERT="+filepath.Join(dir, "ca.pem"), "FABRIC_CA_KEY="+filepath.Join(dir, "ca.key"), "FABRIC_CALLERS_FILE="+filepath.Join(dir, "callers.json"), "FABRIC_ARTIFACT_DIR="+h.artifactDir)
 	h.http, err = client.NewHTTP("https://"+h.httpAddr, filepath.Join(dir, "ca.pem"))
 	must(t, err)
 	h.dropPath.Store("")

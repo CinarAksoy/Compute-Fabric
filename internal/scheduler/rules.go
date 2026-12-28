@@ -49,6 +49,12 @@ const MaxZeroProgressPauses = 2
 const MaxCheckpointSegments = 1000
 const MaxCheckpointTotalBytes uint64 = 256 << 20
 
+const WorkspaceVersion uint32 = 1
+const DefaultMaxSnapshotBytes uint64 = 64 << 20
+const DefaultMaxArtifactBytes uint64 = 16 << 20
+const MaxWorkerChunkBytes uint32 = 32768
+const MaxStagingFailures = 3
+
 var gpuIDPattern = regexp.MustCompile(`^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -59,6 +65,11 @@ type CheckpointPolicy struct {
 	Version        uint32 `json:"version"`
 	FormatVersion  uint32 `json:"format_version"`
 	RuntimeVersion uint32 `json:"runtime_version"`
+}
+
+type SnapshotRef struct {
+	SnapshotID     string `json:"snapshot_id"`
+	ManifestDigest string `json:"manifest_digest"`
 }
 
 type Retry struct {
@@ -74,6 +85,7 @@ type Spec struct {
 	Timeout      uint32            `json:"timeout_seconds"`
 	Retry        Retry             `json:"retry_policy"`
 	Checkpoint   *CheckpointPolicy `json:"checkpoint_policy,omitempty"`
+	Snapshot     *SnapshotRef      `json:"snapshot,omitempty"`
 }
 
 func ParseSpec(data []byte) (Spec, error) {
@@ -105,6 +117,9 @@ func (s Spec) Proto() *pb.JobSpec {
 	if s.Checkpoint != nil {
 		job.CheckpointPolicy = &pb.CheckpointPolicy{Version: s.Checkpoint.Version, FormatVersion: s.Checkpoint.FormatVersion, RuntimeVersion: s.Checkpoint.RuntimeVersion}
 	}
+	if s.Snapshot != nil {
+		job.Snapshot = &pb.SnapshotRef{SnapshotId: s.Snapshot.SnapshotID, ManifestDigest: s.Snapshot.ManifestDigest}
+	}
 	return job
 }
 
@@ -128,28 +143,40 @@ func MatchesResources(job *pb.JobSpec, c *pb.Capabilities) bool {
 // SelectDevice returns one stable GPU UUID for a GPU job, or an empty ID for
 // CPU work. Age is the elapsed time since the capability heartbeat committed.
 func SelectDevice(job *pb.JobSpec, c *pb.Capabilities, gpuVersion uint32, age time.Duration, selected string) (string, bool) {
-	return SelectDeviceWithCheckpoint(job, c, gpuVersion, c.GetCheckpoint().GetVersion(), age, selected)
+	return SelectDeviceWithFeatures(job, c, gpuVersion, c.GetCheckpoint().GetVersion(), c.GetWorkspace().GetVersion(), age, selected)
 }
 
-// SelectDeviceWithCheckpoint enforces both GPU and cooperative checkpoint
+// SelectDeviceWithCheckpoint enforces GPU and cooperative checkpoint
 // version compatibility so legacy Workers never receive checkpoint assignments.
 func SelectDeviceWithCheckpoint(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, checkpointVersion uint32, age time.Duration, selected string) (string, bool) {
+	return SelectDeviceWithFeatures(job, c, gpuVersion, checkpointVersion, c.GetWorkspace().GetVersion(), age, selected)
+}
+
+// SelectDeviceWithFeatures enforces GPU, checkpoint, and workspace version
+// compatibility so legacy Workers never receive unsupported assignments.
+func SelectDeviceWithFeatures(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, checkpointVersion, workspaceVersion uint32, age time.Duration, selected string) (string, bool) {
 	if !MatchesResources(job, c) {
 		return "", false
 	}
 	r := job.Requirements.Gpu
 	if job.CommandId == "sum" {
-		return "", r == nil && job.CheckpointPolicy == nil && selected == ""
+		return "", r == nil && job.CheckpointPolicy == nil && job.Snapshot == nil && selected == ""
 	}
 	if job.CommandId == "batch" {
 		cp := job.CheckpointPolicy
 		cc := c.GetCheckpoint()
-		return "", r == nil && selected == "" && cp != nil &&
+		return "", r == nil && job.Snapshot == nil && selected == "" && cp != nil &&
 			cp.Version == CheckpointVersion && cp.FormatVersion == CheckpointFormatVersion && cp.RuntimeVersion == CheckpointRuntimeVersion &&
 			checkpointVersion == CheckpointVersion && cc != nil &&
 			cc.Version == CheckpointVersion && cc.FormatVersion == cp.FormatVersion && cc.RuntimeVersion == cp.RuntimeVersion
 	}
-	if job.CommandId != "gpu_demo" || job.CheckpointPolicy != nil || r == nil || r.Version != GPUVersion || r.Runtime != GPURuntime || r.MinVramMib < MinGPUVRAM || r.MinVramMib > MaxMemoryMiB || gpuVersion != GPUVersion || c.GetGpu().GetVersion() != GPUVersion || age < 0 || c.Os != pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS || c.Architecture != pb.Architecture_ARCHITECTURE_AMD64 {
+	if job.CommandId == "inventory" {
+		wc := c.GetWorkspace()
+		return "", r == nil && job.CheckpointPolicy == nil && selected == "" && job.Snapshot != nil &&
+			workspaceVersion == WorkspaceVersion && wc != nil &&
+			wc.Version == WorkspaceVersion && wc.MaxSnapshotBytes > 0 && wc.MaxArtifactBytes > 0
+	}
+	if job.CommandId != "gpu_demo" || job.CheckpointPolicy != nil || job.Snapshot != nil || r == nil || r.Version != GPUVersion || r.Runtime != GPURuntime || r.MinVramMib < MinGPUVRAM || r.MinVramMib > MaxMemoryMiB || gpuVersion != GPUVersion || c.GetGpu().GetVersion() != GPUVersion || age < 0 || c.Os != pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS || c.Architecture != pb.Architecture_ARCHITECTURE_AMD64 {
 		return "", false
 	}
 	chosen := ""
@@ -213,13 +240,13 @@ func Unauthenticated() error {
 func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 	c := r.GetCapabilities()
 	if c == nil || c.Os < 1 || c.Os > 2 || c.Architecture < 1 || c.Architecture > 2 ||
-		c.LogicalCpuCores > 64 || c.MemoryMib > 1048576 || len(c.SupportedCommands) > 3 ||
+		c.LogicalCpuCores > 64 || c.MemoryMib > 1048576 || len(c.SupportedCommands) > 4 ||
 		r.Availability < 1 || r.Availability > 3 {
 		return Invalid()
 	}
 	commands := map[string]bool{}
 	for _, p := range c.SupportedCommands {
-		if p == nil || (p.CommandId != "sum" && p.CommandId != "gpu_demo" && p.CommandId != "batch") || p.WorkspaceId != "demo" || commands[p.CommandId] {
+		if p == nil || (p.CommandId != "sum" && p.CommandId != "gpu_demo" && p.CommandId != "batch" && p.CommandId != "inventory") || p.WorkspaceId != "demo" || commands[p.CommandId] {
 			return Invalid()
 		}
 		commands[p.CommandId] = true
@@ -231,6 +258,12 @@ func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 		return Invalid()
 	}
 	if c.Checkpoint != nil && (c.Checkpoint.Version != CheckpointVersion || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
+		return Invalid()
+	}
+	if commands["inventory"] && (c.Workspace == nil || c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxArtifactBytes == 0) {
+		return Invalid()
+	}
+	if c.Workspace != nil && (c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxSnapshotBytes > 1073741824 || c.Workspace.MaxArtifactBytes == 0 || c.Workspace.MaxArtifactBytes > 268435456) {
 		return Invalid()
 	}
 	if c.Gpu != nil {
@@ -253,7 +286,11 @@ func ValidPauseReason(r pb.PauseReason) bool {
 }
 
 func ValidDetail(s string) bool {
-	if len(s) == 0 || len(s) > 128 {
+	return ValidBoundedASCII(s, 128)
+}
+
+func ValidBoundedASCII(s string, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -281,13 +318,29 @@ func ValidateCheckpointManifest(m *pb.CheckpointManifest, expectedTotal uint64, 
 }
 
 func ValidateResult(r *pb.Result) error {
-	if r == nil || r.Outcome < 1 || r.Outcome > 4 ||
+	if r == nil || r.Outcome < 1 || r.Outcome > 5 ||
 		(r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && r.ExitCode == nil) ||
-		(r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_START_FAILED && r.ExitCode != nil) {
+		((r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_START_FAILED || r.Outcome == pb.ResultOutcome_RESULT_OUTCOME_TRANSFER_FAILED) && r.ExitCode != nil) {
 		return Invalid()
 	}
 	if r.LocalStopReason != nil && (r.Outcome != pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP || r.GetLocalStopReason() != "OWNER_ACTIVITY") {
 		return Invalid()
+	}
+	if r.FailureDetail != nil && !ValidBoundedASCII(*r.FailureDetail, 256) {
+		return Invalid()
+	}
+	if len(r.Artifacts) > 16 {
+		return Invalid()
+	}
+	seenArt := map[string]bool{}
+	for _, a := range r.Artifacts {
+		if a == nil || !ValidBoundedASCII(a.Name, 128) || !ValidBoundedASCII(a.MediaType, 128) || !ValidSHA256(a.Sha256) || seenArt[a.Name] {
+			return Invalid()
+		}
+		if _, err := ParseID(a.ArtifactId, 'R'); err != nil {
+			return Invalid()
+		}
+		seenArt[a.Name] = true
 	}
 	for _, o := range []*pb.CapturedOutput{r.Stdout, r.Stderr} {
 		if o == nil || o.Truncated == nil || len(o.Data) > 16384 || (*o.Truncated && len(o.Data) != 16384) {
