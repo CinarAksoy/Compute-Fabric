@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
 )
@@ -126,6 +127,47 @@ type CancelJournalEntry struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
+// ApprovalStateRecord remembers terminal approval states observed by the MCP
+// server so a denied, expired, or revoked approval is never silently resubmitted.
+type ApprovalStateRecord struct {
+	ApprovalID   string `json:"approval_id"`
+	State        string `json:"state"`
+	DecisionNote string `json:"decision_note,omitempty"`
+	ObservedAt   string `json:"observed_at"`
+}
+
+// JobMetaRecord links a durable job_id back to its project_alias and timing baseline
+// so retrieval can record comparable phase timings cleanly.
+type JobMetaRecord struct {
+	JobID           string `json:"job_id"`
+	ProjectAlias    string `json:"project_alias"`
+	ProfileID       string `json:"profile_id"`
+	ProfileRevision string `json:"profile_revision"`
+	TargetOS        string `json:"target_os"`
+	TargetArch      string `json:"target_arch"`
+	SubmittedAtMS   int64  `json:"submitted_at_ms"`
+}
+
+// PhaseTimingEntry captures bounded local phase measurements outside the repo.
+type PhaseTimingEntry struct {
+	ProjectAlias    string `json:"project_alias"`
+	ProfileID       string `json:"profile_id"`
+	ProfileRevision string `json:"profile_revision"`
+	TargetOS        string `json:"target_os"`
+	TargetArch      string `json:"target_arch"`
+	DiscoveryMS     int64  `json:"discovery_ms,omitempty"`
+	SnapshotMS      int64  `json:"snapshot_ms,omitempty"`
+	TransferMS      int64  `json:"transfer_ms,omitempty"`
+	QueueMS         int64  `json:"queue_ms,omitempty"`
+	RuntimeMS       int64  `json:"runtime_ms,omitempty"`
+	RetrievalMS     int64  `json:"retrieval_ms,omitempty"`
+	RecordedAt      string `json:"recorded_at"`
+}
+
+type timingStore struct {
+	Entries []PhaseTimingEntry `json:"entries"`
+}
+
 func (j *Journal) LoadSnapshot(opID string) (*SnapshotJournalEntry, bool, error) {
 	var e SnapshotJournalEntry
 	ok, err := j.load("snap", opID, &e)
@@ -176,4 +218,137 @@ func (j *Journal) LoadCancel(opID string) (*CancelJournalEntry, bool, error) {
 
 func (j *Journal) SaveCancel(e *CancelJournalEntry) error {
 	return j.save("cancel", e.OperationID, e)
+}
+
+func (j *Journal) SaveApprovalState(rec *ApprovalStateRecord) error {
+	if rec.ObservedAt == "" {
+		rec.ObservedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	return j.save("approval-state", rec.ApprovalID, rec)
+}
+
+func (j *Journal) LoadApprovalState(approvalID string) (*ApprovalStateRecord, bool, error) {
+	var rec ApprovalStateRecord
+	ok, err := j.load("approval-state", approvalID, &rec)
+	if !ok || err != nil {
+		return nil, ok, err
+	}
+	return &rec, true, nil
+}
+
+func (j *Journal) SaveJobMeta(rec *JobMetaRecord) error {
+	return j.save("job-meta", rec.JobID, rec)
+}
+
+func (j *Journal) LoadJobMeta(jobID string) (*JobMetaRecord, bool, error) {
+	var rec JobMetaRecord
+	ok, err := j.load("job-meta", jobID, &rec)
+	if !ok || err != nil {
+		return nil, ok, err
+	}
+	return &rec, true, nil
+}
+
+func (j *Journal) metricsPath() string {
+	return filepath.Join(j.dir, "phase-metrics.json")
+}
+
+// RecordPhaseTiming appends one bounded phase-duration entry to private local state.
+func (j *Journal) RecordPhaseTiming(entry PhaseTimingEntry) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if entry.RecordedAt == "" {
+		entry.RecordedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	var st timingStore
+	if data, err := os.ReadFile(j.metricsPath()); err == nil {
+		_ = json.Unmarshal(data, &st)
+	}
+	st.Entries = append(st.Entries, entry)
+	if len(st.Entries) > 50 {
+		st.Entries = st.Entries[len(st.Entries)-50:]
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return localstate.Write(j.metricsPath(), raw)
+}
+
+// ComparableTiming returns aggregated timing history only when comparable records
+// exist for the same project alias, profile ID, profile revision, and target.
+// Returns nil on cold start so selection never fabricates cost estimates.
+func (j *Journal) ComparableTiming(projectAlias, profileID, profileRevision, targetOS, targetArch string) *MeasuredTimingSummary {
+	if projectAlias == "" || profileID == "" || profileRevision == "" {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	data, err := os.ReadFile(j.metricsPath())
+	if err != nil {
+		return nil
+	}
+	var st timingStore
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil
+	}
+	var (
+		n                                                        int
+		discSum, snapSum, xferSum, queueSum, runSum, retrieveSum int64
+		discN, snapN, xferN, queueN, runN, retrieveN             int64
+	)
+	for _, e := range st.Entries {
+		if e.ProjectAlias != projectAlias || e.ProfileID != profileID || e.ProfileRevision != profileRevision {
+			continue
+		}
+		if targetOS != "" && e.TargetOS != targetOS {
+			continue
+		}
+		if targetArch != "" && e.TargetArch != targetArch {
+			continue
+		}
+		n++
+		if e.DiscoveryMS > 0 {
+			discSum += e.DiscoveryMS
+			discN++
+		}
+		if e.SnapshotMS > 0 {
+			snapSum += e.SnapshotMS
+			snapN++
+		}
+		if e.TransferMS > 0 {
+			xferSum += e.TransferMS
+			xferN++
+		}
+		if e.QueueMS > 0 {
+			queueSum += e.QueueMS
+			queueN++
+		}
+		if e.RuntimeMS > 0 {
+			runSum += e.RuntimeMS
+			runN++
+		}
+		if e.RetrievalMS > 0 {
+			retrieveSum += e.RetrievalMS
+			retrieveN++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	avg := func(sum, cnt int64) int64 {
+		if cnt == 0 {
+			return 0
+		}
+		return sum / cnt
+	}
+	return &MeasuredTimingSummary{
+		SampleCount:    n,
+		AvgDiscoveryMS: avg(discSum, discN),
+		AvgSnapshotMS:  avg(snapSum, snapN),
+		AvgTransferMS:  avg(xferSum, xferN),
+		AvgQueueMS:     avg(queueSum, queueN),
+		AvgRuntimeMS:   avg(runSum, runN),
+		AvgRetrievalMS: avg(retrieveSum, retrieveN),
+	}
 }

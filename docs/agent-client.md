@@ -387,6 +387,164 @@ approval_mode = 'approve'
 - **Tool naming:** Codex normalizes the hyphen in the server name to an underscore, exposing all 9 tools as `mcp__compute_fabric__fabric_*`.
 - **Host permissions:** Non-interactive `codex exec` defaults to `approval_policy = "never"`, which rejects MCP calls unless per-tool `approval_mode = "approve"` is configured. Using `--approve-for-me` allows `fabric_discover_profiles` but heuristically blocks `fabric_prepare_snapshot` as potential egress. In non-TTY Windows shells, pipe the prompt to `codex exec ... -` so it does not block reading additional stdin.
 
-#### Open discovery limitation (Step 10)
+#### Open discovery limitation (Step 10 -> addressed in Step 11)
 
-When a local `go` toolchain is installed on `PATH` and no workspace instruction (`CLAUDE.md` / `AGENTS.md`) or MCP server `Instructions` directs the agent to use Compute Fabric, both Claude Code and Codex default to local `go test ./...` on the unguided prompt. Adding *"Use Compute Fabric for the test runs."* (or adding MCP server `Instructions` in a follow-up) directs both agents reliably through the full remote workflow.
+Step 10 established that without MCP initialization instructions or project guidance, both Claude Code and Codex defaulted to local `go test ./...` when local `go` was installed. Step 11 ([ADR-008](adr/0008-automatic-compute-selection.md), [controller-step-11.md](plans/controller-step-11.md)) adds:
+
+- Owner-managed project selection preferences (`preference`: `local_only`, `auto`, `prefer_fabric`; optional `disabled: true`) in `config.json` outside every repository.
+- Concise `ServerOptions.Instructions` in `fabric-mcp` exposing only safe project aliases and modes (zero local paths, tokens, or exclusion rules).
+- Deterministic, read-only route recommendations (`recommendation`) on `fabric_discover_profiles` before any file upload occurs.
+- Optional project guidance templates in [docs/templates/CLAUDE.fabric.md](templates/CLAUDE.fabric.md) and [docs/templates/AGENTS.fabric.md](templates/AGENTS.fabric.md).
+
+## Opt-In Reusable Persistent Setup, Rotation, and Removal (Step 11)
+
+Always start with an isolated profile before opting into persistent host configuration. Keep each coding agent's delegated token, `config.json`, `state_dir` journal, and project alias map separate so audit logs and operation journals never collide across clients.
+
+### 1. Separate per-agent owner configuration (outside every repository)
+
+Create separate private directories per agent (for example `%LOCALAPPDATA%\ComputeFabric\agents\claude\` and `%LOCALAPPDATA%\ComputeFabric\agents\codex\`, with owner-only permissions):
+
+```json
+{
+  "controller_url": "https://127.0.0.1:18443",
+  "trusted_ca_file": "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\ca.pem",
+  "token_file": "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\agents\\claude\\token.txt",
+  "state_dir": "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\agents\\claude\\state",
+  "projects": {
+    "linux-diag": {
+      "root": "C:\\Users\\<owner>\\projects\\linux-diag",
+      "preference": "auto"
+    },
+    "service-api": {
+      "root": "C:\\Users\\<owner>\\projects\\service-api",
+      "preference": "prefer_fabric"
+    },
+    "local-scratch": {
+      "root": "C:\\Users\\<owner>\\projects\\local-scratch",
+      "preference": "local_only"
+    },
+    "paused-repo": {
+      "root": "C:\\Users\\<owner>\\projects\\paused-repo",
+      "preference": "auto",
+      "disabled": true
+    }
+  },
+  "limits": {
+    "max_cpu_cores": 2,
+    "max_memory_mib": 1024,
+    "max_timeout_seconds": 120
+  }
+}
+```
+
+Keep the owner approval credential (`approvals:decide`, `audit:read`) strictly outside every agent directory and environment.
+
+### 2. Claude Code persistent registration, verification, and removal
+
+Back up existing user settings before modifying them:
+
+```powershell
+Copy-Item "$env:USERPROFILE\.claude.json" "$env:LOCALAPPDATA\ComputeFabric\backups\claude.json.bak" -ErrorAction SilentlyContinue
+Copy-Item "$env:USERPROFILE\.claude\settings.json" "$env:LOCALAPPDATA\ComputeFabric\backups\claude-settings.json.bak" -ErrorAction SilentlyContinue
+```
+
+Register `compute-fabric` in user scope (preserving all unrelated MCP servers) or test first in an isolated `CLAUDE_CONFIG_DIR`:
+
+```powershell
+claude mcp add --scope user compute-fabric -- `
+  "C:\Users\<owner>\AppData\Local\ComputeFabric\bin\fabric-mcp.exe" `
+  --config "C:\Users\<owner>\AppData\Local\ComputeFabric\agents\claude\config.json"
+```
+
+Minimum host tool permissions (allows read-only discovery + standard test workflow without granting wildcard shell privileges; Fabric's own Controller approvals remain authoritative):
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "mcp__compute-fabric__fabric_discover_profiles",
+      "mcp__compute-fabric__fabric_prepare_snapshot",
+      "mcp__compute-fabric__fabric_submit_tests",
+      "mcp__compute-fabric__fabric_get_job",
+      "mcp__compute-fabric__fabric_get_test_report",
+      "mcp__compute-fabric__fabric_read_artifact_slice",
+      "mcp__compute-fabric__fabric_cancel_job",
+      "mcp__compute-fabric__fabric_request_approval",
+      "mcp__compute-fabric__fabric_get_approval"
+    ]
+  }
+}
+```
+
+Verify cold startup and second fresh session without session-specific `--mcp-config` flags:
+
+```powershell
+claude mcp list
+claude -p "List the Compute Fabric projects you can discover without uploading files."
+```
+
+Disable or remove cleanly (without affecting unrelated MCP servers or local tools):
+
+```powershell
+claude mcp remove --scope user compute-fabric
+# Or restore prior backup:
+Copy-Item "$env:LOCALAPPDATA\ComputeFabric\backups\claude.json.bak" "$env:USERPROFILE\.claude.json" -Force
+```
+
+### 3. Codex CLI persistent registration, verification, and removal
+
+Back up existing Codex settings before editing (or test first with an isolated `$env:CODEX_HOME`):
+
+```powershell
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { "$env:USERPROFILE\.codex" }
+Copy-Item "$codexHome\config.toml" "$env:LOCALAPPDATA\ComputeFabric\backups\codex-config.toml.bak" -ErrorAction SilentlyContinue
+```
+
+Append only the `[mcp_servers.compute-fabric]` section to `$codexHome\config.toml` (preserving all existing tables and unrelated MCP servers):
+
+```toml
+[mcp_servers.compute-fabric]
+command = 'C:\Users\<owner>\AppData\Local\ComputeFabric\bin\fabric-mcp.exe'
+args = ['--config', 'C:\Users\<owner>\AppData\Local\ComputeFabric\agents\codex\config.json']
+
+[mcp_servers.compute-fabric.tools.fabric_discover_profiles]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_prepare_snapshot]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_submit_tests]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_get_job]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_get_test_report]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_read_artifact_slice]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_cancel_job]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_request_approval]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_get_approval]
+approval_mode = 'approve'
+```
+
+Verify cold startup and a second fresh session without session-specific `-c` launch flags:
+
+```powershell
+codex mcp list
+"Discover Compute Fabric targets without uploading files." | codex exec -C "<project>" -
+```
+
+Disable or remove cleanly (without affecting unrelated Codex config or local tools):
+
+```powershell
+codex mcp remove compute-fabric
+# Or restore prior backup:
+Copy-Item "$env:LOCALAPPDATA\ComputeFabric\backups\codex-config.toml.bak" "$codexHome\config.toml" -Force
+```
+
+### 4. Credential rotation, offline fallback, and project disablement
+
+- **Live token rotation (zero restart):** Add the new token digest to the Controller's `callers.json` for the same `(owner, subject)`, atomically replace `token.txt` on the agent machine, verify `fabric_discover_profiles` succeeds, then mark the old token entry `"revoked": true` (or remove it) in `callers.json`. `fabric-mcp` re-reads `token_file` per request and never caches expired tokens across rotations.
+- **Revoked or expired credentials:** Calls return `UNAUTHENTICATED` (`do_not_retry`) with zero token material leaked to stdout/stderr.
+- **Missing SSH tunnel or unavailable Controller:** `fabric_discover_profiles` returns `UNAVAILABLE` cleanly; local-only test execution continues working with Fabric offline.
+- **Explicitly disabled project:** Set `"disabled": true` (or `"preference": "local_only"`) in the project entry of `config.json`. Remote snapshot, submission, and approval tools immediately refuse that alias with `FORBIDDEN` (`do_not_retry`) while local tools and unrelated projects keep working.

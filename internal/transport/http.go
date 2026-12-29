@@ -155,7 +155,7 @@ func handleError(w http.ResponseWriter, err error) {
 	case codes.Unauthenticated:
 		failure(w, 401, "UNAUTHENTICATED", "Valid credentials required.")
 	case codes.PermissionDenied:
-		failureWithGuidance(w, 403, "FORBIDDEN", "Required scope is missing.", "request_approval")
+		failureWithGuidance(w, 403, "FORBIDDEN", "Required scope is missing.", "do_not_retry")
 	case codes.NotFound:
 		failure(w, 404, "NOT_FOUND", "Resource not found.")
 	case codes.AlreadyExists:

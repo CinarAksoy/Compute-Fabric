@@ -27,12 +27,34 @@ const (
 	HardCapFailuresPerPage    = 20
 	DefaultRequestTimeoutSec  = 30
 	HardCapRequestTimeoutSec  = 120
+
+	PreferenceLocalOnly    = "local_only"
+	PreferenceAuto         = "auto"
+	PreferencePreferFabric = "prefer_fabric"
 )
 
 type ProjectConfig struct {
 	Root            string   `json:"root"`
+	Preference      string   `json:"preference,omitempty"`
+	Disabled        bool     `json:"disabled,omitempty"`
 	AllowedSubpaths []string `json:"allowed_subpaths,omitempty"`
 	ExtraExclusions []string `json:"extra_exclusions,omitempty"`
+}
+
+func ValidPreference(pref string) bool {
+	switch pref {
+	case "", PreferenceLocalOnly, PreferenceAuto, PreferencePreferFabric:
+		return true
+	default:
+		return false
+	}
+}
+
+func NormalizePreference(pref string) string {
+	if pref == "" {
+		return PreferenceAuto
+	}
+	return pref
 }
 
 type LimitsConfig struct {
@@ -152,6 +174,11 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("project %q invalid allowed_subpath %q: %w", alias, sub, err)
 			}
 		}
+		if !ValidPreference(p.Preference) {
+			return fmt.Errorf("project %q invalid preference %q (must be local_only, auto, or prefer_fabric)", alias, p.Preference)
+		}
+		p.Preference = NormalizePreference(p.Preference)
+		c.Projects[alias] = p
 		c.canonicalRoots[alias] = resolvedRoot
 	}
 
@@ -228,6 +255,34 @@ func (c *Config) CanonicalRoot(alias string) (string, ProjectConfig, bool) {
 		return "", ProjectConfig{}, false
 	}
 	return root, c.Projects[alias], true
+}
+
+// AuthorizeRemoteProject checks owner-managed project authorization and local-only/disabled
+// restrictions before any snapshot capture, upload, submission, or approval request.
+func (c *Config) AuthorizeRemoteProject(alias string) (string, ProjectConfig, *ErrorDetail) {
+	root, projCfg, ok := c.CanonicalRoot(alias)
+	if !ok {
+		return "", ProjectConfig{}, &ErrorDetail{
+			Code:     "FORBIDDEN",
+			Message:  "Project alias is not authorized in owner configuration.",
+			Guidance: "do_not_retry",
+		}
+	}
+	if projCfg.Disabled {
+		return "", ProjectConfig{}, &ErrorDetail{
+			Code:     "FORBIDDEN",
+			Message:  "Project alias is explicitly disabled for Compute Fabric in owner configuration.",
+			Guidance: "do_not_retry",
+		}
+	}
+	if NormalizePreference(projCfg.Preference) == PreferenceLocalOnly {
+		return "", ProjectConfig{}, &ErrorDetail{
+			Code:     "FORBIDDEN",
+			Message:  "Project alias is configured as local_only in owner configuration; keep project data local.",
+			Guidance: "do_not_retry",
+		}
+	}
+	return root, projCfg, nil
 }
 
 func pathWithin(target, root string) bool {

@@ -121,10 +121,70 @@ type ErrorResponse struct {
 // --- 1. fabric_discover_profiles ---
 
 type DiscoverProfilesInput struct {
-	ProfileID       string `json:"profile_id,omitempty"`
-	TargetOS        string `json:"target_os,omitempty"`
-	TargetArch      string `json:"target_arch,omitempty"`
-	IncludeInactive bool   `json:"include_inactive,omitempty"`
+	ProfileID                string `json:"profile_id,omitempty"`
+	TargetOS                 string `json:"target_os,omitempty"`
+	TargetArch               string `json:"target_arch,omitempty"`
+	IncludeInactive          bool   `json:"include_inactive,omitempty"`
+	ProjectAlias             string `json:"project_alias,omitempty"`
+	WorkloadKind             string `json:"workload_kind,omitempty"`
+	RequiredOS               string `json:"required_os,omitempty"`
+	RequiredArch             string `json:"required_arch,omitempty"`
+	LocalOS                  string `json:"local_os,omitempty"`
+	LocalArch                string `json:"local_arch,omitempty"`
+	LocalGoAvailable         *bool  `json:"local_go_available,omitempty"`
+	LocalLinuxContainers     *bool  `json:"local_linux_containers,omitempty"`
+	ExplicitLocalOnly        bool   `json:"explicit_local_only,omitempty"`
+	RequiresNetwork          bool   `json:"requires_network,omitempty"`
+	RequiresExternalServices bool   `json:"requires_external_services,omitempty"`
+	CPUCores                 uint32 `json:"cpu_cores,omitempty"`
+	MemoryMiB                uint32 `json:"memory_mib,omitempty"`
+	TimeoutSeconds           uint32 `json:"timeout_seconds,omitempty"`
+}
+
+// ProjectPolicySummary exposes safe owner-managed aliases and preferences without
+// ever disclosing local filesystem paths, credentials, or excluded patterns.
+type ProjectPolicySummary struct {
+	Alias         string `json:"alias"`
+	Preference    string `json:"preference"`
+	Disabled      bool   `json:"disabled,omitempty"`
+	RemoteAllowed bool   `json:"remote_allowed"`
+}
+
+type MeasuredTimingSummary struct {
+	SampleCount    int   `json:"sample_count"`
+	AvgDiscoveryMS int64 `json:"avg_discovery_ms,omitempty"`
+	AvgSnapshotMS  int64 `json:"avg_snapshot_ms,omitempty"`
+	AvgTransferMS  int64 `json:"avg_transfer_ms,omitempty"`
+	AvgQueueMS     int64 `json:"avg_queue_ms,omitempty"`
+	AvgRuntimeMS   int64 `json:"avg_runtime_ms,omitempty"`
+	AvgRetrievalMS int64 `json:"avg_retrieval_ms,omitempty"`
+}
+
+type RecommendedTarget struct {
+	DeviceID           string `json:"device_id"`
+	DisplayName        string `json:"display_name,omitempty"`
+	Status             string `json:"status"`
+	Availability       string `json:"availability"`
+	Fresh              bool   `json:"fresh"`
+	ProfileID          string `json:"profile_id"`
+	ProfileVersion     uint32 `json:"profile_version"`
+	ProfileRevision    string `json:"profile_revision"`
+	TargetOS           string `json:"target_os"`
+	TargetArch         string `json:"target_arch"`
+	EffectiveMaxCPU    uint32 `json:"effective_max_cpu_cores"`
+	EffectiveMaxMemMiB uint32 `json:"effective_max_memory_mib"`
+	EffectiveMaxSec    uint32 `json:"effective_max_timeout_seconds"`
+}
+
+type RouteRecommendation struct {
+	Route               string                 `json:"route"`
+	ReasonCode          string                 `json:"reason_code"`
+	Reason              string                 `json:"reason"`
+	PolicyAssisted      bool                   `json:"policy_assisted,omitempty"`
+	LocalCapacityStatus string                 `json:"local_capacity_status"`
+	SuggestedNextAction string                 `json:"suggested_next_action"`
+	MatchingTarget      *RecommendedTarget     `json:"matching_target,omitempty"`
+	MeasuredHistory     *MeasuredTimingSummary `json:"measured_history,omitempty"`
 }
 
 type DiscoveredProfileTarget struct {
@@ -154,7 +214,10 @@ type DiscoverProfilesOutput struct {
 	SchemaVersion     int                       `json:"schema_version"`
 	CorrelationID     string                    `json:"correlation_id"`
 	PermittedProjects []string                  `json:"permitted_projects"`
+	Projects          []ProjectPolicySummary    `json:"projects,omitempty"`
 	EligibleCount     int                       `json:"eligible_count"`
+	DiscoveryMS       int64                     `json:"discovery_ms,omitempty"`
+	Recommendation    *RouteRecommendation      `json:"recommendation,omitempty"`
 	Targets           []DiscoveredProfileTarget `json:"targets"`
 }
 
@@ -180,6 +243,8 @@ type PrepareSnapshotOutput struct {
 	ExcludedCount   int                   `json:"excluded_count"`
 	ExcludedReasons map[string]int        `json:"excluded_reasons,omitempty"`
 	ExcludedSample  []ExcludedSummaryItem `json:"excluded_sample,omitempty"`
+	SnapshotMS      int64                 `json:"snapshot_ms,omitempty"`
+	TransferMS      int64                 `json:"transfer_ms,omitempty"`
 	Replayed        bool                  `json:"replayed"`
 }
 
@@ -288,6 +353,7 @@ type GetTestReportOutput struct {
 	NextFailureOffset     *int                  `json:"next_failure_offset,omitempty"`
 	Failures              []gotest.Failure      `json:"failures"`
 	ResponseTruncated     bool                  `json:"response_truncated,omitempty"`
+	RetrievalMS           int64                 `json:"retrieval_ms,omitempty"`
 	LogSource             string                `json:"log_source"`
 	UntrustedData         bool                  `json:"untrusted_data"`
 	UntrustedOutputNotice string                `json:"untrusted_output_notice"`
@@ -419,7 +485,21 @@ var (
 			"profile_id": {"type": "string", "minLength": 1, "maxLength": 64},
 			"target_os": {"type": "string", "enum": ["LINUX", "WINDOWS"]},
 			"target_arch": {"type": "string", "enum": ["AMD64", "ARM64"]},
-			"include_inactive": {"type": "boolean"}
+			"include_inactive": {"type": "boolean"},
+			"project_alias": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+			"workload_kind": {"type": "string", "enum": ["go-test", "docs", "shell", "gpu", "other"]},
+			"required_os": {"type": "string", "enum": ["LINUX", "WINDOWS", "ANY"]},
+			"required_arch": {"type": "string", "enum": ["AMD64", "ARM64", "ANY"]},
+			"local_os": {"type": "string", "enum": ["LINUX", "WINDOWS", "DARWIN", "UNKNOWN"]},
+			"local_arch": {"type": "string", "enum": ["AMD64", "ARM64", "UNKNOWN"]},
+			"local_go_available": {"type": "boolean"},
+			"local_linux_containers": {"type": "boolean"},
+			"explicit_local_only": {"type": "boolean"},
+			"requires_network": {"type": "boolean"},
+			"requires_external_services": {"type": "boolean"},
+			"cpu_cores": {"type": "integer", "minimum": 1, "maximum": 64},
+			"memory_mib": {"type": "integer", "minimum": 256, "maximum": 1048576},
+			"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}
 		}
 	}`)
 	schemaPrepareSnapshot = json.RawMessage(`{

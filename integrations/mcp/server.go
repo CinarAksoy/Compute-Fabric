@@ -68,12 +68,39 @@ func NewServer(cfg *Config, logger *slog.Logger) (*Server, error) {
 	srv.mcp = mcp.NewServer(&mcp.Implementation{
 		Name:    "compute-fabric-mcp",
 		Title:   "Compute Fabric Delegated MCP Server",
-		Version: "0.9.0",
+		Version: "0.11.0",
 	}, &mcp.ServerOptions{
-		Logger: logger,
+		Logger:       logger,
+		Instructions: srv.buildInstructions(),
 	})
 	srv.registerTools()
 	return srv, nil
+}
+
+// buildInstructions returns concise, host-visible MCP initialization guidance
+// exposing only safe project aliases and owner selection policies (never local
+// paths, credentials, or excluded rules).
+func (s *Server) buildInstructions() string {
+	_, projects := SummarizeProjects(s.cfg)
+	var b strings.Builder
+	b.WriteString("Compute Fabric runs isolated offline Linux Go tests (profile go-test, network=none) on owner-approved Workers.\n")
+	if len(projects) > 0 {
+		b.WriteString("Configured projects (use project_alias):\n")
+		for _, p := range projects {
+			mode := p.Preference
+			if p.Disabled {
+				mode = "disabled"
+			}
+			fmt.Fprintf(&b, "- %s (mode=%s)\n", p.Alias, mode)
+		}
+	}
+	b.WriteString("When to check Compute Fabric:\n")
+	b.WriteString("- Call fabric_discover_profiles (read-only; creates no uploads or jobs) before running Go tests when tests require Linux (e.g. //go:build linux, /proc, or Linux syscalls) on a Windows/macOS host, when a project uses mode=prefer_fabric, or when local Go is missing/incompatible.\n")
+	b.WriteString("- In mode=auto, run small platform-independent Go tests locally when local Go covers the test target.\n")
+	b.WriteString("- Never upload or submit jobs for mode=local_only, disabled projects, explicit local-only requests, or documentation-only edits.\n")
+	b.WriteString("- Never bypass a denied permission or approval by moving the same restricted work elsewhere.\n")
+	b.WriteString("Remote test workflow: fabric_discover_profiles -> fabric_prepare_snapshot -> fabric_submit_tests -> poll fabric_get_job until terminal -> inspect failures via fabric_get_test_report (and fabric_read_artifact_slice for raw logs). After editing code locally, capture a new snapshot and submit a new job with a new operation_id to verify the fix.")
+	return b.String()
 }
 
 func (s *Server) MCPServer() *mcp.Server { return s.mcp }
@@ -214,12 +241,24 @@ func mapClientError(err error) *ErrorDetail {
 	var apiErr *client.APIError
 	if errors.As(err, &apiErr) {
 		guidance := apiErr.Guidance
+		actionableApproval := apiErr.Code == "APPROVAL_REQUIRED" &&
+			apiErr.ApprovalDescriptor != nil &&
+			apiErr.ApprovalDescriptor.Requestable
+		// Only emit request_approval for an actionable APPROVAL_REQUIRED descriptor.
+		// Older Controllers may return request_approval on generic FORBIDDEN scope errors.
+		if guidance == "request_approval" && !actionableApproval {
+			guidance = "do_not_retry"
+		}
 		if guidance == "" {
 			switch apiErr.Code {
 			case "UNAVAILABLE":
 				guidance = "retry_same_operation"
 			case "APPROVAL_REQUIRED":
-				guidance = "request_approval"
+				if actionableApproval {
+					guidance = "request_approval"
+				} else {
+					guidance = "do_not_retry"
+				}
 			case "EXPIRED":
 				guidance = "recapture_snapshot"
 			case "INVALID_ARGUMENT", "QUOTA_EXCEEDED", "RANGE_NOT_SATISFIABLE":
@@ -250,31 +289,31 @@ func (s *Server) registerTools() {
 	// Strictly 9 bounded tools. No shell, arbitrary file-read, profile-editing, or approval-decision tool.
 	s.mcp.AddTool(&mcp.Tool{
 		Name:        "fabric_discover_profiles",
-		Description: "Discover permitted remote execution targets, container profile revisions, effective limits, freshness, and availability (host OS reported separately from execution target OS).",
+		Description: "Read-only discovery and route recommendation for running isolated Linux Go tests (go-test profile) on Compute Fabric. Returns safe project aliases and selection modes, permitted Workers, profile revisions, effective limits, availability, and whether to run locally or via Fabric without uploading files or creating jobs.",
 		InputSchema: schemaDiscoverProfiles,
 	}, s.wrap("fabric_discover_profiles", s.handleDiscoverProfiles))
 
 	s.mcp.AddTool(&mcp.Tool{
 		Name:        "fabric_prepare_snapshot",
-		Description: "Capture an owner-authorized project alias and permitted relative selections, apply secret exclusions locally, stream missing blobs to Controller, and commit an immutable snapshot.",
+		Description: "Capture an owner-authorized project_alias after choosing a remote Fabric route, apply secret exclusions locally, upload missing blobs, and commit an immutable snapshot. Refuses local_only and disabled projects.",
 		InputSchema: schemaPrepareSnapshot,
 	}, s.wrap("fabric_prepare_snapshot", s.handlePrepareSnapshot))
 
 	s.mcp.AddTool(&mcp.Tool{
 		Name:        "fabric_submit_tests",
-		Description: "Submit an isolated go-test profile run for a committed snapshot digest and discovered profile revision using a durable operation_id.",
+		Description: "Submit an offline isolated Linux go-test run for a committed snapshot_id, manifest_digest, and discovered profile_revision using a durable operation_id. Requires a fresh operation_id after editing files.",
 		InputSchema: schemaSubmitTests,
 	}, s.wrap("fabric_submit_tests", s.handleSubmitTests))
 
 	s.mcp.AddTool(&mcp.Tool{
 		Name:        "fabric_get_job",
-		Description: "Look up a job's state, latest attempt, scheduling guidance, suggested polling delay, bounded summary, and artifact references.",
+		Description: "Poll a Fabric test job's state, latest attempt, scheduling guidance, suggested_poll_delay_ms, bounded summary, and artifact references until terminal.",
 		InputSchema: schemaGetJob,
 	}, s.wrap("fabric_get_job", s.handleGetJob))
 
 	s.mcp.AddTool(&mcp.Tool{
 		Name:        "fabric_get_test_report",
-		Description: "Retrieve a structured, bounded Go test report (classification, totals, paginated failures, and evidence quality) marked as untrusted workload data.",
+		Description: "Fetch the structured Go test failure report (classification, actionable_summary, counts, paginated failures with source lines) from a completed Fabric job, marked as untrusted workload data.",
 		InputSchema: schemaGetTestReport,
 	}, s.wrap("fabric_get_test_report", s.handleGetTestReport))
 
@@ -292,13 +331,13 @@ func (s *Server) registerTools() {
 
 	s.mcp.AddTool(&mcp.Tool{
 		Name:        "fabric_request_approval",
-		Description: "Request out-of-band human owner approval for a bounded execution profile run outside preapproved grants.",
+		Description: "Request out-of-band human owner approval only when fabric_submit_tests returns APPROVAL_REQUIRED with a requestable approval_descriptor.",
 		InputSchema: schemaRequestApproval,
 	}, s.wrap("fabric_request_approval", s.handleRequestApproval))
 
 	s.mcp.AddTool(&mcp.Tool{
 		Name:        "fabric_get_approval",
-		Description: "Check the caller-scoped status of an approval request (PENDING, APPROVED, DENIED, EXPIRED, CONSUMED, or REVOKED).",
+		Description: "Check the caller-scoped status of an approval request (PENDING, APPROVED, DENIED, EXPIRED, CONSUMED, or REVOKED). Never bypass a DENIED or EXPIRED decision.",
 		InputSchema: schemaGetApproval,
 	}, s.wrap("fabric_get_approval", s.handleGetApproval))
 }
@@ -316,17 +355,33 @@ func (s *Server) handleDiscoverProfiles(ctx context.Context, corrID string, raw 
 	if in.TargetArch != "" && in.TargetArch != "AMD64" && in.TargetArch != "ARM64" {
 		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "target_arch must be AMD64 or ARM64", Guidance: "repair_inputs"}
 	}
+	if in.ProjectAlias != "" && !scheduler.ValidProjectAlias(in.ProjectAlias) {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid project_alias.", Guidance: "repair_inputs"}
+	}
+	if in.RequiredOS != "" && in.RequiredOS != "LINUX" && in.RequiredOS != "WINDOWS" && in.RequiredOS != "ANY" {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "required_os must be LINUX, WINDOWS, or ANY", Guidance: "repair_inputs"}
+	}
+	if in.RequiredArch != "" && in.RequiredArch != "AMD64" && in.RequiredArch != "ARM64" && in.RequiredArch != "ANY" {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "required_arch must be AMD64, ARM64, or ANY", Guidance: "repair_inputs"}
+	}
+	if in.LocalOS != "" && in.LocalOS != "LINUX" && in.LocalOS != "WINDOWS" && in.LocalOS != "DARWIN" && in.LocalOS != "UNKNOWN" {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "local_os must be LINUX, WINDOWS, DARWIN, or UNKNOWN", Guidance: "repair_inputs"}
+	}
+	if in.LocalArch != "" && in.LocalArch != "AMD64" && in.LocalArch != "ARM64" && in.LocalArch != "UNKNOWN" {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "local_arch must be AMD64, ARM64, or UNKNOWN", Guidance: "repair_inputs"}
+	}
+	if in.WorkloadKind != "" && in.WorkloadKind != "go-test" && in.WorkloadKind != "docs" && in.WorkloadKind != "shell" && in.WorkloadKind != "gpu" && in.WorkloadKind != "other" {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "workload_kind must be go-test, docs, shell, gpu, or other", Guidance: "repair_inputs"}
+	}
 
+	discStart := time.Now()
 	devices, err := s.agent.ListDeviceInfos(ctx)
 	if err != nil {
 		return nil, mapClientError(err)
 	}
+	discMS := time.Since(discStart).Milliseconds()
 
-	projects := make([]string, 0, len(s.cfg.Projects))
-	for alias := range s.cfg.Projects {
-		projects = append(projects, alias)
-	}
-	sort.Strings(projects)
+	projects, projectSummaries := SummarizeProjects(s.cfg)
 
 	targets := make([]DiscoveredProfileTarget, 0)
 	eligibleCount := 0
@@ -471,11 +526,16 @@ func (s *Server) handleDiscoverProfiles(ctx context.Context, corrID string, raw 
 		}
 	}
 
+	rec := EvaluateRoute(s.cfg, in, targets, s.journal)
+
 	return DiscoverProfilesOutput{
 		SchemaVersion:     SchemaVersion,
 		CorrelationID:     corrID,
 		PermittedProjects: projects,
+		Projects:          projectSummaries,
 		EligibleCount:     eligibleCount,
+		DiscoveryMS:       discMS,
+		Recommendation:    &rec,
 		Targets:           targets,
 	}, nil
 }
@@ -546,9 +606,9 @@ func (s *Server) handlePrepareSnapshot(ctx context.Context, corrID string, raw j
 	if !scheduler.ValidProjectAlias(in.ProjectAlias) {
 		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid project_alias.", Guidance: "repair_inputs"}
 	}
-	root, projCfg, ok := s.cfg.CanonicalRoot(in.ProjectAlias)
-	if !ok {
-		return nil, &ErrorDetail{Code: "FORBIDDEN", Message: "Project alias is not authorized in owner configuration.", Guidance: "do_not_retry"}
+	root, projCfg, authErr := s.cfg.AuthorizeRemoteProject(in.ProjectAlias)
+	if authErr != nil {
+		return nil, authErr
 	}
 	if in.OperationID != "" && !opIDPattern.MatchString(in.OperationID) {
 		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid operation_id.", Guidance: "repair_inputs"}
@@ -623,11 +683,13 @@ func (s *Server) handlePrepareSnapshot(ctx context.Context, corrID string, raw j
 			}
 			// Otherwise re-scan local tree and verify exact digest match so a later edit
 			// never silently alters an outstanding operation!
+			snapStart := time.Now()
 			prepared, perr := s.agent.PrepareSnapshot(ctx, workspace.PrepareOptions{
 				Root:          root,
 				SelectedPaths: selected,
 				Policy:        policy,
 			})
+			snapMS := time.Since(snapStart).Milliseconds()
 			if perr != nil {
 				return nil, mapPrepareError(perr)
 			}
@@ -638,15 +700,17 @@ func (s *Server) handlePrepareSnapshot(ctx context.Context, corrID string, raw j
 					Guidance: "recapture_snapshot",
 				}
 			}
-			return s.finishSnapshotUpload(ctx, corrID, existing, prepared)
+			return s.finishSnapshotUpload(ctx, corrID, existing, prepared, snapMS)
 		}
 	}
 
+	snapStart := time.Now()
 	prepared, err := s.agent.PrepareSnapshot(ctx, workspace.PrepareOptions{
 		Root:          root,
 		SelectedPaths: selected,
 		Policy:        policy,
 	})
+	snapMS := time.Since(snapStart).Milliseconds()
 	if err != nil {
 		return nil, mapPrepareError(err)
 	}
@@ -678,7 +742,7 @@ func (s *Server) handlePrepareSnapshot(ctx context.Context, corrID string, raw j
 	if err := s.journal.SaveSnapshot(entry); err != nil {
 		return nil, &ErrorDetail{Code: "INTERNAL_ERROR", Message: "Cannot persist local operation journal.", Guidance: "do_not_retry"}
 	}
-	return s.finishSnapshotUpload(ctx, corrID, entry, prepared)
+	return s.finishSnapshotUpload(ctx, corrID, entry, prepared, snapMS)
 }
 
 func mapPrepareError(err error) *ErrorDetail {
@@ -696,7 +760,8 @@ func mapPrepareError(err error) *ErrorDetail {
 	}
 }
 
-func (s *Server) finishSnapshotUpload(ctx context.Context, corrID string, entry *SnapshotJournalEntry, prepared *workspace.PreparedSnapshot) (any, *ErrorDetail) {
+func (s *Server) finishSnapshotUpload(ctx context.Context, corrID string, entry *SnapshotJournalEntry, prepared *workspace.PreparedSnapshot, snapMS int64) (any, *ErrorDetail) {
+	xferStart := time.Now()
 	sess, err := s.agent.BeginOrResumeUploadWithProject(ctx, entry.UploadKey, entry.ProjectAlias, prepared)
 	if err != nil {
 		return nil, mapClientError(err)
@@ -739,6 +804,7 @@ func (s *Server) finishSnapshotUpload(ctx context.Context, corrID string, entry 
 	entry.SnapshotID = committed.SnapshotID
 	entry.Committed = true
 	_ = s.journal.SaveSnapshot(entry)
+	xferMS := time.Since(xferStart).Milliseconds()
 
 	return PrepareSnapshotOutput{
 		SchemaVersion:   SchemaVersion,
@@ -754,6 +820,8 @@ func (s *Server) finishSnapshotUpload(ctx context.Context, corrID string, entry 
 		ExcludedCount:   entry.ExcludedCount,
 		ExcludedReasons: entry.ExcludedReasons,
 		ExcludedSample:  entry.ExcludedSample,
+		SnapshotMS:      snapMS,
+		TransferMS:      xferMS,
 		Replayed:        committed.Replayed,
 	}, nil
 }
@@ -768,8 +836,17 @@ func (s *Server) handleSubmitTests(ctx context.Context, corrID string, raw json.
 	if !scheduler.ValidProjectAlias(in.ProjectAlias) || !opIDPattern.MatchString(in.OperationID) {
 		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid project_alias or operation_id.", Guidance: "repair_inputs"}
 	}
-	if _, _, ok := s.cfg.CanonicalRoot(in.ProjectAlias); !ok {
-		return nil, &ErrorDetail{Code: "FORBIDDEN", Message: "Project alias is not authorized in owner configuration.", Guidance: "do_not_retry"}
+	if _, _, authErr := s.cfg.AuthorizeRemoteProject(in.ProjectAlias); authErr != nil {
+		return nil, authErr
+	}
+	if in.ApprovalID != "" {
+		if rec, ok, _ := s.journal.LoadApprovalState(in.ApprovalID); ok && (rec.State == "DENIED" || rec.State == "EXPIRED" || rec.State == "REVOKED") {
+			return nil, &ErrorDetail{
+				Code:     "STATE_CONFLICT",
+				Message:  fmt.Sprintf("Approval %s is %s and cannot be resubmitted.", in.ApprovalID, rec.State),
+				Guidance: "do_not_retry",
+			}
+		}
 	}
 	if _, err := scheduler.ParseID(in.SnapshotID, 'S'); err != nil || !scheduler.ValidSHA256(in.ManifestDigest) {
 		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid snapshot_id or manifest_digest.", Guidance: "repair_inputs"}
@@ -879,6 +956,17 @@ func (s *Server) handleSubmitTests(ctx context.Context, corrID string, raw json.
 	}
 	entry.JobID = sub.JobID
 	_ = s.journal.SaveSubmit(entry)
+	if !sub.Replayed {
+		_ = s.journal.SaveJobMeta(&JobMetaRecord{
+			JobID:           sub.JobID,
+			ProjectAlias:    entry.ProjectAlias,
+			ProfileID:       entry.ProfileID,
+			ProfileRevision: entry.ProfileRevision,
+			TargetOS:        entry.TargetOS,
+			TargetArch:      entry.TargetArch,
+			SubmittedAtMS:   time.Now().UnixMilli(),
+		})
+	}
 
 	return SubmitTestsOutput{
 		SchemaVersion:        SchemaVersion,
@@ -1014,9 +1102,32 @@ func (s *Server) handleGetTestReport(ctx context.Context, corrID string, raw jso
 		maxOut = 4096
 	}
 
+	retStart := time.Now()
 	report, art, err := s.agent.FetchTestReport(ctx, in.JobID, in.AttemptID)
+	retMS := time.Since(retStart).Milliseconds()
 	if err != nil {
 		return nil, mapClientError(err)
+	}
+	if report != nil && report.Metadata.ProfileID != "" && report.Metadata.ProfileRevision != "" {
+		if jm, ok, _ := s.journal.LoadJobMeta(in.JobID); ok && jm.ProjectAlias != "" {
+			var queueMS int64
+			if jm.SubmittedAtMS > 0 {
+				totalWall := time.Now().UnixMilli() - jm.SubmittedAtMS - retMS
+				if totalWall > report.Metadata.ElapsedMS {
+					queueMS = totalWall - report.Metadata.ElapsedMS
+				}
+			}
+			_ = s.journal.RecordPhaseTiming(PhaseTimingEntry{
+				ProjectAlias:    jm.ProjectAlias,
+				ProfileID:       report.Metadata.ProfileID,
+				ProfileRevision: report.Metadata.ProfileRevision,
+				TargetOS:        report.Metadata.TargetOS,
+				TargetArch:      report.Metadata.TargetArch,
+				QueueMS:         queueMS,
+				RuntimeMS:       report.Metadata.ElapsedMS,
+				RetrievalMS:     retMS,
+			})
+		}
 	}
 
 	totalFailures := len(report.Failures)
@@ -1064,6 +1175,7 @@ func (s *Server) handleGetTestReport(ctx context.Context, corrID string, raw jso
 		NextFailureOffset:     nextOffset,
 		Failures:              page,
 		ResponseTruncated:     responseTruncated,
+		RetrievalMS:           retMS,
 		LogSource:             "persisted_artifact",
 		UntrustedData:         true,
 		UntrustedOutputNotice: gotest.UntrustedOutputNotice,
@@ -1285,8 +1397,8 @@ func (s *Server) handleRequestApproval(ctx context.Context, corrID string, raw j
 	if !opIDPattern.MatchString(in.OperationID) || !scheduler.ValidProjectAlias(in.ProjectAlias) {
 		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid operation_id or project_alias.", Guidance: "repair_inputs"}
 	}
-	if _, _, ok := s.cfg.CanonicalRoot(in.ProjectAlias); !ok {
-		return nil, &ErrorDetail{Code: "FORBIDDEN", Message: "Project alias is not authorized in owner configuration.", Guidance: "do_not_retry"}
+	if _, _, authErr := s.cfg.AuthorizeRemoteProject(in.ProjectAlias); authErr != nil {
+		return nil, authErr
 	}
 	if in.CPUCores < 1 || in.CPUCores > s.cfg.Limits.MaxCPUCores ||
 		in.MemoryMiB < 256 || in.MemoryMiB > s.cfg.Limits.MaxMemoryMiB ||
@@ -1380,6 +1492,13 @@ func (s *Server) handleGetApproval(ctx context.Context, corrID string, raw json.
 	app, err := s.agent.GetApproval(ctx, in.ApprovalID)
 	if err != nil {
 		return nil, mapClientError(err)
+	}
+	if app.State == "DENIED" || app.State == "EXPIRED" || app.State == "REVOKED" {
+		_ = s.journal.SaveApprovalState(&ApprovalStateRecord{
+			ApprovalID:   app.ApprovalID,
+			State:        app.State,
+			DecisionNote: app.DecisionNote,
+		})
 	}
 	out := GetApprovalOutput{
 		SchemaVersion:  SchemaVersion,
