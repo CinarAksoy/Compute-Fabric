@@ -322,5 +322,71 @@ MCP client host entry (Claude Code / Codex stdio server config):
 #### Known limitations carried into Step 10
 
 - **Log source is persisted output:** `fabric_read_artifact_slice` and `fabric_get_test_report` read persisted artifacts (`test-report.json`, `diagnostic.txt`, `test-events.jsonl`) committed when the attempt finishes; live streaming of stdout while a container is still running is not yet implemented.
-- **Protocol harness vs. live coding-agent sessions:** Step 9 verifies the real `fabric-mcp.exe` subprocess over stdio with the official MCP Go SDK protocol harness against local PostgreSQL 17, real Windows Docker Desktop WSL2 containers, and (opt-in) Oracle. Real interactive Claude Code and Codex conversation sessions are verified separately in Step 10.
 - **Single-tenant host boundary:** Per [ADR-006](adr/0006-isolated-container-execution.md), Docker Desktop WSL2 containers run owner-trusted project tests in an interactive Windows session; multi-tenant third-party code requires microVM-level isolation.
+
+### Tested Client Launch Configurations (Step 10)
+
+Both real coding hosts were verified in Step 10 ([controller-step-10.md](plans/controller-step-10.md)) with isolated session-scoped registrations that preserve unrelated user MCP servers:
+
+#### Claude Code (`2.1.305`, model `claude-opus-5-5`)
+
+Save a host MCP JSON file outside the repository (for example, `C:\Users\<owner>\AppData\Local\ComputeFabric\mcp\claude-mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "compute-fabric": {
+      "command": "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\step9\\fabric-mcp.exe",
+      "args": ["--config", "C:\\Users\\<owner>\\AppData\\Local\\ComputeFabric\\mcp\\config.json"]
+    }
+  }
+}
+```
+
+Launch an isolated session without mutating `~/.claude.json`:
+
+```powershell
+claude -p "<prompt>" `
+  --mcp-config "C:\Users\<owner>\AppData\Local\ComputeFabric\mcp\claude-mcp.json" `
+  --strict-mcp-config `
+  --allowedTools "mcp__compute-fabric__*,Read,Edit,Bash"
+```
+
+- **Tool naming:** All 9 tools are exposed as `mcp__compute-fabric__fabric_*` and loaded on demand via `ToolSearch`.
+- **Host permissions:** Without `--allowedTools` (or interactive approval), Claude Code blocks MCP tool calls at the host layer (`permission_denials`), separate from Fabric's Controller approval.
+
+#### Codex CLI (`0.169.0`, model `gpt-6.2-sol`)
+
+Equivalent native TOML configuration in `$CODEX_HOME/config.toml` (or passed per-session with `--ignore-user-config -c ...` so unrelated MCP entries are never touched):
+
+```toml
+[mcp_servers.compute-fabric]
+command = 'C:\Users\<owner>\AppData\Local\ComputeFabric\step9\fabric-mcp.exe'
+args = ['--config', 'C:\Users\<owner>\AppData\Local\ComputeFabric\mcp\config.json']
+
+[mcp_servers.compute-fabric.tools.fabric_discover_profiles]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_prepare_snapshot]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_submit_tests]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_get_job]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_get_test_report]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_read_artifact_slice]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_cancel_job]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_request_approval]
+approval_mode = 'approve'
+[mcp_servers.compute-fabric.tools.fabric_get_approval]
+approval_mode = 'approve'
+```
+
+- **Tool naming:** Codex normalizes the hyphen in the server name to an underscore, exposing all 9 tools as `mcp__compute_fabric__fabric_*`.
+- **Host permissions:** Non-interactive `codex exec` defaults to `approval_policy = "never"`, which rejects MCP calls unless per-tool `approval_mode = "approve"` is configured. Using `--approve-for-me` allows `fabric_discover_profiles` but heuristically blocks `fabric_prepare_snapshot` as potential egress. In non-TTY Windows shells, pipe the prompt to `codex exec ... -` so it does not block reading additional stdin.
+
+#### Open discovery limitation (Step 10)
+
+When a local `go` toolchain is installed on `PATH` and no workspace instruction (`CLAUDE.md` / `AGENTS.md`) or MCP server `Instructions` directs the agent to use Compute Fabric, both Claude Code and Codex default to local `go test ./...` on the unguided prompt. Adding *"Use Compute Fabric for the test runs."* (or adding MCP server `Instructions` in a follow-up) directs both agents reliably through the full remote workflow.

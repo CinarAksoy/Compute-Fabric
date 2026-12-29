@@ -1,6 +1,6 @@
 # Step 9 · MCP server and delegated agent permissions
 
-**Status — Implemented; contracts, unit suites, PostgreSQL 17 integration & migration suites, and local Windows + Docker Desktop WSL2 + `fabric-mcp` subprocess acceptance verified on 2026-12-28 (live Oracle Controller upgrade and `MCPRemoteWorkflow` trial implemented and release-built, pending owner-supplied SSH key `FABRIC_STEP4_SSH_KEY`).** Build on the [Step 8 handoff](controller-step-8.md), [agent client & MCP guide](../agent-client.md), and [Go client](../../internal/client/agent.go). This plan implements a local MCP server using standard input and output. The Controller remains the authority for remote operations.
+**Status — Verified (local + Oracle `:step9` upgrade and `TestOracleStep9MCPRemoteWorkflow` PASS on 2026-12-29).** Build on the [Step 8 handoff](controller-step-8.md), [agent client & MCP guide](../agent-client.md), and [Go client](../../internal/client/agent.go). This plan implements a local MCP server using standard input and output. The Controller remains the authority for remote operations.
 
 **Owner request:** “Run the tests for my current changes. Find the failure and verify the fix.”
 
@@ -81,7 +81,7 @@ The coding agent discovers the approved Go test profile, captures an authorized 
 
 - [x] Extended `audit_events` (`006.sql`) with `project_alias`, `operation_id`, `request_id`, and bounded `metadata_json`, recording uploads, snapshots, submissions, cancellations, approval requests/decisions/revocations/consumptions, and authorization denials without storing raw tokens, source files, or unrestricted logs. Restricted `GET /v1/audit-events` (`fabric audit`) to non-delegated owner scope `audit:read` and enforced `AuditRetention` cleanup (default 30 days).
 - [x] Ran contract validator, `gofmt`, `go build ./...`, `go vet ./...`, all unit tests, real PostgreSQL 17 integration & schema migration checks (`1..5 -> 6`), Windows Docker container regression tests, and all 7 local MCP subprocess acceptance suites (recorded below).
-- [ ] Repeat the workflow through Oracle (`TestOracleStep9MCPRemoteWorkflow`) with a dedicated delegated identity and isolated fixture. *(Release binaries built in `%LOCALAPPDATA%\ComputeFabric\step9` and test implemented; live Oracle upgrade + trial awaits owner-supplied `FABRIC_STEP4_SSH_KEY`.)*
+- [x] Repeat the workflow through Oracle (`TestOracleStep9MCPRemoteWorkflow`) with a dedicated delegated identity and isolated fixture. *(Verified on 2026-12-29 after isolated schema `5 -> 6` precheck, `:step8` rollback check, and live `:step9` upgrade.)*
 
 | Acceptance case | Evidence |
 | --- | --- |
@@ -92,7 +92,7 @@ The coding agent discovers the approved Go test profile, captures an authorized 
 | `MCPBoundedEvidence` | PASS (`40.85 s`): 7 noisy prompt-injection failures stay bounded (`report_page1=5311 B <= 8192 B`, `slice=1024 B <= 1024 B`, `has_more=true`, `untrusted_data=true`) |
 | `MCPApprovalRace` | PASS (`40.24 s`): `APPROVAL_REQUIRED` -> `fabric_request_approval` (`P1`) -> owner `fabric.exe approvals inspect/approve` -> lost-ack replay -> `J1` `SUCCEEDED`, reuse denied, audit verified |
 | `MCPCancelDuringPartition` | PASS (`60.44 s`): live container `J1` cancelled (`TERMINATION_CONFIRMED`, `0` residual containers); partitioned Worker `J2` closed `CANCELLED` (`WORKER_UNREACHABLE`, `1` attempt, no retry); `worker stop` verified |
-| `MCPRemoteWorkflow` | Implemented in `TestOracleStep9MCPRemoteWorkflow` (`tests/e2e/step9_mcp_windows_test.go`); awaiting owner-supplied `FABRIC_STEP4_SSH_KEY` for live Oracle `:step9` upgrade and trial |
+| `MCPRemoteWorkflow` | PASS (`65.94 s`, `0` skips, 2026-12-29): Oracle `:step9` schema `6`, `device=W20`, `S8`/`J19` (`FAILED`, report `1574 B`, `P1`) -> fix -> `S9` (`reused=2`)/`J20` (`SUCCEEDED`, report `1177 B`, `P2`), Controller restarted, `audit=14`, `verify-storage` (`29` blobs, `9` snapshots, `15` artifacts) |
 
 **Step 10 handoff.** Published redacted local launch configuration, required delegated & owner permissions, known limitations, and the exact owner prompt in [agent-client.md](../agent-client.md#step-10-handoff--local-launch-configuration-and-known-limitations). All evidence below is from the Go MCP SDK protocol harness (`tests/e2e/step9_mcp_windows_test.go`), kept separate from Step 10's real Claude Code and Codex conversation sessions.
 
@@ -137,4 +137,5 @@ The coding agent discovers the approved Go test profile, captures an authorized 
 - Step 8 Docker regression (`go test -count=1 -v ./tests/e2e -run '^(TestAgentTestFixRerun|TestProfileBoundary)$'`, `109.82 s`, `0` residual Fabric containers):
   - `TestAgentTestFixRerun` (`68.87 s`): PASS.
   - `TestProfileBoundary` (`40.64 s`): PASS.
-- Pending opt-in Oracle live trial: `TestOracleStep9MCPRemoteWorkflow` skips cleanly unless `FABRIC_STEP4_SSH_KEY` and `FABRIC_STEP9_RELEASE` are set; SSH publickey authentication to `ubuntu@51.170.38.26` was not available in the default `~/.ssh` paths during this session.
+- Oracle live trial (2026-12-29, after isolated `fabric_step9_precheck` schema `5 -> 6` migration and `fabric_step9_rollback` `:step8` checks and live `:step9` activation on `51.170.38.26`):
+  - `go test ./tests/e2e -run '^TestOracleStep9MCPRemoteWorkflow$' -count=1 -v -timeout 8m` (`65.94 s`, `0` skips): **PASS** (`device=W20`, `J19` FAIL `1574 B`, `J20` PASS `1177 B`, `S8` -> `S9` `reused=2`, `audit=14`, `verify-storage` `{"blobs_verified":29,"snapshots_verified":9,"artifacts_verified":15}`).

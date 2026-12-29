@@ -33,7 +33,7 @@ The owner asks a coding agent to run tests and explain failures. The agent selec
 | [7 · Workspaces and artifacts](plans/controller-step-7.md) | Immutable snapshots and scoped, resumable file transfer | A programmatic client verifies a remote inventory after the Worker disconnects |
 | [8 · Isolated execution](plans/controller-step-8.md) | An owner-approved container profile for project tests | A client identifies a failing Go test from a report, submits a corrected snapshot, and verifies the passing run |
 | [9 · MCP and agent permissions](plans/controller-step-9.md) | Local MCP server, delegated identity, cancellation, approvals, and audit | A protocol client completes the remote test-and-fix workflow within delegated permissions |
-| 10 · Coding-agent integration | Real Claude Code and Codex workflows | The owner requests a test run in conversation and receives the result and evidence |
+| [10 · Coding-agent integration](plans/controller-step-10.md) | Real Claude Code and Codex workflows | Each agent independently selects Fabric, diagnoses a failure, and verifies its fix remotely |
 
 Steps 7–8 use a programmatic test client before MCP integration. The working sequence prioritizes the agent workflow ahead of standalone SDKs. Keep the Step 5–6 physical GPU, input, and sleep/resume trials visible in their verification records.
 
