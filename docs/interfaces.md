@@ -43,9 +43,12 @@ Owner approval review/decision (`fabric approvals ...`), owner-wide job inspecti
 fabric-dashboard --listen 127.0.0.1:18080 --open
 ```
 
+On startup it prints a one-time launch URL (`http://127.0.0.1:18080/#launch=<token>`) to stdout; `--open` opens it. The browser exchanges the token for its session cookie, and the console then prints the next launch URL for another browser.
+
 - Single self-contained Go binary embedding the React + TypeScript + Vite SPA (`apps/dashboard/` -> `internal/dashboard/dist/`) via `//go:embed` (zero runtime Node.js dependency).
 - Binds strictly to numeric loopback (`127.0.0.1` or `[::1]`) and holds `FABRIC_CONTROLLER_URL`, `FABRIC_TRUSTED_CA`, and `FABRIC_CALLER_TOKEN_FILE` (or `FABRIC_CALLER_TOKEN`) strictly server-side.
-- Enforces anti-DNS-rebinding `Host` checks, `Origin` / `Sec-Fetch-Site: same-origin` checks, `HttpOnly; SameSite=Strict` session cookie + `X-Fabric-CSRF` header on mutations, strict CSP (`default-src 'self'`), bounded `<= 64 KiB` untrusted artifact previews, and `Content-Disposition: attachment` downloads.
+- Issues the `HttpOnly; SameSite=Strict` session cookie only through the one-time launch-token exchange; every `/api/*` route except `GET /api/health` returns `401` without it, so a local process that reaches the port but never saw the launch URL gets no owner authority.
+- Enforces anti-DNS-rebinding `Host` checks, `Origin` / `Sec-Fetch-Site: same-origin` checks, the session cookie + `X-Fabric-CSRF` header on mutations, strict CSP (`default-src 'self'`), bounded `<= 64 KiB` untrusted artifact previews, SHA-256-verified `Content-Disposition: attachment` downloads (at most 4 concurrent), and per-request re-reads of `FABRIC_CALLER_TOKEN_FILE`.
 - Covers Overview, Devices, Jobs (with checkpoint progress, escaped `test-report.json` / `diagnostic.txt` viewer, Pause/Resume/Cancel), Agents & Approvals (one-click Approve/Deny/Revoke, Sessions, Audit Log), Private Services (Deploy/Stop/Start, Events, SSH tunnel copy hint), and Monitoring & Analytics (`compute_ms` and explicitly labeled energy estimates).
 
 ## Local MCP Server (`cmd/fabric-mcp`)

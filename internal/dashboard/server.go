@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -20,6 +21,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +41,12 @@ const (
 	MaxPreviewBytes      = 64 << 10 // 64 KiB
 	MaxDownloadBytes     = 16 << 20 // 16 MiB
 	MaxBFFBodyBytes      = 16 << 10 // 16 KiB
+	MaxConcurrentDLs     = 4
+	LaunchFragmentKey    = "launch"
+	launchTokenHexLen    = 64
+	maxObservedTokens    = 8
+	authExchangePath     = "/api/auth/exchange"
+	healthPath           = "/api/health"
 	ContentSecurityValue = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 )
 
@@ -48,35 +56,100 @@ var (
 	bearerRedactRe  = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]+`)
 	authHdrRedactRe = regexp.MustCompile(`(?i)authorization\s*:\s*[^\r\n,;]+`)
 	safeFilenameRe  = regexp.MustCompile(`[^A-Za-z0-9._-]`)
+	portRe          = regexp.MustCompile(`^[0-9]{1,5}$`)
+
+	errTokenUnavailable = errors.New("owner credential source unreadable")
 )
 
 type Config struct {
 	ListenAddr    string
 	ControllerURL string
 	TrustedCA     string
-	Token         string
+	// Token is a static owner bearer token (FABRIC_CALLER_TOKEN).
+	Token string
+	// TokenProvider, when set, supplies the bearer token for every upstream
+	// request instead of Token, so a rotated FABRIC_CALLER_TOKEN_FILE takes
+	// effect without restarting the BFF.
+	TokenProvider func() (string, error)
 	DevProxyURL   string
 	Logger        *slog.Logger
+	// OnLaunchURL receives the next one-time launch URL after a browser
+	// consumes the current one. fabric-dashboard prints it to stdout only.
+	OnLaunchURL func(launchURL string)
 }
 
 type Server struct {
 	cfg           Config
 	agent         *client.AgentClient
+	tokens        *tokenSource
 	controllerURL string
-	token         string
 	allowedHost   string
 	allowedOrigin string
 	sessionToken  string
 	csrfToken     string
+	authMu        sync.Mutex
+	launchToken   string
+	downloads     chan struct{}
 	staticFS      fs.FS
 	devProxy      *httputil.ReverseProxy
 	logger        *slog.Logger
 }
 
-// ParseLoopbackListen validates that addr uses an explicit numeric loopback IP
-// (127.0.0.0/8 or ::1) and a valid port. Hostnames such as localhost, wildcard
-// addresses (0.0.0.0, ::), and LAN IPs are rejected so DNS or interface config
-// cannot expose the owner dashboard beyond loopback.
+// tokenSource supplies the Controller bearer token per upstream request and
+// remembers the most recent distinct tokens so redact() also scrubs a token
+// that was rotated out while a request was in flight.
+type tokenSource struct {
+	provider func() (string, error)
+	mu       sync.Mutex
+	seen     []string
+}
+
+func (t *tokenSource) Token() (string, error) {
+	tok, err := t.provider()
+	if err != nil || tok == "" {
+		return "", errTokenUnavailable
+	}
+	t.observe(tok)
+	return tok, nil
+}
+
+func (t *tokenSource) observe(tok string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, s := range t.seen {
+		if s == tok {
+			return
+		}
+	}
+	t.seen = append(t.seen, tok)
+	if len(t.seen) > maxObservedTokens {
+		t.seen = t.seen[len(t.seen)-maxObservedTokens:]
+	}
+}
+
+func (t *tokenSource) observed() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]string(nil), t.seen...)
+}
+
+// parseLoopbackPort accepts only a plain decimal port (no sign, at most five
+// digits) in 0..65535.
+func parseLoopbackPort(raw string) (int, bool) {
+	if !portRe.MatchString(raw) {
+		return 0, false
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
+
+// ParseLoopbackListen validates that addr is exactly 127.0.0.1:<port> or
+// [::1]:<port> with a plain numeric port. Hostnames such as localhost, other
+// 127.0.0.0/8 addresses, wildcard addresses (0.0.0.0, ::), and LAN IPs are
+// rejected so DNS or interface config cannot expose the owner dashboard.
 func ParseLoopbackListen(addr string) (string, error) {
 	if addr == "" {
 		addr = DefaultListenAddr
@@ -85,15 +158,14 @@ func ParseLoopbackListen(addr string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid --listen address %q: expected 127.0.0.1:<port> or [::1]:<port>", addr)
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
+	if host != "127.0.0.1" && host != "::1" {
 		return "", fmt.Errorf("refusing non-loopback listen address %q: dashboard must bind strictly to 127.0.0.1 or [::1]", addr)
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
+	port, ok := parseLoopbackPort(portStr)
+	if !ok {
 		return "", fmt.Errorf("invalid port in --listen address %q", addr)
 	}
-	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
 // ParseLoopbackProxyURL validates the development-only Vite proxy target.
@@ -102,12 +174,11 @@ func ParseLoopbackProxyURL(raw string) (*url.URL, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, fmt.Errorf("invalid --dev-proxy URL %q", raw)
 	}
-	ip := net.ParseIP(u.Hostname())
-	if ip == nil || !ip.IsLoopback() {
-		return nil, fmt.Errorf("refusing non-loopback --dev-proxy host %q: must use 127.0.0.1 or [::1]", u.Hostname())
+	if host := u.Hostname(); host != "127.0.0.1" && host != "::1" {
+		return nil, fmt.Errorf("refusing non-loopback --dev-proxy host %q: must use 127.0.0.1 or [::1]", host)
 	}
-	if u.Port() == "" {
-		return nil, fmt.Errorf("--dev-proxy URL %q must include an explicit port", raw)
+	if port, ok := parseLoopbackPort(u.Port()); !ok || port == 0 {
+		return nil, fmt.Errorf("--dev-proxy URL %q must include an explicit numeric port", raw)
 	}
 	return u, nil
 }
@@ -128,12 +199,20 @@ func randomKey() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+func randomLaunchToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 func NewServer(cfg Config) (*Server, error) {
 	normalizedListen, err := ParseLoopbackListen(cfg.ListenAddr)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Token == "" {
+	if cfg.Token == "" && cfg.TokenProvider == nil {
 		return nil, errors.New("caller token required (prefer FABRIC_CALLER_TOKEN_FILE)")
 	}
 	httpClient, err := client.NewHTTP(cfg.ControllerURL, cfg.TrustedCA)
@@ -149,6 +228,10 @@ func newServerWithClient(cfg Config, normalizedListen string, httpClient *client
 		return nil, err
 	}
 	csrfTok, err := randomSecret()
+	if err != nil {
+		return nil, err
+	}
+	launchTok, err := randomLaunchToken()
 	if err != nil {
 		return nil, err
 	}
@@ -168,19 +251,32 @@ func newServerWithClient(cfg Config, normalizedListen string, httpClient *client
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
-	agent := client.NewAgentClient(httpClient, cfg.Token)
+	provider := cfg.TokenProvider
+	if provider == nil {
+		static := cfg.Token
+		provider = func() (string, error) { return static, nil }
+	}
+	tokens := &tokenSource{provider: provider}
+	// Fail fast on an unreadable credential source; this also seeds redaction.
+	if _, err := tokens.Token(); err != nil {
+		return nil, err
+	}
+	agent := client.NewAgentClient(httpClient, "")
+	agent.TokenProvider = tokens.Token
 	// Keep upstream BFF reads snappy and bounded.
 	agent.HTTP.Client.Timeout = 10 * time.Second
 	cfg.ListenAddr = normalizedListen
 	return &Server{
 		cfg:           cfg,
 		agent:         agent,
+		tokens:        tokens,
 		controllerURL: httpClient.URL,
-		token:         cfg.Token,
 		allowedHost:   normalizedListen,
 		allowedOrigin: "http://" + normalizedListen,
 		sessionToken:  sessionTok,
 		csrfToken:     csrfTok,
+		launchToken:   launchTok,
+		downloads:     make(chan struct{}, MaxConcurrentDLs),
 		staticFS:      staticFS,
 		devProxy:      devProxy,
 		logger:        logger,
@@ -196,12 +292,69 @@ func (s *Server) SetAllowedHost(hostPort string) {
 
 func (s *Server) AllowedHost() string { return s.allowedHost }
 
+// LaunchURL returns the current one-time launch URL. The token travels in the
+// fragment, which browsers never send in requests or Referer headers.
+func (s *Server) LaunchURL() string {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	return s.launchURLLocked()
+}
+
+func (s *Server) launchURLLocked() string {
+	return "http://" + s.allowedHost + "/#" + LaunchFragmentKey + "=" + s.launchToken
+}
+
+// consumeLaunchToken accepts the current launch token exactly once and then
+// rotates it, so a replayed or leaked URL cannot mint another session.
+func (s *Server) consumeLaunchToken(candidate string) bool {
+	if len(candidate) != launchTokenHexLen {
+		return false
+	}
+	s.authMu.Lock()
+	ok := len(s.launchToken) == launchTokenHexLen &&
+		subtle.ConstantTimeCompare([]byte(candidate), []byte(s.launchToken)) == 1
+	var next string
+	if ok {
+		fresh, err := randomLaunchToken()
+		if err != nil {
+			// An empty token fails the length check, so no URL is valid until restart.
+			fresh = ""
+		}
+		s.launchToken = fresh
+		if fresh != "" {
+			next = s.launchURLLocked()
+		}
+	}
+	s.authMu.Unlock()
+	if next != "" && s.cfg.OnLaunchURL != nil {
+		s.cfg.OnLaunchURL(next)
+	}
+	return ok
+}
+
+func (s *Server) hasSession(r *http.Request) bool {
+	cookie, err := r.Cookie(SessionCookieName)
+	return err == nil && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.sessionToken)) == 1
+}
+
+// isPublicAPI lists the only /api/* routes reachable without a session:
+// a liveness probe and the launch-token exchange that mints the session.
+func isPublicAPI(r *http.Request) bool {
+	switch r.URL.Path {
+	case healthPath:
+		return r.Method == http.MethodGet || r.Method == http.MethodHead
+	case authExchangePath:
+		return r.Method == http.MethodPost
+	}
+	return false
+}
+
 func (s *Server) redact(msg string) string {
 	if msg == "" {
 		return ""
 	}
-	if s.token != "" {
-		msg = strings.ReplaceAll(msg, s.token, "[REDACTED]")
+	for _, tok := range s.tokens.observed() {
+		msg = strings.ReplaceAll(msg, tok, "[REDACTED]")
 	}
 	msg = bearerRedactRe.ReplaceAllString(msg, "Bearer [REDACTED]")
 	msg = authHdrRedactRe.ReplaceAllString(msg, "Authorization: [REDACTED]")
@@ -270,6 +423,8 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
+	mux.HandleFunc("GET "+healthPath, s.handleHealth)
+	mux.HandleFunc("POST "+authExchangePath, s.handleAuthExchange)
 	mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/devices", s.handleDevices)
@@ -327,9 +482,20 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 
-		// CSRF + Origin / Sec-Fetch-Site validation on all mutating API requests.
+		// Every /api/* route except health and the launch exchange requires the
+		// session cookie, which only the exchange mints. A local process that
+		// can reach the port but never saw the launch URL stops here, before
+		// any Controller call, whatever Origin or Fetch Metadata it forges.
+		if isAPI && !isPublicAPI(r) && !s.hasSession(r) {
+			s.writeError(rec, 401, "UNAUTHENTICATED", "Dashboard session required; open the one-time launch URL printed by fabric-dashboard.", false)
+			s.logReq(r, mux, rec.status, start, tid)
+			return
+		}
+
+		// Origin / Sec-Fetch-Site on every mutating API request, plus the CSRF
+		// token on every mutation except the exchange that issues it.
 		if isAPI && r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if !s.validateMutationOriginAndCSRF(r) {
+			if !s.sameOriginRequest(r) || (r.URL.Path != authExchangePath && !s.validCSRF(r)) {
 				s.writeError(rec, 403, "FORBIDDEN", "Cross-origin or missing CSRF token rejected.", false)
 				s.logReq(r, mux, rec.status, start, tid)
 				return
@@ -360,7 +526,7 @@ func (s *Server) logReq(r *http.Request, mux *http.ServeMux, status int, start t
 	)
 }
 
-func (s *Server) validateMutationOriginAndCSRF(r *http.Request) bool {
+func (s *Server) sameOriginRequest(r *http.Request) bool {
 	sfs := r.Header.Get("Sec-Fetch-Site")
 	if sfs != "" && sfs != "same-origin" {
 		return false
@@ -369,18 +535,11 @@ func (s *Server) validateMutationOriginAndCSRF(r *http.Request) bool {
 	if origin != "" && origin != s.allowedOrigin {
 		return false
 	}
-	if origin == "" && sfs != "same-origin" {
-		return false
-	}
-	cookie, err := r.Cookie(SessionCookieName)
-	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.sessionToken)) != 1 {
-		return false
-	}
-	csrf := r.Header.Get(CSRFHeaderName)
-	if subtle.ConstantTimeCompare([]byte(csrf), []byte(s.csrfToken)) != 1 {
-		return false
-	}
-	return true
+	return origin != "" || sfs == "same-origin"
+}
+
+func (s *Server) validCSRF(r *http.Request) bool {
+	return s.hasSession(r) && subtle.ConstantTimeCompare([]byte(r.Header.Get(CSRFHeaderName)), []byte(s.csrfToken)) == 1
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter) {
@@ -412,17 +571,28 @@ func (s *Server) writeUpstreamError(w http.ResponseWriter, err error, jobsListEn
 	if errors.As(err, &apiErr) {
 		code := apiErr.Code
 		msg := s.redact(apiErr.Message)
-		if jobsListEndpoint && apiErr.Status == 404 {
+		switch {
+		case jobsListEndpoint && apiErr.Status == 404:
 			code = "JOBS_LIST_UNSUPPORTED"
 			msg = "Connected Controller does not expose GET /v1/jobs yet (requires Step 14 / OpenAPI v1.8.0)."
+		case apiErr.Status == 401:
+			// Distinct from the BFF's own UNAUTHENTICATED (missing dashboard
+			// session) so the SPA never mistakes a revoked owner token for a
+			// lost browser session.
+			code = "CONTROLLER_UNAUTHENTICATED"
+			msg = "Controller rejected the dashboard owner token (revoked, expired, or rotated); check FABRIC_CALLER_TOKEN_FILE."
 		}
 		s.writeJSON(w, apiErr.Status, map[string]any{
 			"code":       code,
 			"message":    msg,
 			"retryable":  apiErr.Retryable,
 			"request_id": apiErr.RequestID,
-			"guidance":   apiErr.Guidance,
+			"guidance":   s.redact(apiErr.Guidance),
 		})
+		return
+	}
+	if errors.Is(err, errTokenUnavailable) {
+		s.writeError(w, 503, "UNAVAILABLE", "Owner credential source unreadable; check FABRIC_CALLER_TOKEN_FILE.", true)
 		return
 	}
 	if errors.Is(err, client.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
@@ -508,7 +678,6 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.devProxy != nil {
-		s.setSessionCookie(w)
 		s.devProxy.ServeHTTP(w, r)
 		return
 	}
@@ -520,20 +689,17 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(clean, "/")
 	if rel != "" {
 		if info, err := fs.Stat(s.staticFS, rel); err == nil && !info.IsDir() {
-			if strings.HasSuffix(rel, ".html") {
-				s.setSessionCookie(w)
-			}
 			http.FileServerFS(s.staticFS).ServeHTTP(w, r)
 			return
 		}
 	}
-	// SPA fallback serves index.html with session cookie.
+	// SPA fallback serves index.html. Static assets hold no secrets and never
+	// mint a session; only POST /api/auth/exchange does.
 	data, err := fs.ReadFile(s.staticFS, "index.html")
 	if err != nil {
 		s.writeError(w, 500, "INTERNAL", "Dashboard assets unavailable.", false)
 		return
 	}
-	s.setSessionCookie(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(200)
@@ -562,8 +728,29 @@ func capStatus(err error) string {
 	return "unavailable"
 }
 
-func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	s.writeJSON(w, 200, map[string]any{"status": "ok", "version": BFFVersion})
+}
+
+// handleAuthExchange trades the one-time launch token for the HttpOnly
+// session cookie and returns the in-memory CSRF token.
+func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		LaunchToken string `json:"launch_token"`
+	}
+	if !s.readJSONBody(w, r, &body, false) {
+		return
+	}
+	if !s.consumeLaunchToken(body.LaunchToken) {
+		s.writeError(w, 401, "UNAUTHENTICATED", "Launch token is invalid or already used; use the latest launch URL printed by fabric-dashboard.", false)
+		return
+	}
 	s.setSessionCookie(w)
+	s.writeJSON(w, 200, map[string]any{"authenticated": true, "csrf_token": s.csrfToken})
+}
+
+// handleBootstrap is reachable only with a valid session cookie (see Handler).
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	var (
@@ -649,7 +836,34 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var overviewParts = []string{"devices", "monitoring", "approvals", "services", "audit_events", "jobs_list"}
+
+// parseOverviewParts reads the optional comma-separated parts filter, which
+// lets the SPA skip capabilities bootstrap reported as forbidden instead of
+// re-triggering a Controller denial audit on every poll.
+func parseOverviewParts(raw string) (map[string]bool, bool) {
+	want := map[string]bool{}
+	if raw == "" {
+		for _, p := range overviewParts {
+			want[p] = true
+		}
+		return want, true
+	}
+	for _, p := range strings.Split(raw, ",") {
+		if !slices.Contains(overviewParts, p) {
+			return nil, false
+		}
+		want[p] = true
+	}
+	return want, true
+}
+
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	want, ok := parseOverviewParts(r.URL.Query().Get("parts"))
+	if !ok {
+		s.writeError(w, 400, "INVALID_ARGUMENT", "Invalid overview parts filter.", false)
+		return
+	}
 	ctx := r.Context()
 	var (
 		wg                sync.WaitGroup
@@ -675,6 +889,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		errs[key] = s.redact(err.Error())
 	}
 	runPart := func(key string, fn func(context.Context) error) {
+		if !want[key] {
+			return
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1063,6 +1280,10 @@ func (s *Server) handlePreviewArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	truncated := end+1 < meta.Size
+	if offset == 0 && !truncated && !bytesMatchDigest(raw, meta.Size, meta.SHA256) {
+		s.writeError(w, 502, "INTEGRITY_ERROR", "Artifact bytes do not match the recorded SHA-256.", false)
+		return
+	}
 	s.writeJSON(w, 200, map[string]any{
 		"artifact_id":    meta.ArtifactID,
 		"name":           meta.Name,
@@ -1086,6 +1307,15 @@ func (s *Server) handleDownloadArtifact(w http.ResponseWriter, r *http.Request) 
 	}
 	if _, err := scheduler.ParseID(artID, 'R'); err != nil {
 		s.writeError(w, 400, "INVALID_ARGUMENT", "Invalid artifact ID.", false)
+		return
+	}
+	// Each download buffers up to MaxDownloadBytes for verification, so bound
+	// how many run at once instead of queueing against the write timeout.
+	select {
+	case s.downloads <- struct{}{}:
+		defer func() { <-s.downloads }()
+	default:
+		s.writeError(w, 429, "RESOURCE_EXHAUSTED", "Too many concurrent artifact downloads; retry shortly.", true)
 		return
 	}
 	meta, err := s.agent.GetArtifact(r.Context(), jobID, artID)
@@ -1114,6 +1344,10 @@ func (s *Server) handleDownloadArtifact(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if !bytesMatchDigest(data, meta.Size, meta.SHA256) {
+		s.writeError(w, 502, "INTEGRITY_ERROR", "Artifact bytes do not match the recorded SHA-256.", false)
+		return
+	}
 	safeName := strings.ReplaceAll(safeFilenameRe.ReplaceAllString(path.Base(strings.ReplaceAll(meta.Name, `\`, "/")), "_"), "..", "_")
 	if safeName == "" || safeName == "." || safeName == "_" {
 		safeName = meta.ArtifactID + ".bin"
@@ -1126,6 +1360,15 @@ func (s *Server) handleDownloadArtifact(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(200)
 	_, _ = w.Write(data)
+}
+
+// bytesMatchDigest reports whether data is exactly the recorded artifact.
+func bytesMatchDigest(data []byte, size int64, wantSHA string) bool {
+	if int64(len(data)) != size {
+		return false
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]) == strings.ToLower(wantSHA)
 }
 
 func (s *Server) handlePauseJob(w http.ResponseWriter, r *http.Request) {

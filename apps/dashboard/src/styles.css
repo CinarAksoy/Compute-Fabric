@@ -792,3 +792,25 @@ tr.clickable-row:hover td {
     flex-wrap: wrap;
   }
 }
+
+.unlock-shell {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+}
+
+.unlock-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 480px;
+}
+
+.unlock-card input {
+  width: 100%;
+  font-family: var(--font-mono);
+}

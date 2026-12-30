@@ -17,6 +17,8 @@ import (
 	"github.com/CinarAksoy/Compute-Fabric/internal/dashboard"
 )
 
+const callerTokenEnv = "FABRIC_CALLER_TOKEN"
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "fabric-dashboard: %v\n", err)
@@ -34,8 +36,8 @@ func run(args []string) error {
 	listenAddr := fs.String("listen", listenDefault, "Strict loopback listen address (127.0.0.1:<port> or [::1]:<port>)")
 	controllerURL := fs.String("controller-url", os.Getenv("FABRIC_CONTROLLER_URL"), "Controller HTTPS origin")
 	trustedCA := fs.String("trusted-ca", os.Getenv("FABRIC_TRUSTED_CA"), "Path to Controller trusted CA PEM")
-	tokenFile := fs.String("token-file", os.Getenv("FABRIC_CALLER_TOKEN_FILE"), "Path to owner bearer token file (preferred over FABRIC_CALLER_TOKEN)")
-	openFlag := fs.Bool("open", false, "Open the default browser to the loopback dashboard URL")
+	tokenFile := fs.String("token-file", os.Getenv("FABRIC_CALLER_TOKEN_FILE"), "Path to owner bearer token file, re-read per request (preferred over FABRIC_CALLER_TOKEN)")
+	openFlag := fs.Bool("open", false, "Open the default browser to the one-time loopback launch URL")
 	devProxy := fs.String("dev-proxy", "", "Development-only loopback Vite dev server URL")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -44,27 +46,33 @@ func run(args []string) error {
 		return errors.New("unexpected positional arguments")
 	}
 
-	token := os.Getenv("FABRIC_CALLER_TOKEN")
-	if *tokenFile != "" {
-		data, err := os.ReadFile(*tokenFile)
-		if err != nil {
-			return errors.New("caller token file unreadable")
-		}
-		token = strings.TrimSpace(string(data))
+	cfg := dashboard.Config{
+		ListenAddr:    *listenAddr,
+		ControllerURL: *controllerURL,
+		TrustedCA:     *trustedCA,
+		DevProxyURL:   *devProxy,
+		// Printed to stdout only, never to the structured log.
+		OnLaunchURL: func(u string) {
+			fmt.Printf("Launch URL used. Next one-time launch URL (for another browser): %s\n", u)
+		},
 	}
-	if token == "" {
+	if *tokenFile != "" {
+		path := *tokenFile
+		// Re-read per request, like fabric-mcp, so token rotation needs no restart.
+		cfg.TokenProvider = func() (string, error) { return readTokenFile(path) }
+		if _, err := cfg.TokenProvider(); err != nil {
+			return err
+		}
+	} else {
+		cfg.Token = os.Getenv(callerTokenEnv)
+	}
+	if cfg.Token == "" && cfg.TokenProvider == nil {
 		return errors.New("owner bearer token required via --token-file / FABRIC_CALLER_TOKEN_FILE or FABRIC_CALLER_TOKEN")
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	srv, err := dashboard.NewServer(dashboard.Config{
-		ListenAddr:    *listenAddr,
-		ControllerURL: *controllerURL,
-		TrustedCA:     *trustedCA,
-		Token:         token,
-		DevProxyURL:   *devProxy,
-		Logger:        logger,
-	})
+	cfg.Logger = logger
+	srv, err := dashboard.NewServer(cfg)
 	if err != nil {
 		return err
 	}
@@ -73,12 +81,43 @@ func run(args []string) error {
 	defer stop()
 
 	return srv.ListenAndServe(ctx, func(u string) {
+		// The structured log gets the bare origin; the launch token goes to stdout once.
 		logger.Info("fabric-dashboard listening (loopback-only)", "url", u, "controller", *controllerURL)
+		launch := srv.LaunchURL()
 		fmt.Printf("Compute Fabric Owner Dashboard: %s\n", u)
+		fmt.Printf("One-time launch URL (mints the browser session, then rotates): %s\n", launch)
 		if *openFlag {
-			_ = openBrowser(u)
+			if err := openBrowser(launch); err != nil {
+				logger.Warn("could not open browser; open the launch URL manually", "error", err.Error())
+			}
 		}
 	})
+}
+
+func readTokenFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", errors.New("caller token file unreadable")
+	}
+	tok := strings.TrimSpace(string(data))
+	if tok == "" {
+		return "", errors.New("caller token file is empty")
+	}
+	return tok, nil
+}
+
+// browserEnv drops the owner bearer token so a browser started by --open
+// never inherits Controller credentials. Windows names are case-insensitive.
+func browserEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(name, callerTokenEnv) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 func openBrowser(rawURL string) error {
@@ -96,5 +135,6 @@ func openBrowser(rawURL string) error {
 	default:
 		cmd = exec.Command("xdg-open", u.String())
 	}
+	cmd.Env = browserEnv(os.Environ())
 	return cmd.Start()
 }

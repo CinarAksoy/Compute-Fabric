@@ -6,6 +6,13 @@ export type NavSection =
   | 'services'
   | 'monitoring';
 
+export interface AuthExchangeResponse {
+  authenticated: boolean;
+  csrf_token: string;
+}
+
+export type OverviewPart = 'devices' | 'monitoring' | 'approvals' | 'services' | 'audit_events' | 'jobs_list';
+
 export interface BootstrapResponse {
   csrf_token: string;
   controller_url: string;
@@ -238,8 +245,11 @@ export interface JobDetail {
       exit_code?: number;
       local_stop_reason?: string;
       failure_detail?: string;
-      stdout: { data: string; truncated: boolean };
-      stderr: { data: string; truncated: boolean };
+      // Absent with output_withheld=true when a read-only inspector token
+      // (audit:read / monitoring:read without jobs:admin) reads another subject's job.
+      stdout?: { data: string; truncated: boolean };
+      stderr?: { data: string; truncated: boolean };
+      output_withheld?: boolean;
       artifacts?: ArtifactSummary[];
     };
   } | null;

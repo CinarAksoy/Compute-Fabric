@@ -793,7 +793,16 @@ func (s *Store) GetJobForCaller(ctx context.Context, caller identity.Caller, id 
 				}
 				return map[string]any{"data": data, "truncated": o.GetTruncated()}
 			}
-			result := map[string]any{"outcome": r.Outcome.String()[len("RESULT_OUTCOME_"):], "stdout": stream(r.Stdout), "stderr": stream(r.Stderr)}
+			result := map[string]any{"outcome": r.Outcome.String()[len("RESULT_OUTCOME_"):]}
+			// Workload output is readable by jobs:admin or by the job's own
+			// subject with jobs:read. Read-only owner inspectors (audit:read,
+			// monitoring:read) see another subject's lifecycle, never its output.
+			if caller.CanAdminJobs() || (j.Subject == caller.Subject && caller.Has("jobs:read")) {
+				result["stdout"] = stream(r.Stdout)
+				result["stderr"] = stream(r.Stderr)
+			} else {
+				result["output_withheld"] = true
+			}
 			if r.ExitCode != nil {
 				result["exit_code"] = *r.ExitCode
 			}
@@ -978,6 +987,26 @@ func (s *Store) ResumeJobForCaller(ctx context.Context, caller identity.Caller, 
 		if j.State != "PAUSED" || j.UnavailableReason != nil {
 			return scheduler.Precondition()
 		}
+		pa := ""
+		if j.ProjectAlias != nil {
+			pa = *j.ProjectAlias
+		}
+		if !caller.CanAdminJobs() {
+			held, err := ownerAdminPauseHeld(ctx, tx, j)
+			if err != nil {
+				return err
+			}
+			if held {
+				recordAuditEvent(ctx, tx, now, AuditInput{
+					ActorType: "caller", Owner: owner, Subject: subject,
+					Action: "job.resume", ResourceID: ID("J", j.ID), Outcome: "FORBIDDEN",
+					Detail:       "owner admin pause requires jobs:admin to resume",
+					ProjectAlias: pa, OperationID: key, RequestID: requestID, SessionID: j.SessionID, TraceID: traceID,
+					Metadata: map[string]any{"job_subject": j.Subject, "owner_admin_pause": true},
+				})
+				return scheduler.Denied()
+			}
+		}
 		if j.CurrentCheckpoint != nil {
 			cp, err := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint)
 			if err != nil {
@@ -1005,10 +1034,6 @@ func (s *Store) ResumeJobForCaller(ctx context.Context, caller identity.Caller, 
 		if _, err = tx.Exec(ctx, "INSERT INTO job_controls(owner,subject,job,operation,idempotency_key,request_body,response_body) VALUES($1,$2,$3,'RESUME',$4,$5,$6)", owner, subject, id, key, canonicalReq, respBytes); err != nil {
 			return err
 		}
-		pa := ""
-		if j.ProjectAlias != nil {
-			pa = *j.ProjectAlias
-		}
 		recordAuditEvent(ctx, tx, now, AuditInput{
 			ActorType: "caller", Owner: owner, Subject: subject,
 			Action: "job.resume", ResourceID: ID("J", j.ID), Outcome: "QUEUED",
@@ -1018,6 +1043,32 @@ func (s *Store) ResumeJobForCaller(ctx context.Context, caller identity.Caller, 
 		return nil
 	})
 	return
+}
+
+// ownerAdminPauseHeld reports whether a pause requested by another subject
+// (a jobs:admin owner intervention) is still in force. Only jobs:admin may
+// lift it, so a delegated agent holding jobs:control cannot undo the owner's
+// pause, including by re-pausing first. Schema 8 job_controls rows carry no
+// order, so the job.pause and job.resume audit rows, written in the same
+// transaction as each control and serialized by the store lock, supply it.
+// If retention has purged that history, a foreign PAUSE control keeps the
+// job held until jobs:admin resumes it.
+func ownerAdminPauseHeld(ctx context.Context, tx pgx.Tx, j Job) (bool, error) {
+	var foreign bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM job_controls WHERE owner=$1 AND job=$2 AND operation='PAUSE' AND subject<>$3)", j.Owner, j.ID, j.Subject).Scan(&foreign); err != nil || !foreign {
+		return false, err
+	}
+	resource := ID("J", j.ID)
+	var lastResume *int64
+	if err := tx.QueryRow(ctx, "SELECT max(id) FROM audit_events WHERE owner=$1 AND resource_id=$2 AND action='job.resume' AND outcome='QUEUED'", j.Owner, resource).Scan(&lastResume); err != nil {
+		return false, err
+	}
+	if lastResume == nil {
+		return true, nil
+	}
+	var held bool
+	err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM audit_events WHERE owner=$1 AND resource_id=$2 AND action='job.pause' AND subject<>$3 AND id>$4)", j.Owner, resource, j.Subject, *lastResume).Scan(&held)
+	return held, err
 }
 
 func (s *Store) CancelJob(ctx context.Context, owner, subject string, id int64, key string, reason string, canonicalReq []byte, requestID string) (out map[string]any, err error) {

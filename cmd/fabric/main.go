@@ -43,6 +43,7 @@ type result struct {
 	LocalStopReason string `json:"local_stop_reason"`
 	FailureDetail   string `json:"failure_detail"`
 	Stdout, Stderr  output
+	OutputWithheld  bool          `json:"output_withheld"`
 	Artifacts       []artifactRef `json:"artifacts"`
 }
 type checkpointInfo struct {
@@ -133,6 +134,7 @@ func run(args []string) error {
 		fmt.Println("Run the loopback-only Owner Web Dashboard with:")
 		fmt.Println("  fabric-dashboard --listen 127.0.0.1:18080 --open")
 		fmt.Println("Uses FABRIC_CONTROLLER_URL, FABRIC_TRUSTED_CA, and FABRIC_CALLER_TOKEN_FILE (or FABRIC_CALLER_TOKEN) strictly server-side.")
+		fmt.Println("Open the one-time launch URL it prints (--open does this); the token mints the browser session once.")
 		return nil
 	}
 	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
@@ -324,12 +326,16 @@ func run(args []string) error {
 				for _, art := range r.Artifacts {
 					fmt.Printf("Artifact: %s %s (%s, %d bytes, sha256=%s)\n", art.ID, art.Name, art.MediaType, art.Size, art.SHA256)
 				}
-				fmt.Printf("stdout (truncated=%t):\n", r.Stdout.Truncated)
-				os.Stdout.Write(r.Stdout.Data)
-				fmt.Println()
-				fmt.Printf("stderr (truncated=%t):\n", r.Stderr.Truncated)
-				os.Stdout.Write(r.Stderr.Data)
-				fmt.Println()
+				if r.OutputWithheld {
+					fmt.Println("stdout/stderr: withheld (another subject's output requires jobs:admin)")
+				} else {
+					fmt.Printf("stdout (truncated=%t):\n", r.Stdout.Truncated)
+					os.Stdout.Write(r.Stdout.Data)
+					fmt.Println()
+					fmt.Printf("stderr (truncated=%t):\n", r.Stderr.Truncated)
+					os.Stdout.Write(r.Stderr.Data)
+					fmt.Println()
+				}
 			}
 		}
 		return nil

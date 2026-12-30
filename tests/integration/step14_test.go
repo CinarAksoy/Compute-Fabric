@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -33,6 +34,16 @@ func (h *harness) addStep14Callers(t *testing.T) {
 			"owner": "owner", "subject": "s14-readonly-audit", "type": "static",
 			"sha256": hex.EncodeToString(store.Digest("tok-s14-audit")),
 			"scopes": []string{"audit:read", "monitoring:read"},
+		},
+		map[string]any{
+			"owner": "owner", "subject": "s14-audit-only", "type": "static",
+			"sha256": hex.EncodeToString(store.Digest("tok-s14-audit-only")),
+			"scopes": []string{"audit:read"},
+		},
+		map[string]any{
+			"owner": "owner", "subject": "s14-monitor-only", "type": "static",
+			"sha256": hex.EncodeToString(store.Digest("tok-s14-monitor-only")),
+			"scopes": []string{"monitoring:read"},
 		},
 		map[string]any{
 			"owner": "owner", "subject": "s14-audit-plus-ctrl", "type": "static",
@@ -204,6 +215,13 @@ func TestStep14JobListAdminScopeAndComputeMS(t *testing.T) {
 		if !seen[act] {
 			t.Fatalf("missing owner admin audit event %s for %s (saw %v)", act, j2.JobID, seen)
 		}
+		var meta map[string]any
+		var raw []byte
+		must(t, h.db.QueryRow(ctx, "SELECT metadata_json FROM audit_events WHERE action=$1 AND resource_id=$2 AND subject='s14-owner-admin' ORDER BY id DESC LIMIT 1", act, j2.JobID).Scan(&raw))
+		must(t, json.Unmarshal(raw, &meta))
+		if meta["job_subject"] != "s14-agent-b" || meta["owner_admin"] != true {
+			t.Fatalf("owner admin %s audit metadata = %v", act, meta)
+		}
 	}
 
 	// 5. Complete one CPU batch job (j1) and one GPU job (j3) and verify compute_ms split.
@@ -290,6 +308,122 @@ func TestStep14JobListAdminScopeAndComputeMS(t *testing.T) {
 	equal(t, summary.ComputeMS.GPURuntimeMS, int64(2500))
 	equal(t, summary.ComputeMS.TotalRuntimeMS, int64(3700))
 	equal(t, summary.ComputeMS.WindowMS, int64(24*time.Hour/time.Millisecond))
+
+	// 6. Read-only owner inspectors see another subject's job lifecycle but
+	// never its workload output; jobs:admin and the owning subject do.
+	resultOf := func(tok, id string) map[string]any {
+		t.Helper()
+		code, out, _ := h.request("GET", "/v1/jobs/"+id, tok, "", "")
+		equal(t, code, 200)
+		la, _ := out["latest_attempt"].(map[string]any)
+		res, _ := la["result"].(map[string]any)
+		if res == nil {
+			t.Fatalf("missing latest_attempt.result for %s: %v", id, out)
+		}
+		return res
+	}
+	for _, tok := range []string{"tok-s14-audit-only", "tok-s14-monitor-only", "tok-s14-audit"} {
+		res := resultOf(tok, j1.JobID)
+		_, hasOut := res["stdout"]
+		_, hasErr := res["stderr"]
+		if hasOut || hasErr || res["output_withheld"] != true || res["outcome"] != "EXITED" {
+			t.Fatalf("%s read foreign workload output: %v", tok, res)
+		}
+	}
+	for _, tok := range []string{"tok-s14-admin", "tok-s14-agent-a"} {
+		res := resultOf(tok, j1.JobID)
+		stdout, _ := res["stdout"].(map[string]any)
+		data, _ := stdout["data"].(string)
+		decoded, err := base64.StdEncoding.DecodeString(data)
+		must(t, err)
+		if _, withheld := res["output_withheld"]; withheld || string(decoded) != `{"processed_records":100}` || res["stderr"] == nil {
+			t.Fatalf("%s could not read job output: %v", tok, res)
+		}
+	}
+	inspected, err := readOnly.GetJob(ctx, j1.JobID)
+	must(t, err)
+	if r := inspected.LatestAttempt.Result; r == nil || !r.OutputWithheld || r.Stdout != nil || r.Stderr != nil {
+		t.Fatalf("typed client result for read-only inspector = %+v", r)
+	}
+}
+
+// An owner's jobs:admin pause of a delegated agent's job stays in force until
+// jobs:admin resumes it; the agent's jobs:control cannot undo it, not even by
+// re-pausing first, and losing the audit history fails closed.
+func TestStep14OwnerAdminPauseRequiresAdminResume(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.addStep14Callers(t)
+	ownerAdmin := h.agentClient("tok-s14-admin")
+	agentA := h.agentClient("tok-s14-agent-a")
+
+	expect403 := func(err error, what string) {
+		t.Helper()
+		if apiErr, ok := err.(*client.APIError); !ok || apiErr.Status != 403 {
+			t.Fatalf("%s: expected 403, got %v", what, err)
+		}
+	}
+
+	job, err := agentA.SubmitBatch(ctx, "s14-hold-1", client.BatchRequest{Records: 100})
+	must(t, err)
+
+	// The agent's own pause and resume are unaffected.
+	p, err := agentA.PauseJob(ctx, job.JobID, "agent-pause-0")
+	must(t, err)
+	equal(t, p.State, "PAUSED")
+	r, err := agentA.ResumeJob(ctx, job.JobID, "agent-resume-0")
+	must(t, err)
+	equal(t, r.State, "QUEUED")
+
+	// Owner admin pause holds against the agent.
+	p, err = ownerAdmin.PauseJob(ctx, job.JobID, "admin-pause-1")
+	must(t, err)
+	equal(t, p.State, "PAUSED")
+	_, err = agentA.ResumeJob(ctx, job.JobID, "agent-resume-1")
+	expect403(err, "agent resume after owner admin pause")
+	detail, err := ownerAdmin.GetJob(ctx, job.JobID)
+	must(t, err)
+	equal(t, detail.State, "PAUSED")
+
+	var denied int
+	must(t, h.db.QueryRow(ctx, "SELECT count(*) FROM audit_events WHERE action='job.resume' AND outcome='FORBIDDEN' AND subject='s14-agent-a' AND resource_id=$1", job.JobID).Scan(&denied))
+	equal(t, denied, 1)
+
+	// Re-pausing first does not let the agent take over the pause.
+	p, err = agentA.PauseJob(ctx, job.JobID, "agent-pause-2")
+	must(t, err)
+	equal(t, p.State, "PAUSED")
+	_, err = agentA.ResumeJob(ctx, job.JobID, "agent-resume-2")
+	expect403(err, "agent resume after re-pausing an owner admin pause")
+
+	// jobs:admin lifts the hold; later agent pauses are the agent's own again.
+	r, err = ownerAdmin.ResumeJob(ctx, job.JobID, "admin-resume-1")
+	must(t, err)
+	equal(t, r.State, "QUEUED")
+	_, err = agentA.PauseJob(ctx, job.JobID, "agent-pause-3")
+	must(t, err)
+	r, err = agentA.ResumeJob(ctx, job.JobID, "agent-resume-3")
+	must(t, err)
+	equal(t, r.State, "QUEUED")
+
+	// A second owner admin pause holds again.
+	_, err = ownerAdmin.PauseJob(ctx, job.JobID, "admin-pause-2")
+	must(t, err)
+	_, err = agentA.ResumeJob(ctx, job.JobID, "agent-resume-4")
+	expect403(err, "agent resume after second owner admin pause")
+
+	// If retention purged the audit history, the foreign PAUSE control still holds.
+	h.exec("DELETE FROM audit_events WHERE resource_id=$1", job.JobID)
+	_, err = agentA.ResumeJob(ctx, job.JobID, "agent-resume-5")
+	expect403(err, "agent resume after audit history purge")
+	r, err = ownerAdmin.ResumeJob(ctx, job.JobID, "admin-resume-2")
+	must(t, err)
+	equal(t, r.State, "QUEUED")
+	_, err = agentA.PauseJob(ctx, job.JobID, "agent-pause-6")
+	must(t, err)
+	r, err = agentA.ResumeJob(ctx, job.JobID, "agent-resume-6")
+	must(t, err)
+	equal(t, r.State, "QUEUED")
 }
 
 func jsonContainsKey(raw []byte, key string) bool {

@@ -3240,13 +3240,18 @@ components:
     Result:
       type: object
       additionalProperties: false
-      required: [outcome, stdout, stderr]
+      required: [outcome]
+      description: >-
+        stdout and stderr are present for jobs:admin callers and for the job's own subject with jobs:read.
+        A non-delegated owner inspector holding only audit:read or monitoring:read who reads another
+        subject's job receives output_withheld=true and no stdout or stderr.
       properties:
         outcome: {type: string, enum: [EXITED, START_FAILED, TIMED_OUT, LOCAL_STOP, TRANSFER_FAILED, CANCELLED]}
         exit_code: {type: integer, minimum: -2147483648, maximum: 2147483647}
         local_stop_reason: {type: string, const: OWNER_ACTIVITY}
         stdout: {$ref: '#/components/schemas/CapturedOutput'}
         stderr: {$ref: '#/components/schemas/CapturedOutput'}
+        output_withheld: {type: boolean, const: true}
         artifacts:
           type: array
           maxItems: 16
@@ -3265,6 +3270,15 @@ components:
             required: [local_stop_reason]
           then:
             properties: {outcome: {const: LOCAL_STOP}}
+        - if:
+            required: [output_withheld]
+          then:
+            not:
+              anyOf:
+                - required: [stdout]
+                - required: [stderr]
+          else:
+            required: [stdout, stderr]
     Attempt:
       type: object
       additionalProperties: false

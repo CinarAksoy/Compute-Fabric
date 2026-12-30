@@ -804,13 +804,17 @@ type CapturedOutput struct {
 	Truncated bool   `json:"truncated"`
 }
 
+// JobResult mirrors the Controller Result schema. Stdout and Stderr are nil
+// when OutputWithheld is true: read-only owner inspectors (audit:read or
+// monitoring:read without jobs:admin) never receive another subject's output.
 type JobResult struct {
 	Outcome         string            `json:"outcome"`
 	ExitCode        *int32            `json:"exit_code,omitempty"`
 	LocalStopReason string            `json:"local_stop_reason,omitempty"`
 	FailureDetail   string            `json:"failure_detail,omitempty"`
-	Stdout          CapturedOutput    `json:"stdout"`
-	Stderr          CapturedOutput    `json:"stderr"`
+	Stdout          *CapturedOutput   `json:"stdout,omitempty"`
+	Stderr          *CapturedOutput   `json:"stderr,omitempty"`
+	OutputWithheld  bool              `json:"output_withheld,omitempty"`
 	Artifacts       []ArtifactSummary `json:"artifacts,omitempty"`
 }
 
@@ -1015,6 +1019,13 @@ func (c *AgentClient) ReadArtifactRange(ctx context.Context, jobID, artifactID s
 		return nil, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
+	tid := traceIDFromContext(ctx)
+	if tid == "" {
+		tid = c.TraceID
+	}
+	if tid != "" {
+		req.Header.Set("X-Fabric-Trace-Id", tid)
+	}
 	if end >= start {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	} else if start > 0 {

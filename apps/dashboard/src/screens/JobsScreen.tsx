@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiError, api } from '../api';
 import { ProgressBar, StateBadge, UntrustedFrame } from '../components/Badges';
+import { parseGoTestReport, type ParsedReport } from '../reports';
 import type {
   ArtifactInfo,
   ArtifactPreview,
-  GoTestReport,
   JobDetail,
   JobSummary,
   JobTimeline,
@@ -340,7 +340,7 @@ function JobInspectorDrawer({
   const [job, setJob] = useState<JobDetail | null>(null);
   const [timeline, setTimeline] = useState<JobTimeline | null>(null);
   const [artifacts, setArtifacts] = useState<ArtifactInfo[]>([]);
-  const [testReport, setTestReport] = useState<GoTestReport | null>(null);
+  const [reportResult, setReportResult] = useState<ParsedReport | null>(null);
   const [preview, setPreview] = useState<ArtifactPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
@@ -366,18 +366,21 @@ function JobInspectorDrawer({
       setArtifacts(list.artifacts);
       const reportMeta = list.artifacts.find((a) => a.name === 'test-report.json' && !a.expired);
       if (reportMeta) {
-        const repPreview = await api.previewArtifact(jobId, reportMeta.artifact_id, 0, 65536);
         try {
-          setTestReport(JSON.parse(repPreview.content) as GoTestReport);
-        } catch {
-          setTestReport(null);
+          const repPreview = await api.previewArtifact(jobId, reportMeta.artifact_id, 0, 65536);
+          setReportResult(parseGoTestReport(repPreview.content, repPreview.truncated));
+        } catch (err) {
+          setReportResult({
+            ok: false,
+            message: `test-report.json could not be loaded: ${err instanceof Error ? err.message : 'preview failed'}`,
+          });
         }
       } else {
-        setTestReport(null);
+        setReportResult(null);
       }
     } catch {
       setArtifacts([]);
-      setTestReport(null);
+      setReportResult(null);
     }
   }, [jobId]);
 
@@ -416,6 +419,7 @@ function JobInspectorDrawer({
     }
   };
 
+  const testReport = reportResult?.ok ? reportResult.report : null;
   const cp = job?.current_checkpoint;
   const canPause =
     job?.spec.checkpoint_policy &&
@@ -612,10 +616,19 @@ function JobInspectorDrawer({
                           ? ` · Exit code: ${job.latest_attempt.result.exit_code}`
                           : ''}
                       </div>
-                      <div className="kv-label">stdout (truncated={String(job.latest_attempt.result.stdout.truncated)})</div>
-                      <pre className="code-block">{decodeBase64UTF8(job.latest_attempt.result.stdout.data) || '(empty)'}</pre>
-                      <div className="kv-label">stderr (truncated={String(job.latest_attempt.result.stderr.truncated)})</div>
-                      <pre className="code-block">{decodeBase64UTF8(job.latest_attempt.result.stderr.data) || '(empty)'}</pre>
+                      {job.latest_attempt.result.output_withheld ? (
+                        <div className="notice notice-info small">
+                          stdout/stderr withheld: this owner token can inspect another subject&apos;s job but needs
+                          jobs:admin to read its output.
+                        </div>
+                      ) : (
+                        <>
+                          <div className="kv-label">stdout (truncated={String(job.latest_attempt.result.stdout?.truncated ?? false)})</div>
+                          <pre className="code-block">{decodeBase64UTF8(job.latest_attempt.result.stdout?.data ?? '') || '(empty)'}</pre>
+                          <div className="kv-label">stderr (truncated={String(job.latest_attempt.result.stderr?.truncated ?? false)})</div>
+                          <pre className="code-block">{decodeBase64UTF8(job.latest_attempt.result.stderr?.data ?? '') || '(empty)'}</pre>
+                        </>
+                      )}
                     </UntrustedFrame>
                   )}
                 </>
@@ -702,6 +715,13 @@ function JobInspectorDrawer({
 
               {tab === 'artifacts' && (
                 <>
+                  {reportResult && !reportResult.ok && (
+                    <UntrustedFrame label="Untrusted workload output — test-report.json">
+                      <div className="notice notice-warn small" role="status">
+                        {reportResult.message}
+                      </div>
+                    </UntrustedFrame>
+                  )}
                   {testReport && (
                     <UntrustedFrame label="Untrusted workload output — test-report.json">
                       <div className="row-actions">
@@ -719,7 +739,7 @@ function JobInspectorDrawer({
                       {testReport.failures && testReport.failures.length > 0 && (
                         <div>
                           {testReport.failures.map((f, idx) => (
-                            <div className="failure-card" key={`${f.package}-${f.test ?? idx}`}>
+                            <div className="failure-card" key={`${idx}-${f.package}`}>
                               <div className="mono">
                                 <strong>{f.test || f.package}</strong> ({f.kind})
                               </div>

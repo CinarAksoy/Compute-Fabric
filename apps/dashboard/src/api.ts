@@ -5,12 +5,14 @@ import type {
   ArtifactInfo,
   ArtifactPreview,
   AuditEvent,
+  AuthExchangeResponse,
   BootstrapResponse,
   DeviceInfo,
   JobDetail,
   JobList,
   JobTimeline,
   MonitoringSummary,
+  OverviewPart,
   OverviewResponse,
   ServiceHealthEvent,
   ServiceInfo,
@@ -25,6 +27,59 @@ export function setCsrfToken(token: string): void {
 
 export function getCsrfToken(): string {
   return csrfToken;
+}
+
+// The BFF's own 401 for a missing or stale dashboard session. A revoked
+// Controller token arrives as CONTROLLER_UNAUTHENTICATED instead.
+export const SESSION_REQUIRED_CODE = 'UNAUTHENTICATED';
+
+type SessionLostListener = () => void;
+const sessionLostListeners = new Set<SessionLostListener>();
+
+export function onSessionLost(listener: SessionLostListener): () => void {
+  sessionLostListeners.add(listener);
+  return () => {
+    sessionLostListeners.delete(listener);
+  };
+}
+
+const LAUNCH_TOKEN_RE = /^[0-9a-f]{64}$/;
+
+// Reads the one-time #launch=<token> fragment and immediately removes it from
+// the address bar and history entry. The fragment is never sent to the server.
+export function takeLaunchFragment(win: Window = window): string | null {
+  const hash = win.location.hash.replace(/^#/, '');
+  if (!hash) return null;
+  const token = new URLSearchParams(hash).get('launch');
+  if (token === null) return null;
+  win.history.replaceState(null, '', win.location.pathname + win.location.search);
+  return LAUNCH_TOKEN_RE.test(token) ? token : null;
+}
+
+// Accepts a raw launch token or a pasted launch URL.
+export function normalizeLaunchInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  const idx = trimmed.indexOf('#');
+  const candidate = idx >= 0 ? new URLSearchParams(trimmed.slice(idx + 1)).get('launch') ?? '' : trimmed;
+  const lower = candidate.toLowerCase();
+  return LAUNCH_TOKEN_RE.test(lower) ? lower : null;
+}
+
+let launchExchange: { token: string; result: Promise<boolean> } | null = null;
+
+// Exchanges a launch token at most once per page load, so StrictMode's
+// double-invoked effects share one request for the single-use token.
+export function exchangeLaunchTokenOnce(token: string): Promise<boolean> {
+  if (launchExchange?.token !== token) {
+    launchExchange = {
+      token,
+      result: api.exchangeLaunchToken(token).then(
+        () => true,
+        () => false
+      ),
+    };
+  }
+  return launchExchange.result;
 }
 
 export class ApiError extends Error {
@@ -43,7 +98,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, notifySessionLost = true): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers);
   if (method !== 'GET' && method !== 'HEAD') {
@@ -76,6 +131,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       request_id?: string;
       guidance?: string;
     };
+    if (notifySessionLost && resp.status === 401 && errObj.code === SESSION_REQUIRED_CODE) {
+      sessionLostListeners.forEach((l) => l());
+    }
     throw new ApiError(
       resp.status,
       errObj.code ?? `HTTP_${resp.status}`,
@@ -99,13 +157,23 @@ function buildQuery(params: Record<string, string | number | undefined>): string
 }
 
 export const api = {
-  async bootstrap(): Promise<BootstrapResponse> {
-    const res = await request<BootstrapResponse>('/api/bootstrap');
+  async exchangeLaunchToken(token: string): Promise<AuthExchangeResponse> {
+    const res = await request<AuthExchangeResponse>(
+      '/api/auth/exchange',
+      { method: 'POST', body: JSON.stringify({ launch_token: token }) },
+      false
+    );
     setCsrfToken(res.csrf_token);
     return res;
   },
-  overview(): Promise<OverviewResponse> {
-    return request<OverviewResponse>('/api/overview');
+  // Callers handle a 401 here themselves by showing the unlock form.
+  async bootstrap(): Promise<BootstrapResponse> {
+    const res = await request<BootstrapResponse>('/api/bootstrap', {}, false);
+    setCsrfToken(res.csrf_token);
+    return res;
+  },
+  overview(parts?: OverviewPart[]): Promise<OverviewResponse> {
+    return request<OverviewResponse>(`/api/overview${buildQuery({ parts: parts?.join(',') })}`);
   },
   devices(): Promise<{ devices: DeviceInfo[] }> {
     return request<{ devices: DeviceInfo[] }>('/api/devices');

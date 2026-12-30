@@ -1215,7 +1215,7 @@ func (s *Server) handleGetJob(ctx context.Context, corrID string, raw json.RawMe
 			as.ExitCode = a.Result.ExitCode
 			as.LocalStopReason = a.Result.LocalStopReason
 			as.FailureDetail = a.Result.FailureDetail
-			if len(a.Result.Stdout.Data) > 0 {
+			if a.Result.Stdout != nil && len(a.Result.Stdout.Data) > 0 {
 				out.CompactSummary = truncateUTF8(string(a.Result.Stdout.Data), 2048)
 			}
 			for _, art := range a.Result.Artifacts {
