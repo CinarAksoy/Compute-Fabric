@@ -1,16 +1,17 @@
 openapi: 3.1.0
 info:
   title: Compute Fabric Controller API
-  version: 1.7.0
+  version: 1.8.0
   description: |
     CPU, opt-in GPU, cooperative checkpointing, workspace snapshot/artifact,
     isolated container execution profile, delegated agent permissions, explicit
     job cancellation, human approvals, audit, durable agent sessions,
-    end-to-end monitoring, and private service registry v1 contract. All
-    requests use HTTPS. See ../../docs/contracts/controller-v1.md for
-    transaction, normalization, enrollment recovery, checkpointing, workspace
-    snapshot, artifact, container execution profile, cancellation, approval,
-    agent session, monitoring, private service, and Worker protocol rules.
+    end-to-end monitoring, private service registry, and owner job listing /
+    administration v1 contract. All requests use HTTPS. See
+    ../../docs/contracts/controller-v1.md for transaction, normalization,
+    enrollment recovery, checkpointing, workspace snapshot, artifact, container
+    execution profile, cancellation, approval, agent session, monitoring,
+    private service, owner dashboard/jobs:admin, and Worker protocol rules.
 servers:
   - url: https://fabric.example.net
 paths:
@@ -161,6 +162,90 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /v1/jobs:
+    get:
+      operationId: listJobs
+      summary: List durable job summaries with keyset pagination
+      description: |
+        Requires jobs:read (self-scoped to caller subject) or non-delegated owner
+        scope jobs:admin, monitoring:read, or audit:read (may pass subject=all or
+        a specific subject within the same owner namespace). Passing a foreign
+        subject or subject=all without an owner inspector scope returns 403.
+        List rows never carry raw stdout/stderr blobs.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/JobState'}
+        - name: command_id
+          in: query
+          required: false
+          schema: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test]}
+        - name: subject
+          in: query
+          required: false
+          schema: {type: string, maxLength: 64}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 100, default: 25}
+        - name: cursor
+          in: query
+          required: false
+          description: Exclusive upper-bound numeric job ID returned in next_cursor.
+          schema: {type: string, pattern: '^[1-9][0-9]{0,17}$'}
+      responses:
+        '200':
+          description: Keyset-paginated job summaries ordered newest-first by numeric job ID
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobList'}
+              example:
+                jobs:
+                  - job_id: J7
+                    subject: oracle-agent
+                    command_id: batch
+                    state: SUCCEEDED
+                    session_id: AS1
+                    trace_id: tr_0123456789abcdef
+                    execution_attempts_used: 1
+                    latest_attempt:
+                      attempt_id: A7
+                      worker_id: W1
+                      state: SUCCEEDED
+                    created_at: '2026-12-30T10:00:00Z'
+                    updated_at: '2026-12-30T10:00:03Z'
+                    completed_at: '2026-12-30T10:00:03Z'
+                  - job_id: J3
+                    subject: owner-cli
+                    command_id: batch
+                    state: PAUSED
+                    pause_reason: OWNER_ACTIVITY
+                    execution_attempts_used: 0
+                    current_checkpoint:
+                      checkpoint_id: C1
+                      job_id: J3
+                      source_attempt_id: A3
+                      device_id: W1
+                      format_version: 1
+                      runtime_version: 1
+                      processed_records: 4500
+                      total_records: 10000
+                      input_digest: '3ac8d6f9ee8b4c9896592f8bc40eb0574cd9d70d1ee652822ca99d3d3ab08c8f'
+                      manifest_digest: '1111111111111111111111111111111111111111111111111111111111111111'
+                      generation: 1
+                    latest_attempt:
+                      attempt_id: A3
+                      worker_id: W1
+                      state: CHECKPOINTED
+                    created_at: '2026-12-28T10:00:00Z'
+                    updated_at: '2026-12-28T10:00:32Z'
+                next_cursor: '2'
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
     post:
       operationId: submitJob
       summary: Durably submit an asynchronous CPU or GPU job
@@ -2186,6 +2271,7 @@ paths:
                 jobs: {total: 1, succeeded: 1, failed: 0, lost: 0, cancelled: 0, active: 0}
                 interruptions: {owner_activity: 1, manual_pause: 0, checkpoints_committed: 1, checkpoint_records_preserved: 4200}
                 latencies_ms: {queue_p50: 120, queue_p95: 120, staging_p50: 0, staging_p95: 0, runtime_p50: 2500, runtime_p95: 2500, checkpoint_p50: 340, checkpoint_p95: 340}
+                compute_ms: {total_runtime_ms: 2500, cpu_runtime_ms: 2500, gpu_runtime_ms: 0, window_ms: 86400000}
                 usage: {caller_reported: true, records_count: 1, input_tokens: 1200, output_tokens: 350, estimated_cost_usd: 0.012}
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
@@ -3238,6 +3324,56 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/Attempt'}
             - {type: 'null'}
+    JobLatestAttemptSummary:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, worker_id, state]
+      properties:
+        attempt_id: {$ref: '#/components/schemas/AttemptID'}
+        worker_id: {$ref: '#/components/schemas/DeviceID'}
+        state: {$ref: '#/components/schemas/AttemptState'}
+    JobSummary:
+      type: object
+      additionalProperties: false
+      required: [job_id, subject, command_id, state, execution_attempts_used, latest_attempt, created_at, updated_at]
+      properties:
+        job_id: {$ref: '#/components/schemas/JobID'}
+        subject: {type: string, minLength: 1, maxLength: 64}
+        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test]}
+        state: {$ref: '#/components/schemas/JobState'}
+        project_alias: {$ref: '#/components/schemas/ProjectAlias'}
+        session_id: {$ref: '#/components/schemas/AgentSessionID'}
+        trace_id: {$ref: '#/components/schemas/TraceID'}
+        pause_reason: {$ref: '#/components/schemas/PauseReason'}
+        pause_pending: {type: boolean}
+        cancel_pending: {type: boolean}
+        execution_attempts_used: {type: integer, minimum: 0, maximum: 3}
+        current_checkpoint: {$ref: '#/components/schemas/CheckpointRef'}
+        latest_attempt:
+          oneOf:
+            - {$ref: '#/components/schemas/JobLatestAttemptSummary'}
+            - {type: 'null'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+        completed_at: {$ref: '#/components/schemas/Timestamp'}
+    JobList:
+      type: object
+      additionalProperties: false
+      required: [jobs]
+      properties:
+        jobs:
+          type: array
+          items: {$ref: '#/components/schemas/JobSummary'}
+        next_cursor: {type: string, pattern: '^[1-9][0-9]{0,17}$'}
+    ComputeMS:
+      type: object
+      additionalProperties: false
+      required: [total_runtime_ms, cpu_runtime_ms, gpu_runtime_ms, window_ms]
+      properties:
+        total_runtime_ms: {type: integer, minimum: 0}
+        cpu_runtime_ms: {type: integer, minimum: 0}
+        gpu_runtime_ms: {type: integer, minimum: 0}
+        window_ms: {type: integer, minimum: 0}
     EnrollmentRequest:
       type: object
       additionalProperties: false
@@ -3457,6 +3593,7 @@ components:
             runtime_p95: {type: integer, minimum: 0}
             checkpoint_p50: {type: integer, minimum: 0}
             checkpoint_p95: {type: integer, minimum: 0}
+        compute_ms: {$ref: '#/components/schemas/ComputeMS'}
         usage: {$ref: '#/components/schemas/UsageSummary'}
     JobTelemetrySummary:
       type: object

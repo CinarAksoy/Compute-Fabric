@@ -32,3 +32,8 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Dashboard JS dependencies and intermediate Vite build output
+# (production embedded bundle lives in internal/dashboard/dist/)
+apps/dashboard/node_modules/
+apps/dashboard/dist/

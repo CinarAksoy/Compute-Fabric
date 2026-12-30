@@ -56,6 +56,13 @@ type MonitoringLatenciesSummary struct {
 	CheckpointP95 int64 `json:"checkpoint_p95"`
 }
 
+type MonitoringComputeSummary struct {
+	TotalRuntimeMS int64 `json:"total_runtime_ms"`
+	CPURuntimeMS   int64 `json:"cpu_runtime_ms"`
+	GPURuntimeMS   int64 `json:"gpu_runtime_ms"`
+	WindowMS       int64 `json:"window_ms"`
+}
+
 type MonitoringSummary struct {
 	Window        string                         `json:"window"`
 	Subject       string                         `json:"subject,omitempty"`
@@ -65,6 +72,7 @@ type MonitoringSummary struct {
 	Jobs          MonitoringJobsSummary          `json:"jobs"`
 	Interruptions MonitoringInterruptionsSummary `json:"interruptions"`
 	LatenciesMS   MonitoringLatenciesSummary     `json:"latencies_ms"`
+	ComputeMS     *MonitoringComputeSummary      `json:"compute_ms,omitempty"`
 	Usage         UsageSummary                   `json:"usage"`
 }
 
@@ -473,7 +481,10 @@ func (s *Store) GetMonitoringSummary(ctx context.Context, owner, windowStr, subj
 			COALESCE(percentile_disc(0.5) WITHIN GROUP (ORDER BY t.runtime_ms) FILTER (WHERE t.worker_id IS NOT NULL), 0),
 			COALESCE(percentile_disc(0.95) WITHIN GROUP (ORDER BY t.runtime_ms) FILTER (WHERE t.worker_id IS NOT NULL), 0),
 			COALESCE(percentile_disc(0.5) WITHIN GROUP (ORDER BY t.checkpoint_ms) FILTER (WHERE t.checkpoints_committed > 0), 0),
-			COALESCE(percentile_disc(0.95) WITHIN GROUP (ORDER BY t.checkpoint_ms) FILTER (WHERE t.checkpoints_committed > 0), 0)
+			COALESCE(percentile_disc(0.95) WITHIN GROUP (ORDER BY t.checkpoint_ms) FILTER (WHERE t.checkpoints_committed > 0), 0),
+			COALESCE(SUM(t.runtime_ms), 0),
+			COALESCE(SUM(t.runtime_ms) FILTER (WHERE NOT ((convert_from(j.spec, 'UTF8')::jsonb #> '{requirements,gpu}' IS NOT NULL) OR EXISTS (SELECT 1 FROM attempts a WHERE a.job = t.job_id AND a.selected_gpu_id IS NOT NULL))), 0),
+			COALESCE(SUM(t.runtime_ms) FILTER (WHERE (convert_from(j.spec, 'UTF8')::jsonb #> '{requirements,gpu}' IS NOT NULL) OR EXISTS (SELECT 1 FROM attempts a WHERE a.job = t.job_id AND a.selected_gpu_id IS NOT NULL)), 0)
 			FROM job_telemetry t JOIN jobs j ON j.id = t.job_id
 			WHERE t.owner=$1 AND t.updated_at >= $2`
 		tArgs := []any{owner, since}
@@ -481,15 +492,18 @@ func (s *Store) GetMonitoringSummary(ctx context.Context, owner, windowStr, subj
 			tSQL += " AND t.subject=$3"
 			tArgs = append(tArgs, subjectFilter)
 		}
+		compute := &MonitoringComputeSummary{WindowMS: dur.Milliseconds()}
 		if err := tx.QueryRow(ctx, tSQL, tArgs...).Scan(
 			&out.Interruptions.OwnerActivity, &out.Interruptions.ManualPause, &out.Interruptions.CheckpointsCommitted,
 			&out.LatenciesMS.QueueP50, &out.LatenciesMS.QueueP95,
 			&out.LatenciesMS.StagingP50, &out.LatenciesMS.StagingP95,
 			&out.LatenciesMS.RuntimeP50, &out.LatenciesMS.RuntimeP95,
 			&out.LatenciesMS.CheckpointP50, &out.LatenciesMS.CheckpointP95,
+			&compute.TotalRuntimeMS, &compute.CPURuntimeMS, &compute.GPURuntimeMS,
 		); err != nil {
 			return err
 		}
+		out.ComputeMS = compute
 
 		// Checkpoint progress preserved: per job, the processed_records of its
 		// highest committed checkpoint (progress is monotonic across generations),

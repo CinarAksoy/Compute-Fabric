@@ -962,3 +962,17 @@ accepted: true
 desired_state: SERVICE_DESIRED_STATE_RUNNING
 replayed: false
 ```
+
+## 15. Step 14 additive owner job listing, `jobs:admin`, and compute duration contract
+
+Step 14 ([ADR-011](../adr/0011-owner-web-dashboard-and-bff.md)) extends the HTTP API (`1.8.0`) additively over PostgreSQL schema `8` (zero migration and zero Worker protobuf changes):
+
+- **`GET /v1/jobs` (keyset-paginated job listing):** Query parameters `state`, `command_id`, `subject`, `limit` (`1..100`, default `25`), and numeric `cursor` (exclusive upper-bound job ID ordered newest-first). Returns `JobSummary` rows (`job_id`, `subject`, `command_id`, `state`, optional `project_alias`/`session_id`/`trace_id`/`pause_reason`/`pause_pending`/`cancel_pending`/`current_checkpoint`/`completed_at`, `execution_attempts_used`, `latest_attempt` summary, `created_at`, `updated_at`) without raw `stdout`/`stderr` blobs.
+  - Callers holding `jobs:read` without an owner inspector scope see only their own `(owner, subject)` jobs; passing a foreign `subject` or `subject=all` returns `403 FORBIDDEN`.
+  - Non-delegated owner tokens holding `jobs:admin`, `monitoring:read`, or `audit:read` may pass `subject=all` or a specific subject under their owner namespace.
+- **Non-delegated owner scope `jobs:admin`:** Rejected on `delegated` callers by `ParseCallers` and runtime checks (`CanAdminJobs`, `CanInspectAnyJob`).
+  - `jobs:admin`, `monitoring:read`, or `audit:read` permits owner-wide read on `GET /v1/jobs` and `GET /v1/jobs/{id}`.
+  - `jobs:admin` permits owner-wide read on `GET /v1/jobs/{id}/artifacts*` and owner intervention (`POST /v1/jobs/{id}/pause`, `/resume`, `/cancel`) across delegated agents' jobs under the same owner, recording `audit_events` with the owner's `subject` and `job_subject` metadata.
+  - Read-only `audit:read` / `monitoring:read` tokens remain strictly unable to mutate foreign-subject jobs or read foreign artifact contents (`403 FORBIDDEN`).
+- **Additive `compute_ms` on `GET /v1/monitoring/summary`:** Optional object carrying `total_runtime_ms`, `cpu_runtime_ms`, `gpu_runtime_ms`, and `window_ms` aggregated from schema `8` `job_telemetry`, `jobs`, and `attempts` rows. GPU runtime includes jobs with `requirements.gpu` or attempts recording `selected_gpu_id`.
+- **Loopback BFF (`cmd/fabric-dashboard`):** Binds strictly to `127.0.0.1:<port>` (or `[::1]:<port>`), holds Controller CA and bearer token server-side, enforces `Host`/`Origin`/`Sec-Fetch-Site`/CSRF cookie+header checks, serves the embedded React SPA under strict CSP, and never exposes raw Controller credentials to the browser.

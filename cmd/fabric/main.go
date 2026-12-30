@@ -126,7 +126,13 @@ func randomKey() (string, error) {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("fabric devices | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id>")
+		fmt.Println("fabric devices | jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C] | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id> | dashboard")
+		return nil
+	}
+	if args[0] == "dashboard" {
+		fmt.Println("Run the loopback-only Owner Web Dashboard with:")
+		fmt.Println("  fabric-dashboard --listen 127.0.0.1:18080 --open")
+		fmt.Println("Uses FABRIC_CONTROLLER_URL, FABRIC_TRUSTED_CA, and FABRIC_CALLER_TOKEN_FILE (or FABRIC_CALLER_TOKEN) strictly server-side.")
 		return nil
 	}
 	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
@@ -159,6 +165,62 @@ func run(args []string) error {
 		for _, device := range data.Devices {
 			encoded, _ := json.MarshalIndent(device, "", "  ")
 			fmt.Println(string(encoded))
+		}
+		return nil
+	case "jobs":
+		opts := client.ListJobsOptions{Limit: 25}
+		for i := 1; i < len(args); i += 2 {
+			if i+1 >= len(args) {
+				return fmt.Errorf("%w: fabric jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C]", errUsage)
+			}
+			switch args[i] {
+			case "--state":
+				opts.State = args[i+1]
+			case "--command":
+				opts.CommandID = args[i+1]
+			case "--subject":
+				opts.Subject = args[i+1]
+			case "--limit":
+				n, convErr := strconv.Atoi(args[i+1])
+				if convErr != nil || n < 1 || n > 100 {
+					return fmt.Errorf("%w: invalid --limit", errUsage)
+				}
+				opts.Limit = n
+			case "--cursor":
+				opts.Cursor = args[i+1]
+			default:
+				return fmt.Errorf("%w: fabric jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C]", errUsage)
+			}
+		}
+		list, err := client.NewAgentClient(h, token).ListJobs(ctx, opts)
+		if err != nil {
+			return err
+		}
+		if len(list.Jobs) == 0 {
+			fmt.Println("No jobs found.")
+			return nil
+		}
+		for _, j := range list.Jobs {
+			fmt.Printf("%s %s cmd=%s subject=%s attempts=%d", j.JobID, j.State, j.CommandID, j.Subject, j.ExecutionAttemptsUsed)
+			if j.LatestAttempt != nil {
+				fmt.Printf(" latest=%s(%s@%s)", j.LatestAttempt.AttemptID, j.LatestAttempt.State, j.LatestAttempt.WorkerID)
+			}
+			if j.CurrentCheckpoint != nil {
+				fmt.Printf(" checkpoint=%d/%d", j.CurrentCheckpoint.ProcessedRecords, j.CurrentCheckpoint.TotalRecords)
+			}
+			if j.PauseReason != "" {
+				fmt.Printf(" pause=%s", j.PauseReason)
+			}
+			if j.SessionID != "" {
+				fmt.Printf(" session=%s", j.SessionID)
+			}
+			if j.TraceID != "" {
+				fmt.Printf(" trace=%s", j.TraceID)
+			}
+			fmt.Printf(" updated=%s\n", j.UpdatedAt.Format(time.RFC3339))
+		}
+		if list.NextCursor != "" {
+			fmt.Printf("Next cursor: %s\n", list.NextCursor)
 		}
 		return nil
 	case "job":
@@ -830,6 +892,10 @@ func runMonitor(ctx context.Context, ac *client.AgentClient, args []string) erro
 	fmt.Printf("  Latencies(ms): queue p50=%d p95=%d | staging p50=%d p95=%d | runtime p50=%d p95=%d | checkpoint p50=%d p95=%d\n",
 		sum.LatenciesMS.QueueP50, sum.LatenciesMS.QueueP95, sum.LatenciesMS.StagingP50, sum.LatenciesMS.StagingP95,
 		sum.LatenciesMS.RuntimeP50, sum.LatenciesMS.RuntimeP95, sum.LatenciesMS.CheckpointP50, sum.LatenciesMS.CheckpointP95)
+	if sum.ComputeMS != nil {
+		fmt.Printf("  Compute(ms):   total=%d cpu=%d gpu=%d window=%d\n",
+			sum.ComputeMS.TotalRuntimeMS, sum.ComputeMS.CPURuntimeMS, sum.ComputeMS.GPURuntimeMS, sum.ComputeMS.WindowMS)
+	}
 	fmt.Printf("  Usage (caller-reported=%t): records=%d in=%d out=%d est_cost=$%.4f\n",
 		sum.Usage.CallerReported, sum.Usage.RecordsCount, sum.Usage.InputTokens, sum.Usage.OutputTokens, sum.Usage.EstimatedCostUSD)
 	return nil

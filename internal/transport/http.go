@@ -135,6 +135,7 @@ func traceID(w http.ResponseWriter) string {
 
 func (h HTTP) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/jobs", h.listJobs)
 	mux.HandleFunc("POST /v1/jobs", h.submit)
 	mux.HandleFunc("GET /v1/jobs/{id}", h.getJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/pause", h.pauseJob)
@@ -726,9 +727,83 @@ func (h HTTP) submit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Location", "/v1/jobs/"+id)
 	writeJSON(w, code, map[string]any{"job_id": id, "replayed": replay})
 }
-func (h HTTP) getJob(w http.ResponseWriter, r *http.Request) {
-	c, ok := h.caller(w, r, "jobs:read")
+func (h HTTP) listJobs(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
 	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("jobs:read") && !c.CanInspectAnyJob() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing jobs:read, jobs:admin, monitoring:read, or audit:read", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
+		return
+	}
+	q := r.URL.Query()
+	filter := store.ListJobsFilter{
+		State:     q.Get("state"),
+		CommandID: q.Get("command_id"),
+		Subject:   q.Get("subject"),
+		Limit:     25,
+	}
+	if len(filter.Subject) > 64 {
+		invalid(w)
+		return
+	}
+	if rawLim := q.Get("limit"); rawLim != "" {
+		n, err := strconv.Atoi(rawLim)
+		if err != nil || n < 1 || n > 100 {
+			invalid(w)
+			return
+		}
+		filter.Limit = n
+	}
+	if rawCur := q.Get("cursor"); rawCur != "" {
+		cur, err := strconv.ParseInt(rawCur, 10, 64)
+		if err != nil || cur < 1 || cur > scheduler.MaxID {
+			invalid(w)
+			return
+		}
+		filter.Cursor = cur
+	}
+	if !c.CanInspectAnyJob() && filter.Subject != "" && filter.Subject != c.Subject {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "job.list", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "foreign subject filter denied", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
+		return
+	}
+	out, err := h.Store.ListJobs(r.Context(), c, filter)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) getJob(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
+	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("jobs:read") && !c.CanInspectAnyJob() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing jobs:read, jobs:admin, monitoring:read, or audit:read", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
 		return
 	}
 	id, err := scheduler.ParseID(r.PathValue("id"), 'J')
@@ -736,7 +811,7 @@ func (h HTTP) getJob(w http.ResponseWriter, r *http.Request) {
 		invalid(w)
 		return
 	}
-	out, err := h.Store.GetJob(r.Context(), c.Owner, c.Subject, id)
+	out, err := h.Store.GetJobForCaller(r.Context(), c, id)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -744,8 +819,20 @@ func (h HTTP) getJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 func (h HTTP) pauseJob(w http.ResponseWriter, r *http.Request) {
-	c, ok := h.caller(w, r, "jobs:control")
+	c, ok := h.authenticate(r)
 	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("jobs:control") && !c.CanAdminJobs() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing jobs:control or jobs:admin", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
 		return
 	}
 	keys := r.Header.Values("Idempotency-Key")
@@ -766,7 +853,7 @@ func (h HTTP) pauseJob(w http.ResponseWriter, r *http.Request) {
 		invalid(w)
 		return
 	}
-	out, err := h.Store.PauseJob(r.Context(), c.Owner, c.Subject, id, keys[0], []byte(`{"mode":"CHECKPOINT"}`))
+	out, err := h.Store.PauseJobForCaller(r.Context(), c, id, keys[0], []byte(`{"mode":"CHECKPOINT"}`), requestID(w), traceID(w))
 	if err != nil {
 		handleError(w, err)
 		return
@@ -774,8 +861,20 @@ func (h HTTP) pauseJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 func (h HTTP) resumeJob(w http.ResponseWriter, r *http.Request) {
-	c, ok := h.caller(w, r, "jobs:control")
+	c, ok := h.authenticate(r)
 	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("jobs:control") && !c.CanAdminJobs() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing jobs:control or jobs:admin", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
 		return
 	}
 	keys := r.Header.Values("Idempotency-Key")
@@ -796,7 +895,7 @@ func (h HTTP) resumeJob(w http.ResponseWriter, r *http.Request) {
 		invalid(w)
 		return
 	}
-	out, err := h.Store.ResumeJob(r.Context(), c.Owner, c.Subject, id, keys[0], []byte(`{}`))
+	out, err := h.Store.ResumeJobForCaller(r.Context(), c, id, keys[0], []byte(`{}`), requestID(w), traceID(w))
 	if err != nil {
 		handleError(w, err)
 		return
@@ -804,8 +903,20 @@ func (h HTTP) resumeJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 func (h HTTP) cancelJob(w http.ResponseWriter, r *http.Request) {
-	c, ok := h.caller(w, r, "jobs:control")
+	c, ok := h.authenticate(r)
 	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("jobs:control") && !c.CanAdminJobs() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing jobs:control or jobs:admin", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
 		return
 	}
 	keys := r.Header.Values("Idempotency-Key")
@@ -839,7 +950,7 @@ func (h HTTP) cancelJob(w http.ResponseWriter, r *http.Request) {
 	if reason != "" {
 		canonicalReq, _ = json.Marshal(map[string]string{"reason": reason})
 	}
-	out, err := h.Store.CancelJob(r.Context(), c.Owner, c.Subject, id, keys[0], reason, canonicalReq, requestID(w))
+	out, err := h.Store.CancelJobForCaller(r.Context(), c, id, keys[0], reason, canonicalReq, requestID(w), traceID(w))
 	if err != nil {
 		handleError(w, err)
 		return
@@ -1817,8 +1928,20 @@ func (h HTTP) getSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h HTTP) listArtifacts(w http.ResponseWriter, r *http.Request) {
-	c, ok := h.caller(w, r, "artifacts:read")
+	c, ok := h.authenticate(r)
 	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("artifacts:read") && !c.CanAdminJobs() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing artifacts:read or jobs:admin", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
 		return
 	}
 	jobID, err := scheduler.ParseID(r.PathValue("id"), 'J')
@@ -1854,7 +1977,7 @@ func (h HTTP) listArtifacts(w http.ResponseWriter, r *http.Request) {
 		}
 		cursor = v
 	}
-	out, err := h.Store.ListJobArtifacts(r.Context(), c.Owner, c.Subject, jobID, attemptID, limit, cursor)
+	out, err := h.Store.ListJobArtifactsForCaller(r.Context(), c, jobID, attemptID, limit, cursor)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -1863,8 +1986,20 @@ func (h HTTP) listArtifacts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h HTTP) getArtifact(w http.ResponseWriter, r *http.Request) {
-	c, ok := h.caller(w, r, "artifacts:read")
+	c, ok := h.authenticate(r)
 	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("artifacts:read") && !c.CanAdminJobs() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing artifacts:read or jobs:admin", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
 		return
 	}
 	jobID, err := scheduler.ParseID(r.PathValue("id"), 'J')
@@ -1877,7 +2012,7 @@ func (h HTTP) getArtifact(w http.ResponseWriter, r *http.Request) {
 		invalid(w)
 		return
 	}
-	out, err := h.Store.GetJobArtifact(r.Context(), c.Owner, c.Subject, jobID, artID)
+	out, err := h.Store.GetJobArtifactForCaller(r.Context(), c, jobID, artID)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -1929,8 +2064,20 @@ func parseByteRange(hdr string, size int64) (start, end int64, hasRange bool, er
 }
 
 func (h HTTP) downloadArtifact(w http.ResponseWriter, r *http.Request) {
-	c, ok := h.caller(w, r, "artifacts:read")
+	c, ok := h.authenticate(r)
 	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("artifacts:read") && !c.CanAdminJobs() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing artifacts:read or jobs:admin", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
 		return
 	}
 	jobID, err := scheduler.ParseID(r.PathValue("id"), 'J')
@@ -1943,7 +2090,7 @@ func (h HTTP) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 		invalid(w)
 		return
 	}
-	meta, pf, err := h.Store.OpenJobArtifactContent(r.Context(), c.Owner, c.Subject, jobID, artID)
+	meta, pf, err := h.Store.OpenJobArtifactContentForCaller(r.Context(), c, jobID, artID)
 	if err != nil {
 		handleError(w, err)
 		return

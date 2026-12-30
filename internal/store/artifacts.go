@@ -697,11 +697,26 @@ type ArtifactMeta struct {
 }
 
 func (s *Store) ListJobArtifacts(ctx context.Context, owner, subject string, jobID int64, attemptID *int64, limit int, cursor int64) (out map[string]any, err error) {
+	return s.ListJobArtifactsForCaller(ctx, identity.Caller{
+		Owner:   owner,
+		Subject: subject,
+		Type:    identity.CallerTypeStatic,
+		Scopes:  []string{"artifacts:read"},
+	}, jobID, attemptID, limit, cursor)
+}
+
+func (s *Store) ListJobArtifactsForCaller(ctx context.Context, caller identity.Caller, jobID int64, attemptID *int64, limit int, cursor int64) (out map[string]any, err error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
-		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", jobID, owner, subject))
+		var j Job
+		var err error
+		if caller.CanAdminJobs() {
+			j, err = scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2", jobID, caller.Owner))
+		} else {
+			j, err = scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", jobID, caller.Owner, caller.Subject))
+		}
 		if err != nil {
 			return rowError(err)
 		}
@@ -775,15 +790,33 @@ func (s *Store) ListJobArtifacts(ctx context.Context, owner, subject string, job
 }
 
 func (s *Store) GetJobArtifact(ctx context.Context, owner, subject string, jobID, artifactID int64) (out ArtifactMeta, err error) {
+	return s.GetJobArtifactForCaller(ctx, identity.Caller{
+		Owner:   owner,
+		Subject: subject,
+		Type:    identity.CallerTypeStatic,
+		Scopes:  []string{"artifacts:read"},
+	}, jobID, artifactID)
+}
+
+func (s *Store) GetJobArtifactForCaller(ctx context.Context, caller identity.Caller, jobID, artifactID int64) (out ArtifactMeta, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		var aid, aj, aa, sz int64
 		var name, media, sha, storageKey string
 		var createdAt, expiresAt time.Time
-		if err := tx.QueryRow(ctx, `SELECT a.id, a.job, a.attempt, a.name, a.media_type, a.size, a.sha256, a.storage_key, a.created_at, a.expires_at
-			FROM artifacts a JOIN jobs j ON j.id = a.job
-			WHERE a.id=$1 AND a.job=$2 AND a.committed=true AND j.owner=$3 AND j.subject=$4`,
-			artifactID, jobID, owner, subject).Scan(&aid, &aj, &aa, &name, &media, &sz, &sha, &storageKey, &createdAt, &expiresAt); err != nil {
-			return rowError(err)
+		var qerr error
+		if caller.CanAdminJobs() {
+			qerr = tx.QueryRow(ctx, `SELECT a.id, a.job, a.attempt, a.name, a.media_type, a.size, a.sha256, a.storage_key, a.created_at, a.expires_at
+				FROM artifacts a JOIN jobs j ON j.id = a.job
+				WHERE a.id=$1 AND a.job=$2 AND a.committed=true AND j.owner=$3`,
+				artifactID, jobID, caller.Owner).Scan(&aid, &aj, &aa, &name, &media, &sz, &sha, &storageKey, &createdAt, &expiresAt)
+		} else {
+			qerr = tx.QueryRow(ctx, `SELECT a.id, a.job, a.attempt, a.name, a.media_type, a.size, a.sha256, a.storage_key, a.created_at, a.expires_at
+				FROM artifacts a JOIN jobs j ON j.id = a.job
+				WHERE a.id=$1 AND a.job=$2 AND a.committed=true AND j.owner=$3 AND j.subject=$4`,
+				artifactID, jobID, caller.Owner, caller.Subject).Scan(&aid, &aj, &aa, &name, &media, &sz, &sha, &storageKey, &createdAt, &expiresAt)
+		}
+		if qerr != nil {
+			return rowError(qerr)
 		}
 		out = ArtifactMeta{
 			ArtifactID: ID("R", aid),
@@ -807,6 +840,15 @@ func (s *Store) GetJobArtifact(ctx context.Context, owner, subject string, jobID
 // pins the backing blob on the Volume while holding the DB lock, and opens the
 // file for bounded streaming without racing with cleanup.
 func (s *Store) OpenJobArtifactContent(ctx context.Context, owner, subject string, jobID, artifactID int64) (ArtifactMeta, *artifact.PinnedFile, error) {
+	return s.OpenJobArtifactContentForCaller(ctx, identity.Caller{
+		Owner:   owner,
+		Subject: subject,
+		Type:    identity.CallerTypeStatic,
+		Scopes:  []string{"artifacts:read"},
+	}, jobID, artifactID)
+}
+
+func (s *Store) OpenJobArtifactContentForCaller(ctx context.Context, caller identity.Caller, jobID, artifactID int64) (ArtifactMeta, *artifact.PinnedFile, error) {
 	if s.storage.Volume == nil {
 		return ArtifactMeta{}, nil, ErrStorageUnavailable
 	}
@@ -816,11 +858,20 @@ func (s *Store) OpenJobArtifactContent(ctx context.Context, owner, subject strin
 		var aid, aj, aa, sz int64
 		var name, media, sha, storageKey string
 		var createdAt, expiresAt time.Time
-		if err := tx.QueryRow(ctx, `SELECT a.id, a.job, a.attempt, a.name, a.media_type, a.size, a.sha256, a.storage_key, a.created_at, a.expires_at
-			FROM artifacts a JOIN jobs j ON j.id = a.job
-			WHERE a.id=$1 AND a.job=$2 AND a.committed=true AND j.owner=$3 AND j.subject=$4`,
-			artifactID, jobID, owner, subject).Scan(&aid, &aj, &aa, &name, &media, &sz, &sha, &storageKey, &createdAt, &expiresAt); err != nil {
-			return rowError(err)
+		var qerr error
+		if caller.CanAdminJobs() {
+			qerr = tx.QueryRow(ctx, `SELECT a.id, a.job, a.attempt, a.name, a.media_type, a.size, a.sha256, a.storage_key, a.created_at, a.expires_at
+				FROM artifacts a JOIN jobs j ON j.id = a.job
+				WHERE a.id=$1 AND a.job=$2 AND a.committed=true AND j.owner=$3`,
+				artifactID, jobID, caller.Owner).Scan(&aid, &aj, &aa, &name, &media, &sz, &sha, &storageKey, &createdAt, &expiresAt)
+		} else {
+			qerr = tx.QueryRow(ctx, `SELECT a.id, a.job, a.attempt, a.name, a.media_type, a.size, a.sha256, a.storage_key, a.created_at, a.expires_at
+				FROM artifacts a JOIN jobs j ON j.id = a.job
+				WHERE a.id=$1 AND a.job=$2 AND a.committed=true AND j.owner=$3 AND j.subject=$4`,
+				artifactID, jobID, caller.Owner, caller.Subject).Scan(&aid, &aj, &aa, &name, &media, &sz, &sha, &storageKey, &createdAt, &expiresAt)
+		}
+		if qerr != nil {
+			return rowError(qerr)
 		}
 		if !now.Before(expiresAt) {
 			return ErrExpired

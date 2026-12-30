@@ -330,6 +330,28 @@ def validate_shared_examples(document, pool, examples):
         raise ValueError("Worked HTTP and protobuf Step 13 private service examples disagree")
     print("Private service capability, placement, health status, and loopback endpoint examples agree")
 
+    s14_jobs = paths["/v1/jobs"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    s14_j7 = next(j for j in s14_jobs["jobs"] if j["job_id"] == "J7")
+    s14_j3 = next(j for j in s14_jobs["jobs"] if j["job_id"] == "J3")
+    if not (
+        s14_j7["state"] == s12_job["state"]
+        and s14_j7["session_id"] == s12_job["session_id"]
+        and s14_j7["trace_id"] == s12_job["trace_id"]
+        and s14_j7["latest_attempt"]["attempt_id"] == s12_job["latest_attempt"]["attempt_id"]
+        and s14_j3["current_checkpoint"]["checkpoint_id"] == batch["current_checkpoint"]["checkpoint_id"]
+        and all("stdout" not in str(j) and "stderr" not in str(j) for j in s14_jobs["jobs"])
+    ):
+        raise ValueError("Worked HTTP Step 14 GET /v1/jobs examples disagree")
+    cm = s12_summary.get("compute_ms")
+    if not (
+        cm is not None
+        and cm["total_runtime_ms"] == cm["cpu_runtime_ms"] + cm["gpu_runtime_ms"]
+        and cm["total_runtime_ms"] == s12_summary["latencies_ms"]["runtime_p50"]
+        and cm["window_ms"] == 86400000
+    ):
+        raise ValueError("Worked HTTP Step 14 MonitoringSummary.compute_ms example invalid")
+    print("Job list summaries and MonitoringSummary.compute_ms examples agree")
+
 
 def validate_enrollment_example(document):
     enrollment = document["paths"]["/v1/enrollments"]["post"]

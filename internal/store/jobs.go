@@ -473,10 +473,214 @@ func (s *Store) SubmitWithOptions(ctx context.Context, caller identity.Caller, k
 }
 
 func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (out map[string]any, err error) {
+	return s.GetJobForCaller(ctx, identity.Caller{
+		Owner:   owner,
+		Subject: subject,
+		Type:    identity.CallerTypeStatic,
+		Scopes:  []string{"jobs:read"},
+	}, id)
+}
+
+type JobLatestAttemptSummary struct {
+	AttemptID string `json:"attempt_id"`
+	WorkerID  string `json:"worker_id"`
+	State     string `json:"state"`
+}
+
+type JobSummary struct {
+	JobID                 string                   `json:"job_id"`
+	Subject               string                   `json:"subject"`
+	CommandID             string                   `json:"command_id"`
+	State                 string                   `json:"state"`
+	ProjectAlias          string                   `json:"project_alias,omitempty"`
+	SessionID             string                   `json:"session_id,omitempty"`
+	TraceID               string                   `json:"trace_id,omitempty"`
+	PauseReason           string                   `json:"pause_reason,omitempty"`
+	PausePending          bool                     `json:"pause_pending,omitempty"`
+	CancelPending         bool                     `json:"cancel_pending,omitempty"`
+	ExecutionAttemptsUsed int                      `json:"execution_attempts_used"`
+	CurrentCheckpoint     map[string]any           `json:"current_checkpoint,omitempty"`
+	LatestAttempt         *JobLatestAttemptSummary `json:"latest_attempt"`
+	CreatedAt             time.Time                `json:"created_at"`
+	UpdatedAt             time.Time                `json:"updated_at"`
+	CompletedAt           *time.Time               `json:"completed_at,omitempty"`
+}
+
+type JobList struct {
+	Jobs       []JobSummary `json:"jobs"`
+	NextCursor string       `json:"next_cursor,omitempty"`
+}
+
+type ListJobsFilter struct {
+	State     string
+	CommandID string
+	Subject   string
+	Limit     int
+	Cursor    int64
+}
+
+// ListJobs returns bounded job summaries ordered newest-first by numeric job
+// ID without raw stdout/stderr blobs. Regular and delegated callers see only
+// their own (owner, subject) jobs and receive 403 when asking for a foreign
+// subject or subject=all.
+func (s *Store) ListJobs(ctx context.Context, caller identity.Caller, filter ListJobsFilter) (out JobList, err error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 25
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if filter.State != "" {
+		switch filter.State {
+		case "QUEUED", "LEASED", "RUNNING", "CHECKPOINTING", "PAUSED", "SUCCEEDED", "FAILED", "LOST", "CANCELLED":
+		default:
+			return out, scheduler.Invalid()
+		}
+	}
+	if filter.CommandID != "" {
+		switch filter.CommandID {
+		case "sum", "gpu_demo", "batch", "inventory", scheduler.ProfileIDGoTest:
+		default:
+			return out, scheduler.Invalid()
+		}
+	}
+	if len(filter.Subject) > 64 {
+		return out, scheduler.Invalid()
+	}
+	if filter.Cursor < 0 || filter.Cursor > scheduler.MaxID {
+		return out, scheduler.Invalid()
+	}
+	if !caller.CanInspectAnyJob() && filter.Subject != "" && filter.Subject != caller.Subject {
+		return out, scheduler.Denied()
+	}
+
+	out = JobList{Jobs: []JobSummary{}}
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
-		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, owner, subject))
+		query := "SELECT " + jobFields + " FROM jobs WHERE owner=$1"
+		args := []any{caller.Owner}
+		idx := 2
+		if caller.CanInspectAnyJob() {
+			if filter.Subject == "" {
+				query += " AND subject=$" + strconv.Itoa(idx)
+				args = append(args, caller.Subject)
+				idx++
+			} else if filter.Subject != "all" {
+				query += " AND subject=$" + strconv.Itoa(idx)
+				args = append(args, filter.Subject)
+				idx++
+			}
+		} else {
+			query += " AND subject=$" + strconv.Itoa(idx)
+			args = append(args, caller.Subject)
+			idx++
+		}
+		if filter.State != "" {
+			query += " AND state=$" + strconv.Itoa(idx)
+			args = append(args, filter.State)
+			idx++
+		}
+		if filter.CommandID != "" {
+			query += " AND convert_from(spec, 'UTF8')::jsonb ->> 'command_id' = $" + strconv.Itoa(idx)
+			args = append(args, filter.CommandID)
+			idx++
+		}
+		if filter.Cursor > 0 {
+			query += " AND id < $" + strconv.Itoa(idx)
+			args = append(args, filter.Cursor)
+			idx++
+		}
+		query += " ORDER BY id DESC LIMIT $" + strconv.Itoa(idx)
+		args = append(args, limit+1)
+
+		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
-			return rowError(err)
+			return err
+		}
+		var jobs []Job
+		for rows.Next() {
+			j, err := scanJob(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			jobs = append(jobs, j)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		hasMore := len(jobs) > limit
+		if hasMore {
+			jobs = jobs[:limit]
+		}
+		for _, j := range jobs {
+			spec, _ := scheduler.ParseSpec(j.Spec)
+			sum := JobSummary{
+				JobID:                 ID("J", j.ID),
+				Subject:               j.Subject,
+				CommandID:             spec.Command,
+				State:                 j.State,
+				PausePending:          j.PauseRequested,
+				CancelPending:         j.CancelRequested && (j.State == "RUNNING" || j.State == "CHECKPOINTING"),
+				ExecutionAttemptsUsed: j.Used,
+				CreatedAt:             j.CreatedAt.UTC(),
+				UpdatedAt:             j.UpdatedAt.UTC(),
+			}
+			if j.ProjectAlias != nil {
+				sum.ProjectAlias = *j.ProjectAlias
+			}
+			if j.SessionID != nil {
+				sum.SessionID = ID("AS", *j.SessionID)
+			}
+			if j.TraceID != nil {
+				sum.TraceID = *j.TraceID
+			}
+			if j.PauseReason != nil {
+				sum.PauseReason = *j.PauseReason
+			}
+			if j.CompletedAt != nil {
+				t := j.CompletedAt.UTC()
+				sum.CompletedAt = &t
+			}
+			if j.CurrentCheckpoint != nil {
+				if cp, cerr := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint); cerr == nil {
+					sum.CurrentCheckpoint = cp.JSON()
+				}
+			}
+			if j.Latest != nil {
+				var attID, devID int64
+				var attState string
+				if qerr := tx.QueryRow(ctx, "SELECT id, device, state FROM attempts WHERE id=$1", *j.Latest).Scan(&attID, &devID, &attState); qerr == nil {
+					sum.LatestAttempt = &JobLatestAttemptSummary{
+						AttemptID: ID("A", attID),
+						WorkerID:  ID("W", devID),
+						State:     attState,
+					}
+				}
+			}
+			out.Jobs = append(out.Jobs, sum)
+		}
+		if hasMore && len(jobs) > 0 {
+			out.NextCursor = strconv.FormatInt(jobs[len(jobs)-1].ID, 10)
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) GetJobForCaller(ctx context.Context, caller identity.Caller, id int64) (out map[string]any, err error) {
+	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
+		var j Job
+		var qerr error
+		if caller.CanInspectAnyJob() {
+			j, qerr = scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2", id, caller.Owner))
+		} else {
+			j, qerr = scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, caller.Owner, caller.Subject))
+		}
+		if qerr != nil {
+			return rowError(qerr)
 		}
 		out = map[string]any{"job_id": ID("J", j.ID), "state": j.State, "spec": json.RawMessage(j.Spec), "execution_attempts_used": j.Used, "latest_attempt": nil}
 		if j.PauseReason != nil {
@@ -621,10 +825,35 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 }
 
 func (s *Store) PauseJob(ctx context.Context, owner, subject string, id int64, key string, canonicalReq []byte) (out map[string]any, err error) {
+	return s.PauseJobForCaller(ctx, identity.Caller{
+		Owner:   owner,
+		Subject: subject,
+		Type:    identity.CallerTypeStatic,
+		Scopes:  []string{"jobs:control"},
+	}, id, key, canonicalReq, "", "")
+}
+
+func lookupJobForMutation(ctx context.Context, tx pgx.Tx, caller identity.Caller, id int64) (Job, error) {
+	if caller.CanAdminJobs() {
+		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2", id, caller.Owner))
+		return j, rowError(err)
+	}
+	j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, caller.Owner, caller.Subject))
+	if errors.Is(err, pgx.ErrNoRows) && caller.CanInspectAnyJob() {
+		var exists bool
+		if eerr := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1 AND owner=$2)", id, caller.Owner).Scan(&exists); eerr == nil && exists {
+			return Job{}, scheduler.Denied()
+		}
+	}
+	return j, rowError(err)
+}
+
+func (s *Store) PauseJobForCaller(ctx context.Context, caller identity.Caller, id int64, key string, canonicalReq []byte, requestID, traceID string) (out map[string]any, err error) {
+	owner, subject := caller.Owner, caller.Subject
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
-		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, owner, subject))
+		j, err := lookupJobForMutation(ctx, tx, caller, id)
 		if err != nil {
-			return rowError(err)
+			return err
 		}
 		var savedReq, savedResp []byte
 		err = tx.QueryRow(ctx, "SELECT request_body,response_body FROM job_controls WHERE owner=$1 AND subject=$2 AND job=$3 AND operation='PAUSE' AND idempotency_key=$4", owner, subject, id, key).Scan(&savedReq, &savedResp)
@@ -690,17 +919,39 @@ func (s *Store) PauseJob(ctx context.Context, owner, subject string, id int64, k
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, "INSERT INTO job_controls(owner,subject,job,operation,idempotency_key,request_body,response_body) VALUES($1,$2,$3,'PAUSE',$4,$5,$6)", owner, subject, id, key, canonicalReq, respBytes)
-		return err
+		if _, err = tx.Exec(ctx, "INSERT INTO job_controls(owner,subject,job,operation,idempotency_key,request_body,response_body) VALUES($1,$2,$3,'PAUSE',$4,$5,$6)", owner, subject, id, key, canonicalReq, respBytes); err != nil {
+			return err
+		}
+		pa := ""
+		if j.ProjectAlias != nil {
+			pa = *j.ProjectAlias
+		}
+		recordAuditEvent(ctx, tx, now, AuditInput{
+			ActorType: "caller", Owner: owner, Subject: subject,
+			Action: "job.pause", ResourceID: ID("J", j.ID), Outcome: nextState,
+			ProjectAlias: pa, OperationID: key, RequestID: requestID, SessionID: j.SessionID, TraceID: traceID,
+			Metadata: map[string]any{"job_subject": j.Subject, "pause_pending": pending, "owner_admin": caller.CanAdminJobs() && j.Subject != subject},
+		})
+		return nil
 	})
 	return
 }
 
 func (s *Store) ResumeJob(ctx context.Context, owner, subject string, id int64, key string, canonicalReq []byte) (out map[string]any, err error) {
+	return s.ResumeJobForCaller(ctx, identity.Caller{
+		Owner:   owner,
+		Subject: subject,
+		Type:    identity.CallerTypeStatic,
+		Scopes:  []string{"jobs:control"},
+	}, id, key, canonicalReq, "", "")
+}
+
+func (s *Store) ResumeJobForCaller(ctx context.Context, caller identity.Caller, id int64, key string, canonicalReq []byte, requestID, traceID string) (out map[string]any, err error) {
+	owner, subject := caller.Owner, caller.Subject
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
-		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, owner, subject))
+		j, err := lookupJobForMutation(ctx, tx, caller, id)
 		if err != nil {
-			return rowError(err)
+			return err
 		}
 		var savedReq, savedResp []byte
 		err = tx.QueryRow(ctx, "SELECT request_body,response_body FROM job_controls WHERE owner=$1 AND subject=$2 AND job=$3 AND operation='RESUME' AND idempotency_key=$4", owner, subject, id, key).Scan(&savedReq, &savedResp)
@@ -751,20 +1002,42 @@ func (s *Store) ResumeJob(ctx context.Context, owner, subject string, id int64, 
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, "INSERT INTO job_controls(owner,subject,job,operation,idempotency_key,request_body,response_body) VALUES($1,$2,$3,'RESUME',$4,$5,$6)", owner, subject, id, key, canonicalReq, respBytes)
-		return err
+		if _, err = tx.Exec(ctx, "INSERT INTO job_controls(owner,subject,job,operation,idempotency_key,request_body,response_body) VALUES($1,$2,$3,'RESUME',$4,$5,$6)", owner, subject, id, key, canonicalReq, respBytes); err != nil {
+			return err
+		}
+		pa := ""
+		if j.ProjectAlias != nil {
+			pa = *j.ProjectAlias
+		}
+		recordAuditEvent(ctx, tx, now, AuditInput{
+			ActorType: "caller", Owner: owner, Subject: subject,
+			Action: "job.resume", ResourceID: ID("J", j.ID), Outcome: "QUEUED",
+			ProjectAlias: pa, OperationID: key, RequestID: requestID, SessionID: j.SessionID, TraceID: traceID,
+			Metadata: map[string]any{"job_subject": j.Subject, "owner_admin": caller.CanAdminJobs() && j.Subject != subject},
+		})
+		return nil
 	})
 	return
 }
 
 func (s *Store) CancelJob(ctx context.Context, owner, subject string, id int64, key string, reason string, canonicalReq []byte, requestID string) (out map[string]any, err error) {
+	return s.CancelJobForCaller(ctx, identity.Caller{
+		Owner:   owner,
+		Subject: subject,
+		Type:    identity.CallerTypeStatic,
+		Scopes:  []string{"jobs:control"},
+	}, id, key, reason, canonicalReq, requestID, "")
+}
+
+func (s *Store) CancelJobForCaller(ctx context.Context, caller identity.Caller, id int64, key string, reason string, canonicalReq []byte, requestID, traceID string) (out map[string]any, err error) {
+	owner, subject := caller.Owner, caller.Subject
 	if reason != "" && !scheduler.ValidDetail(reason) {
 		return nil, scheduler.Invalid()
 	}
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
-		j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM jobs WHERE id=$1 AND owner=$2 AND subject=$3", id, owner, subject))
+		j, err := lookupJobForMutation(ctx, tx, caller, id)
 		if err != nil {
-			return rowError(err)
+			return err
 		}
 		var savedReq, savedResp []byte
 		err = tx.QueryRow(ctx, "SELECT request_body,response_body FROM job_controls WHERE owner=$1 AND subject=$2 AND job=$3 AND operation='CANCEL' AND idempotency_key=$4", owner, subject, id, key).Scan(&savedReq, &savedResp)
@@ -874,7 +1147,8 @@ func (s *Store) CancelJob(ctx context.Context, owner, subject string, id int64, 
 			ActorType: "caller", Owner: owner, Subject: subject,
 			Action: "job.cancel", ResourceID: ID("J", j.ID), Outcome: disposition,
 			Detail: reason, ProjectAlias: pa, OperationID: key, RequestID: requestID,
-			Metadata: map[string]any{"state": nextState, "cancellation_outcome": outcome},
+			SessionID: j.SessionID, TraceID: traceID,
+			Metadata: map[string]any{"state": nextState, "cancellation_outcome": outcome, "job_subject": j.Subject, "owner_admin": caller.CanAdminJobs() && j.Subject != subject},
 		})
 		return nil
 	})

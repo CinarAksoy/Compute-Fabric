@@ -871,6 +871,72 @@ type JobDetail struct {
 	LatestAttempt         *AttemptDetail    `json:"latest_attempt"`
 }
 
+type JobLatestAttemptSummary struct {
+	AttemptID string `json:"attempt_id"`
+	WorkerID  string `json:"worker_id"`
+	State     string `json:"state"`
+}
+
+type JobSummary struct {
+	JobID                 string                   `json:"job_id"`
+	Subject               string                   `json:"subject"`
+	CommandID             string                   `json:"command_id"`
+	State                 string                   `json:"state"`
+	ProjectAlias          string                   `json:"project_alias,omitempty"`
+	SessionID             string                   `json:"session_id,omitempty"`
+	TraceID               string                   `json:"trace_id,omitempty"`
+	PauseReason           string                   `json:"pause_reason,omitempty"`
+	PausePending          bool                     `json:"pause_pending,omitempty"`
+	CancelPending         bool                     `json:"cancel_pending,omitempty"`
+	ExecutionAttemptsUsed int                      `json:"execution_attempts_used"`
+	CurrentCheckpoint     *CheckpointInfo          `json:"current_checkpoint,omitempty"`
+	LatestAttempt         *JobLatestAttemptSummary `json:"latest_attempt"`
+	CreatedAt             time.Time                `json:"created_at"`
+	UpdatedAt             time.Time                `json:"updated_at"`
+	CompletedAt           *time.Time               `json:"completed_at,omitempty"`
+}
+
+type JobList struct {
+	Jobs       []JobSummary `json:"jobs"`
+	NextCursor string       `json:"next_cursor,omitempty"`
+}
+
+type ListJobsOptions struct {
+	State     string
+	CommandID string
+	Subject   string
+	Limit     int
+	Cursor    string
+}
+
+func (c *AgentClient) ListJobs(ctx context.Context, opts ListJobsOptions) (*JobList, error) {
+	params := url.Values{}
+	if opts.State != "" {
+		params.Set("state", opts.State)
+	}
+	if opts.CommandID != "" {
+		params.Set("command_id", opts.CommandID)
+	}
+	if opts.Subject != "" {
+		params.Set("subject", opts.Subject)
+	}
+	if opts.Limit > 0 {
+		params.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.Cursor != "" {
+		params.Set("cursor", opts.Cursor)
+	}
+	path := "/v1/jobs"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out JobList
+	if err := c.doJSON(ctx, "GET", path, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (c *AgentClient) GetJob(ctx context.Context, jobID string) (*JobDetail, error) {
 	var out JobDetail
 	if err := c.doJSON(ctx, "GET", "/v1/jobs/"+jobID, "", nil, &out); err != nil {
@@ -1658,6 +1724,12 @@ type MonitoringSummary struct {
 		CheckpointP50 int64 `json:"checkpoint_p50"`
 		CheckpointP95 int64 `json:"checkpoint_p95"`
 	} `json:"latencies_ms"`
+	ComputeMS *struct {
+		TotalRuntimeMS int64 `json:"total_runtime_ms"`
+		CPURuntimeMS   int64 `json:"cpu_runtime_ms"`
+		GPURuntimeMS   int64 `json:"gpu_runtime_ms"`
+		WindowMS       int64 `json:"window_ms"`
+	} `json:"compute_ms,omitempty"`
 	Usage UsageSummary `json:"usage"`
 }
 

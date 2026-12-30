@@ -112,7 +112,7 @@ func ParseCallers(data []byte) (Callers, error) {
 		}
 		for _, scope := range c.Scopes {
 			switch scope {
-			case "jobs:submit", "jobs:read", "jobs:control", "devices:read",
+			case "jobs:submit", "jobs:read", "jobs:control", "jobs:admin", "devices:read",
 				"workspaces:write", "workspaces:read", "artifacts:read", "profiles:run",
 				"approvals:request", "approvals:decide", "audit:read",
 				"sessions:write", "sessions:read", "sessions:admin", "monitoring:read",
@@ -120,8 +120,8 @@ func ParseCallers(data []byte) (Callers, error) {
 			default:
 				return nil, errors.New("invalid caller scope")
 			}
-			if c.Type == CallerTypeDelegated && (scope == "approvals:decide" || scope == "audit:read" || scope == "sessions:admin" || scope == "monitoring:read" || scope == "services:manage") {
-				return nil, errors.New("delegated caller cannot hold owner decision, session admin, monitoring, service manage, or audit scopes")
+			if c.Type == CallerTypeDelegated && (scope == "jobs:admin" || scope == "approvals:decide" || scope == "audit:read" || scope == "sessions:admin" || scope == "monitoring:read" || scope == "services:manage") {
+				return nil, errors.New("delegated caller cannot hold owner admin, decision, monitoring, service manage, or audit scopes")
 			}
 		}
 	}
@@ -223,6 +223,19 @@ func (c Caller) CanDecideApprovals() bool {
 
 func (c Caller) CanReadAudit() bool {
 	return !c.IsDelegated() && c.Has("audit:read")
+}
+
+// CanInspectAnyJob allows read-only listing and lookup of every subject's jobs
+// under the caller's owner namespace.
+func (c Caller) CanInspectAnyJob() bool {
+	return !c.IsDelegated() && (c.Has("jobs:admin") || c.Has("monitoring:read") || c.Has("audit:read"))
+}
+
+// CanAdminJobs allows owner-wide artifact reads and emergency pause/resume/cancel
+// on jobs submitted by the owner's delegated agents. Read-only audit:read and
+// monitoring:read tokens are deliberately insufficient.
+func (c Caller) CanAdminJobs() bool {
+	return !c.IsDelegated() && c.Has("jobs:admin")
 }
 
 // CanInspectAnySession allows read-only listing and inspection of every
