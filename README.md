@@ -2,7 +2,7 @@
 
 Compute Fabric is a proposed self-hosted platform for running jobs across personal computers and cloud servers. A developer could submit a batch job from a laptop, run it on an idle GPU at home, and have the worker give the GPU back when someone starts using the PC. A checkpoint-aware job could then resume from saved progress.
 
-**Project status:** The v1 CPU workflow connects the PostgreSQL-backed Controller, CLI, and Windows/amd64 Worker. A locally enrolled Worker can claim and execute the preinstalled `sum` program, supervise its process tree, and return results that survive Controller restart. See the [Step 3 verification record](docs/plans/controller-step-3.md) for local acceptance and pending platform and two-machine checks. The working name and open-source license are still under consideration.
+**Project status (Phase 4 complete, 2026-12-30):** Compute Fabric has completed Phases 1–4 across PostgreSQL schema `8` (`OpenAPI v1.7.0`, gRPC `WorkerService` with 15 RPCs). The live Oracle ARM64 Controller (`:step13`, commit `1deca31`) supports enrolled mTLS Workers, owner-idle preemption, opt-in GPU placement, cooperative checkpoint/resume, immutable workspace snapshots/artifacts, hardened offline `go-test` containers, delegated MCP access (12 bounded tools including read-only `fabric_discover_services`), durable agent sessions, correlated monitoring, and owner-approved private services with loopback-only binding, health probes, bounded restarts, capacity isolation, and emergency stop. See [roadmap.md](docs/roadmap.md) and the [Step 13 verification record](docs/plans/controller-step-13.md) for verified details and Phase 5 (Dashboard, Desktop Tray, and Installer) handoff. The working name and open-source license are still under consideration.
 
 ## Go development
 
@@ -29,7 +29,7 @@ One root `go.mod` gives the executables a shared dependency list. Each directory
 
 | Directory | What belongs here |
 | --- | --- |
-| `cmd/{fabric,fabric-mcp,controller,worker,watchdog,sum,gpu_demo,batch,inventory}/` | CLI, local stdio MCP server, Controller, Worker, container PID-1 watchdog, standalone CPU demo, opt-in NVIDIA CUDA demo, cooperative checkpoint batch executable, and allowlisted snapshot inventory executable. |
+| `cmd/{fabric,fabric-mcp,controller,worker,watchdog,sum,gpu_demo,batch,inventory,service_demo}/` | CLI, local stdio MCP server, Controller, Worker, container PID-1 watchdog, standalone CPU demo, opt-in NVIDIA CUDA demo, cooperative checkpoint batch executable, allowlisted snapshot inventory executable, and reference private HTTP health/echo service (`service-demo`). |
 | `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, gotest, checkpoint, workspace, artifact, client, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
 | `proto/` and `api/` | Versioned Worker protocol definitions and HTTP API contracts, respectively. |
 | `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and implemented local stdio MCP server handlers, strict schemas, and durable operation journal. |

@@ -1,6 +1,6 @@
 # Client Interfaces (CLI, HTTP API, and MCP)
 
-The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.6.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), and [Agent Client & MCP Guide](agent-client.md).
+The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.7.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), [ADR-010](adr/0010-private-service-registry-and-health.md), and [Agent Client & MCP Guide](agent-client.md).
 
 ## CLI (`cmd/fabric`)
 
@@ -22,12 +22,18 @@ fabric approvals revoke P1 [--note "revoked"] [--key <key>]
 fabric sessions list [--subject <sub|all>] [--state ACTIVE] [--limit N]
 fabric sessions inspect AS1
 fabric sessions close AS1 [--reason "completed"]
+fabric services list [--state HEALTHY]
+fabric services deploy --name demo-api --profile service-demo [--device W1] [--cpu 1] [--memory 64] [--restart always] [--key <key>]
+fabric services inspect SV1
+fabric services stop SV1 [--key <key>]
+fabric services start SV1 [--key <key>]
+fabric services events SV1 [--limit 20]
 fabric monitor [--window 24h] [--subject <sub|all>]
 fabric monitor job J1
 fabric audit [--limit 25] [--action approval.approve] [--subject codex-agent]
 ```
 
-Owner approval review/decision (`fabric approvals ...`), session administration (`fabric sessions ...`), operational monitoring (`fabric monitor ...`), and audit inspection (`fabric audit`) run under owner-authenticated human credentials outside the coding agent's MCP toolset.
+Owner approval review/decision (`fabric approvals ...`), session administration (`fabric sessions ...`), private service management (`fabric services deploy|stop|start ...`), operational monitoring (`fabric monitor ...`), and audit inspection (`fabric audit`) run under owner-authenticated human credentials outside the coding agent's MCP toolset.
 
 ## Local MCP Server (`cmd/fabric-mcp`)
 
@@ -46,6 +52,7 @@ The local MCP server runs over standard input/output (`stdio`) configured by an 
 | `fabric_get_approval` | `GET /v1/approvals/{id}` (`GetApproval`) | `approvals:request` (caller-scoped) |
 | `fabric_session` | `POST/GET/PATCH /v1/agent-sessions*`, `.../close`, `.../usage` | `sessions:write` / `sessions:read` |
 | `fabric_submit_job` | `POST /v1/jobs` (`SubmitBatch`, `SubmitGPUDemo`, optional `X-Fabric-Session-Id`) | `jobs:submit` + `profiles:run` |
+| `fabric_discover_services` | `GET /v1/services` (`ListServices`, read-only allowlist) | `services:read` + `delegation.allowed_services` |
 
 MCP excludes shell execution, arbitrary file reads, profile editing, and human approval decisions. All workload output is bounded and tagged as untrusted data.
 
