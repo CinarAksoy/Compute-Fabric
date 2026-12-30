@@ -97,18 +97,18 @@
 - **Source revisions & toolchain:**
   - Step 13 implementation commit: `6c4746da6990ddba956997e4ebb1c58db42f0f75`
   - Dedicated service-only Worker placement fix commit: `1deca31318e9f6ba60f7bba4f71a3f13a6ce352f`
+  - Step 13 review-fix & hardening commit: `9bcd614bf17a2f1ad908a28085e876636430e813` (C1–C2 owner-stop & revocation teardown, M1–M8 non-blocking stop watcher, `dispatched_at`, dedicated ICC-disabled service bridge, fail-closed auth, delegated diagnostic redaction, `LOST -> STOPPED` resolution, and bidirectional capacity checks)
   - Toolchain: `go version go1.27.5 windows/amd64`, `libprotoc 31.1`, `protoc-gen-go` / `protoc-gen-go-grpc`, Python `tests/contracts/validate_step1.py`.
-- **Release checksums (SHA-256):**
-  - `controller` (`linux/arm64`, `1deca31`): `65615f1ec8d6ae0e2329c35d0a46674b0e95b03924f7cc3180a88e77252a50cc` (`compute-fabric-step4-controller:step13` / `:local` `sha256:c2abc5cc906882ca3c3cf0326ce6ebc15b51b10b50ef91d8c4460c16b4526e0a`)
-  - `worker` (`linux/arm64`, `6c4746d`): `dcf6f4c393fd9b927b715fd7a08994de32478b5aac71d17027958be32218caaa`
-  - `fabric` (`linux/arm64`, `6c4746d`): `cd0825ceefd95b8929d4901822144b7633c09df5c626cc1d1e4e38f83dd6bf62`
-  - `fabric-mcp` (`linux/arm64`, `6c4746d`): `d088d3c57d73f2300583f7b768e56603fa1cab8c8d06a2ed65a6d43d8d8ba74c`
-  - `service_demo` (`linux/arm64`, `6c4746d`): `b2b27420d6ba3e5d56b6ee7aeab644f48a69fb49609d3680a60d074aa1707c9d`
-  - `sum` (`linux/arm64`, `6c4746d`): `9f941d564caf5925728b4e007e4f945c29b493c9607155a56c97a57ce0eceb09`
+- **Release checksums (SHA-256, built from `9bcd614`):**
+  - `controller` (`linux/arm64`): `07f40365006c88b369a963f122227a03f6fa11403948727120c2964d4f45da55` (`compute-fabric-step4-controller:step13` / `:local` `sha256:73ed60356013deed45b12cead3435311d5be51420373ad4304f6e3a870aa2766`)
+  - `worker` (`linux/arm64`): `06ab24337895538fbee523f2708d02602eb8625fea9c902c3d51f56169c19b28`
+  - `fabric` (`linux/arm64`): `2b7c6fef0051611f3a2346962e139d4a2eb0418c2ec559f5790419eeded22571`
+  - `fabric-mcp` (`linux/arm64`): `4924e64d2d4a0b50393c55ce11e358c13fa9de91f6196a2d80fa69cca210e52d`
+  - `service_demo` (`linux/arm64`): `d307fc451329ebb6018f4d3347462186860171d950325e7e17e216e7fd878dbb` (`compute-fabric-service-demo:step13` `sha256:4b7d78a88cfd03a78a85eafc00e2b7979b83f6b1bfe72f5ad6e1f68d5f6f98f3`)
 - **Automated & local verification (Windows 10/11 amd64, local disposable PostgreSQL 17.5):**
-  - `gofmt -l .` (clean), `go build ./...`, `go vet ./...`, and `tests/contracts/validate_step1.py` (`OpenAPI 3.1 valid; 134 HTTP examples valid`, `57 textproto examples parsed; all 15 RPCs covered`, `268 local Markdown links valid`).
-  - Unit, MCP, and fault tests passed (`internal/...`, `cmd/...`, `integrations/mcp/...`, `tests/faults/...`), including `TestServiceProfileValidationAndRevision`, `TestRestartBackoff`, `TestServiceSupervisorLifecycleRestartAndCrashLoop`, `TestServiceSupervisorEmergencyStopDuringPartitionAndOrphanReconcile`, `TestServiceSupervisorIdleOnlyRefusesAlwaysOn`, and `TestDiscoverServicesToolReadOnlyAndRedacted`.
-  - Disposable PostgreSQL 17 integration suite passed across all Step 1–13 tests including `TestStep13SchemaUpgradeFrom1To8`, `TestStep13ServiceRegistryCapacityPolicyAndMCPBoundary`, `TestStep12SchemaUpgradeFrom1To7`, and prior-step upgrades from schemas `2`, `3`, `4`, and `5` to `8`. (Temporary data directories stopped and removed; existing service on port `5432` untouched.)
+  - `gofmt -l .` (clean), `go build ./...`, `go vet ./...`, and `tests/contracts/validate_step1.py` (`OpenAPI 3.1 valid; 134 HTTP examples valid`, `57 textproto examples parsed; all 15 RPCs covered`, `271 local Markdown links valid`).
+  - Unit, MCP, and fault tests passed (`internal/...`, `cmd/...`, `integrations/mcp/...`, `tests/faults/...`), including `service_test.go`, `service_fixes_test.go`, and `TestDiscoverServicesToolReadOnlyAndRedacted`.
+  - Full disposable PostgreSQL 17 integration suite passed across all Step 1–13 tests (`internal/store` `2.27 s`, `tests/integration` `85.13 s`), including `TestStep13SchemaUpgradeFrom1To8` (`schema_1_to_8` + `schema_7_to_8`), `TestStep13ServiceRegistryCapacityPolicyAndMCPBoundary`, `TestStep13ReviewFixesStoreAndHTTPBoundaries`, and prior-step upgrades. (Temporary cluster on port `55434` stopped and removed; existing service on port `5432` untouched.)
   - *Note on runtime coverage:* Local Windows Docker Desktop daemon was not started during this run; real hardened Docker container execution was verified on **Oracle ARM64 (`Ubuntu 22.04.5 LTS`, `linux/arm64`, Docker Engine)** rather than Docker WSL2. The `worker` job-runner remains Windows-only (`runner_other.go` reports `0` CPU/RAM on Linux), so concurrent `go-test` + service execution on the same Docker host remains a candidate verification item when Docker Desktop is active.
 - **Oracle ARM64 live upgrade & verification (`instance-20261206-1510`, Ubuntu 22.04.5 LTS ARM64):**
   - Paired pre-upgrade backups (`pre-step13.dump`, `artifacts-pre-step13.tar.gz`) rehearsed in isolated databases: `fabric_step13_precheck` (`7 -> 8`, `verify-storage` `50`/`8`/`12`, `31` jobs `IDENTICAL`) and `fabric_step13_rollback` (`:step12` schema `7`, `verify-storage` `50`/`8`/`12`, `31` jobs `IDENTICAL`).
