@@ -131,16 +131,20 @@
   - `fabric-dashboard.exe --listen 127.0.0.1:18081` verified live against Oracle `step12-owner` over loopback SSH tunnel (`127.0.0.1:18443`): all 7 capabilities `ok`, `J31 SUCCEEDED 3600/10000`, `AS1 CLOSED`, `compute_ms={total_runtime_ms:17171,cpu_runtime_ms:17171,gpu_runtime_ms:0,window_ms:2592000000}`, zero secret leaks, and temporary caller revoked cleanly (`HTTP 401` hot-reload verified).
 - **Open note:** Interactive Chrome DevTools visual walkthrough could not connect because Chrome remote debugging (`DevToolsActivePort`) was not enabled on this host; component rendering, untrusted XSS escaping, CSRF headers, `:step13` fallback, and energy calculations are covered by Vitest/Testing Library and live HTTP/cookie/CSRF/CSP/MCP/checkpoint automation.
 
-### Review-fix verification (2026-12-30, working tree after `7f2281b`)
+### Review-fix verification & final Oracle redeploy (2026-12-30, commit `816c82dfd1f4f95853f920252d748be68d93bff7`)
 
 - **Scope:** Fixes for the Step 14 review: one-time launch-token session for the BFF (M1), `output_withheld` for read-only inspectors (M2), verification-record corrections (M3, including the `fabric.exe` checksum above, which had two stray hex digits), live token-file reload with rotated-token redaction, `--open` environment scrubbing, the owner admin-pause hold, bootstrap-once and `10 s` visibility-aware polling with forbidden-part skipping, SHA-256-verified downloads with `4`-way concurrency, safe `test-report.json` parsing with an error boundary, `guidance` redaction, strict `127.0.0.1`/`[::1]` listen parsing, and `X-Fabric-Trace-Id` on artifact range reads. Schema stays `8`; no migration.
 - **Environment:** Windows 11 Pro `10.0.26300` (`amd64`), `go1.27.5 windows/amd64`, `node v24.13.0`, `npm 11.6.2`, disposable PostgreSQL `17.5` (`x86_64-windows`) on `127.0.0.1:55435`, stopped and deleted afterward.
+- **Final release checksums (`%LOCALAPPDATA%\ComputeFabric\step14`, built from `816c82d` with `-trimpath -buildvcs=true`):**
+  - `controller` (`linux/arm64`): `00f656c7d4882c5ade78002a8857cf2c632b10352e610bc2a3da5fb0b4cf2a4b` (`compute-fabric-step4-controller:step14` / `:local` `sha256:9a5e0a43481ebdb862327c7959bf40bc01a2bd38e461d69195fd4908969b8671`)
+  - `fabric-dashboard.exe` (`windows/amd64`): `b62289ee59faa57938d741df54dc73817beec99ec0951666df06fe185986f70d`
+  - `fabric.exe` (`windows/amd64`): `666955d9c2dec28f7e1edf6f5865cf48758ca83f111437e420a56cd22f5fb848`
 - **Results:**
   - `apps/dashboard`: `npm run typecheck` passed, `npm run test` `17/17`, `npm run build` (`index-CN9z-nrd.js` 295.34 kB / 86.82 kB gzip, `index-Dor7zlnu.css` 11.02 kB / 2.96 kB gzip). The embedded `internal/dashboard/dist/` is byte-identical (SHA-256, all 3 files) to a second fresh `vite build` into a temporary directory.
   - `gofmt -l .` clean; `go build ./...` and `go vet ./...` passed.
   - `validate_step1.py`: OpenAPI `3.1` valid, `135` HTTP examples, `57` textproto examples / `15` RPCs, `336` local Markdown links.
   - `go test -count=1 ./cmd/... ./internal/... ./integrations/mcp/... ./tests/faults/...` passed.
   - PostgreSQL `go test -count=1 ./internal/store/... ./tests/integration/...`: `internal/store` `4/4`, `tests/integration` `59/59` top-level tests (`87.0 s`; the 58 pre-existing tests plus the new `TestStep14OwnerAdminPauseRequiresAdminResume`, with `TestStep14JobListAdminScopeAndComputeMS` extended) and `2/2` subtests (`TestStep13SchemaUpgradeFrom1To8`), counted from `--- PASS` lines in `go test -v`; `0` failed, `0` skipped. Disabling either the output-withholding rule or the admin-pause hold makes the corresponding test fail.
-- **Not done in this pass:** no browser session, no new release binaries or checksums, and no Oracle redeploy. The checksums and Oracle evidence above describe `48b9399`.
+  - **Oracle redeploy (`816c82d`):** Activated `compute-fabric-step4-controller:step14` / `:local` (`sha256:9a5e0a43…b8671`) on schema `8` (`verify-storage`: `{"blobs_verified":50,"snapshots_verified":8,"artifacts_verified":12}`, `0` live attempts, `project-infinity Up 4 days (healthy)`). Interactive browser click-through remains open.
 
 **Completion.** Owners have a secure, loopback-only web control plane for devices, jobs, agent approvals, private services, and monitoring. [Step 15](controller-step-15.md) adds the lightweight native desktop tray and offline local owner controls directly on the Worker machine.
