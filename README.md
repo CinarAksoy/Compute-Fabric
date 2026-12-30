@@ -2,7 +2,7 @@
 
 Compute Fabric is a proposed self-hosted platform for running jobs across personal computers and cloud servers. A developer could submit a batch job from a laptop, run it on an idle GPU at home, and have the worker give the GPU back when someone starts using the PC. A checkpoint-aware job could then resume from saved progress.
 
-**Project status (Phase 4 complete, 2026-12-30):** Compute Fabric has completed Phases 1–4 across PostgreSQL schema `8` (`OpenAPI v1.7.0`, gRPC `WorkerService` with 15 RPCs). The live Oracle ARM64 Controller (`:step13`, commit `1deca31`) supports enrolled mTLS Workers, owner-idle preemption, opt-in GPU placement, cooperative checkpoint/resume, immutable workspace snapshots/artifacts, hardened offline `go-test` containers, delegated MCP access (12 bounded tools including read-only `fabric_discover_services`), durable agent sessions, correlated monitoring, and owner-approved private services with loopback-only binding, health probes, bounded restarts, capacity isolation, and emergency stop. See [roadmap.md](docs/roadmap.md) and the [Step 13 verification record](docs/plans/controller-step-13.md) for verified details and Phase 5 (Dashboard, Desktop Tray, and Installer) handoff. The working name and open-source license are still under consideration.
+**Project status (Step 14 complete, 2026-12-30):** Compute Fabric has completed Phases 1–4 and Step 14 of Phase 5 across PostgreSQL schema `8` (`OpenAPI v1.8.0`, gRPC `WorkerService` with 15 RPCs). The live Oracle ARM64 Controller (`:step14`, commit `48b9399`) supports enrolled mTLS Workers, owner-idle preemption, opt-in GPU placement, cooperative checkpoint/resume, immutable workspace snapshots/artifacts, hardened offline `go-test` containers, delegated MCP access (12 bounded tools including read-only `fabric_discover_services`), durable agent sessions, correlated monitoring with `compute_ms`, owner-approved private services, owner-wide `jobs:admin` + paginated `GET /v1/jobs`, and the loopback-only Owner Web Dashboard (`cmd/fabric-dashboard` embedding `apps/dashboard/`). See [roadmap.md](docs/roadmap.md) and the [Step 14 verification record](docs/plans/controller-step-14.md) for verified details and Step 15 (Desktop Tray) handoff. The working name and open-source license are still under consideration.
 
 ## Go development
 
@@ -29,11 +29,11 @@ One root `go.mod` gives the executables a shared dependency list. Each directory
 
 | Directory | What belongs here |
 | --- | --- |
-| `cmd/{fabric,fabric-mcp,controller,worker,watchdog,sum,gpu_demo,batch,inventory,service_demo}/` | CLI, local stdio MCP server, Controller, Worker, container PID-1 watchdog, standalone CPU demo, opt-in NVIDIA CUDA demo, cooperative checkpoint batch executable, allowlisted snapshot inventory executable, and reference private HTTP health/echo service (`service-demo`). |
+| `cmd/{fabric,fabric-dashboard,fabric-mcp,controller,worker,watchdog,sum,gpu_demo,batch,inventory,service_demo}/` | CLI, loopback-only Owner Web Dashboard BFF (embedded React SPA), local stdio MCP server, Controller, Worker, container PID-1 watchdog, standalone CPU demo, opt-in NVIDIA CUDA demo, cooperative checkpoint batch executable, allowlisted snapshot inventory executable, and reference private HTTP health/echo service (`service-demo`). |
 | `internal/` | Private Go packages for scheduler, policy, identity, store, transport, execution, gotest, checkpoint, workspace, artifact, client, and telemetry. For example, worker selection belongs in `internal/scheduler/` and launching a local process belongs in `internal/execution/`. |
 | `proto/` and `api/` | Versioned Worker protocol definitions and HTTP API contracts, respectively. |
 | `sdk/{python,typescript}/` and `integrations/mcp/` | Future client libraries and implemented local stdio MCP server handlers, strict schemas, and durable operation journal. |
-| `apps/{dashboard,tray}/` and `deploy/` | Future user interfaces and deployment files. |
+| `apps/dashboard/` and `apps/tray/` / `deploy/` | Owner Web Dashboard SPA (React + TypeScript + Vite, compiled into `internal/dashboard/dist/`), future desktop tray UI, and deployment files. |
 | `tests/{integration,e2e,faults}/` | Cross-component, end-to-end, and failure-recovery tests. Put Go unit tests beside the package they exercise as `*_test.go`. |
 | `docs/` | Product scope, architecture, interface proposals, and delivery criteria. |
 

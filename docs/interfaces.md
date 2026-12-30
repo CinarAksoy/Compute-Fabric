@@ -1,11 +1,12 @@
 # Client Interfaces (CLI, HTTP API, and MCP)
 
-The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.7.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), [ADR-010](adr/0010-private-service-registry-and-health.md), and [Agent Client & MCP Guide](agent-client.md).
+The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.8.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), [ADR-010](adr/0010-private-service-registry-and-health.md), [ADR-011](adr/0011-owner-web-dashboard-and-bff.md), and [Agent Client & MCP Guide](agent-client.md).
 
 ## CLI (`cmd/fabric`)
 
 ```sh
 fabric devices
+fabric jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C]
 fabric run sum 1 100
 fabric run gpu_demo 1000000 10
 fabric run batch 10000
@@ -31,9 +32,21 @@ fabric services events SV1 [--limit 20]
 fabric monitor [--window 24h] [--subject <sub|all>]
 fabric monitor job J1
 fabric audit [--limit 25] [--action approval.approve] [--subject codex-agent]
+fabric dashboard
 ```
 
-Owner approval review/decision (`fabric approvals ...`), session administration (`fabric sessions ...`), private service management (`fabric services deploy|stop|start ...`), operational monitoring (`fabric monitor ...`), and audit inspection (`fabric audit`) run under owner-authenticated human credentials outside the coding agent's MCP toolset.
+Owner approval review/decision (`fabric approvals ...`), owner-wide job inspection/intervention (`jobs:admin`), session administration (`fabric sessions ...`), private service management (`fabric services deploy|stop|start ...`), operational monitoring (`fabric monitor ...`), and audit inspection (`fabric audit`) run under owner-authenticated human credentials outside the coding agent's MCP toolset.
+
+## Owner Web Dashboard & Loopback BFF (`cmd/fabric-dashboard`)
+
+```sh
+fabric-dashboard --listen 127.0.0.1:18080 --open
+```
+
+- Single self-contained Go binary embedding the React + TypeScript + Vite SPA (`apps/dashboard/` -> `internal/dashboard/dist/`) via `//go:embed` (zero runtime Node.js dependency).
+- Binds strictly to numeric loopback (`127.0.0.1` or `[::1]`) and holds `FABRIC_CONTROLLER_URL`, `FABRIC_TRUSTED_CA`, and `FABRIC_CALLER_TOKEN_FILE` (or `FABRIC_CALLER_TOKEN`) strictly server-side.
+- Enforces anti-DNS-rebinding `Host` checks, `Origin` / `Sec-Fetch-Site: same-origin` checks, `HttpOnly; SameSite=Strict` session cookie + `X-Fabric-CSRF` header on mutations, strict CSP (`default-src 'self'`), bounded `<= 64 KiB` untrusted artifact previews, and `Content-Disposition: attachment` downloads.
+- Covers Overview, Devices, Jobs (with checkpoint progress, escaped `test-report.json` / `diagnostic.txt` viewer, Pause/Resume/Cancel), Agents & Approvals (one-click Approve/Deny/Revoke, Sessions, Audit Log), Private Services (Deploy/Stop/Start, Events, SSH tunnel copy hint), and Monitoring & Analytics (`compute_ms` and explicitly labeled energy estimates).
 
 ## Local MCP Server (`cmd/fabric-mcp`)
 

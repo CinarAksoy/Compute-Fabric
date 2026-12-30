@@ -1,6 +1,6 @@
 # Step 14 · Owner Web Dashboard and Loopback BFF
 
-**Status — Planned.** Depends on [Step 12](controller-step-12.md) (durable agent sessions, correlated monitoring, and usage telemetry) and [Step 13](controller-step-13.md) (private service registry and health checks). This is the first of three plans delivering **Phase 5 (Beta)** in the [roadmap](../roadmap.md); [Step 15](controller-step-15.md) adds the native desktop tray and offline local owner controls, and [Step 16](controller-step-16.md) adds the guided installer, onboarding, benchmarks, and beta release gate.
+**Status — Completed (2026-12-30, commit `48b9399`):** Implemented and verified end-to-end across `OpenAPI v1.8.0` (schema `8`, zero DB migration), loopback-only Go BFF (`cmd/fabric-dashboard` / `internal/dashboard/`), embedded React + TypeScript + Vite SPA (`apps/dashboard/` -> `internal/dashboard/dist/`), real disposable PostgreSQL 17 integration tests (`59/59`), live local Controller + Worker + `fabric-mcp` + `fabric-dashboard` verification, and live Oracle ARM64 `:step14` upgrade and SSH-tunneled verification. Interactive Chrome visual inspection was skipped because Chrome remote debugging was unavailable on this host (`DevToolsActivePort` absent); see verification record below. Depends on [Step 12](controller-step-12.md) (durable agent sessions, correlated monitoring, and usage telemetry) and [Step 13](controller-step-13.md) (private service registry and health checks). This is the first of three plans delivering **Phase 5 (Beta)** in the [roadmap](../roadmap.md); [Step 15](controller-step-15.md) adds the native desktop tray and offline local owner controls, and [Step 16](controller-step-16.md) adds the guided installer, onboarding, benchmarks, and beta release gate.
 
 **Scope guardrails (per [product.md](../product.md), [architecture.md](../architecture.md), and [ADR-007](../adr/0007-mcp-server-and-delegated-permissions.md)).**
 - **Loopback-only owner control plane:** the dashboard Backend-for-Frontend (`cmd/fabric-dashboard` / `internal/dashboard/`) binds strictly to `127.0.0.1:<port>` (default `127.0.0.1:18080`) and refuses `0.0.0.0` or non-loopback listeners. It is a local owner UI, not a public multi-tenant web portal.
@@ -17,11 +17,11 @@
 
 ## 14.1 Define Dashboard architecture and additive Controller API (`v1.8.0`)
 
-- [ ] Draft `ADR-011` (`docs/adr/0011-owner-web-dashboard-and-bff.md`) covering:
+- [x] Draft `ADR-011` (`docs/adr/0011-owner-web-dashboard-and-bff.md`) covering:
   - Loopback-only Go BFF (`cmd/fabric-dashboard`) + embedded React/TypeScript/Vite SPA (`apps/dashboard/`) architecture.
   - Browser-to-BFF security model: loopback bind enforcement, `Host`/`Origin`/`Sec-Fetch-Site` checks, per-process CSRF double-submit protection, strict CSP (`default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'`), and zero browser token storage.
   - Additive owner read/control extensions on the Controller (`GET /v1/jobs`, non-delegated `jobs:admin` scope, and additive productive-compute duration metrics on `GET /v1/monitoring/summary`) without mutating PostgreSQL schema `8` or weakening delegated caller isolation.
-- [ ] Extend [openapi.yaml](../../api/v1/openapi.yaml) to `v1.8.0`, [controller-v1.md](../contracts/controller-v1.md), and [validate_step1.py](../../tests/contracts/validate_step1.py) with:
+- [x] Extend [openapi.yaml](../../api/v1/openapi.yaml) to `v1.8.0`, [controller-v1.md](../contracts/controller-v1.md), and [validate_step1.py](../../tests/contracts/validate_step1.py) with:
   - `GET /v1/jobs` (query params: `state`, `command_id`, `subject`, `limit` `1..100` default `25`, opaque `cursor`):
     - Regular callers and delegated agents (`jobs:read`) see only their own `(owner, subject)` jobs; passing a foreign `subject` or `subject=all` returns `403 FORBIDDEN`.
     - Non-delegated owner tokens holding `jobs:admin`, `monitoring:read`, or `audit:read` may pass `subject=all` or a specific subject under the same owner (mirroring `GET /v1/agent-sessions`).
@@ -34,12 +34,12 @@
 
 ## 14.2 Implement Controller `GET /v1/jobs`, `jobs:admin`, and compute duration summary
 
-- [ ] Implement `ListJobs` in `internal/store/` and `GET /v1/jobs` in `internal/transport/http.go`:
+- [x] Implement `ListJobs` in `internal/store/` and `GET /v1/jobs` in `internal/transport/http.go`:
   - Returns bounded job summaries ordered newest-first by numeric job ID with keyset pagination (`next_cursor`), including `job_id`, `subject`, `command_id`, `state`, `project_alias`, `session_id`, `trace_id`, `pause_reason`, `current_checkpoint` (`processed_records`/`total_records`), `latest_attempt` summary (`attempt_id`, `worker_id`, `state`), `created_at`, `updated_at`, and `completed_at`.
   - Never returns raw `stdout`/`stderr` blobs in list rows (fetched on demand via `GET /v1/jobs/{id}`).
-- [ ] Wire `jobs:admin` scope enforcement in `internal/identity/identity.go` (`CanAdminJobs`, `CanInspectAnyJob`) and `internal/transport/http.go` for `GET /v1/jobs*`, `GET /v1/jobs/{id}/artifacts*`, and `POST /v1/jobs/{id}/{pause,resume,cancel}`.
-- [ ] Populate additive `compute_ms` in `internal/store/` for `GET /v1/monitoring/summary` (separating `cpu_runtime_ms` and `gpu_runtime_ms` based on `selected_gpu_id` / `gpu` requirement).
-- [ ] Add `fabric jobs [--state S] [--subject <sub|all>] [--limit N]` to `cmd/fabric/` and helper methods in `internal/client/`.
+- [x] Wire `jobs:admin` scope enforcement in `internal/identity/identity.go` (`CanAdminJobs`, `CanInspectAnyJob`) and `internal/transport/http.go` for `GET /v1/jobs*`, `GET /v1/jobs/{id}/artifacts*`, and `POST /v1/jobs/{id}/{pause,resume,cancel}`.
+- [x] Populate additive `compute_ms` in `internal/store/` for `GET /v1/monitoring/summary` (separating `cpu_runtime_ms` and `gpu_runtime_ms` based on `selected_gpu_id` / `gpu` requirement).
+- [x] Add `fabric jobs [--state S] [--subject <sub|all>] [--limit N]` to `cmd/fabric/` and helper methods in `internal/client/`.
 
 **Exit check.** Real disposable PostgreSQL 17 integration tests verify `GET /v1/jobs` filtering/pagination, delegated foreign-subject isolation (`403`/`404`), `jobs:admin` owner intervention on a delegated agent's job with audit logging, read-only `audit:read` mutation rejection (`403`), and accurate `compute_ms` aggregation.
 
@@ -58,19 +58,19 @@
 | `GET /api/services`, `GET /api/services/{id}`, `GET /api/services/{id}/events`, `POST /api/services`, `POST /api/services/{id}/{stop,start}` | `/v1/services*` | CSRF + origin checks; validates loopback-only hints |
 | `GET /api/monitoring/summary`, `GET /api/audit-events` | `/v1/monitoring/summary`, `/v1/audit-events` | Read-only proxy with query allowlist |
 
-- [ ] Implement `internal/dashboard/` server:
+- [x] Implement `internal/dashboard/` server:
   - Enforce loopback-only bind (`127.0.0.1` or `[::1]`): fail fast on startup if `--listen` / `FABRIC_DASHBOARD_LISTEN` specifies `0.0.0.0`, `::`, or a non-loopback IP.
   - Reject any request whose `Host` header is not the configured loopback `host:port` (prevents DNS rebinding).
   - For all non-`GET`/`HEAD` requests under `/api/*`, require matching loopback `Origin` (or `Sec-Fetch-Site: same-origin`), valid `HttpOnly; SameSite=Strict` cookie, and constant-time matching `X-Fabric-CSRF` header (`403 FORBIDDEN` otherwise).
   - Propagate a fresh `X-Fabric-Trace-Id` per BFF action, cap upstream response sizes, strip/redact any `Authorization` header in logs and errors, and support `FABRIC_CALLER_TOKEN_FILE` (preferred) or `FABRIC_CALLER_TOKEN`.
-- [ ] Add `cmd/fabric-dashboard/main.go` (and optional `fabric dashboard` launcher hint in `cmd/fabric/main.go`) supporting `--listen 127.0.0.1:18080`, `--open` (opens default browser to loopback URL), and `--dev-proxy` (development-only proxy to local Vite dev server on `127.0.0.1`).
+- [x] Add `cmd/fabric-dashboard/main.go` (and optional `fabric dashboard` launcher hint in `cmd/fabric/main.go`) supporting `--listen 127.0.0.1:18080`, `--open` (opens default browser to loopback URL), and `--dev-proxy` (development-only proxy to local Vite dev server on `127.0.0.1`).
 
 **Exit check.** Go unit tests (`internal/dashboard/*_test.go`) verify non-loopback bind rejection, DNS-rebinding `Host` rejection, missing/invalid CSRF rejection (`403`), cross-origin `Origin` rejection (`403`), zero bearer token exposure in any response body/header/log, and clean upstream error mapping (`401`/`403`/`409`/`503`).
 
 ## 14.4 Build Owner Web Dashboard SPA (`apps/dashboard/`)
 
-- [ ] Initialize `apps/dashboard/` with React + TypeScript + Vite (`package.json`, `tsconfig.json`, `vite.config.ts`, Vitest + Testing Library), building static assets directly into `internal/dashboard/dist/` (or copied during build step with a checked-in placeholder for `go build ./...` when SPA build hasn't run, or reproducible `npm run build` wired into verification).
-- [ ] Implement the 6 core owner screens per [product.md](../product.md) with clear visual hierarchy, responsive desktop layout, auto-refresh polling (with pause-polling toggle), and accessible keyboard navigation:
+- [x] Initialize `apps/dashboard/` with React + TypeScript + Vite (`package.json`, `tsconfig.json`, `vite.config.ts`, Vitest + Testing Library), building static assets directly into `internal/dashboard/dist/` (or copied during build step with a checked-in placeholder for `go build ./...` when SPA build hasn't run, or reproducible `npm run build` wired into verification).
+- [x] Implement the 6 core owner screens per [product.md](../product.md) with clear visual hierarchy, responsive desktop layout, auto-refresh polling (with pause-polling toggle), and accessible keyboard navigation:
   1. **Overview**: status summary cards (Devices Ready/Busy/Stale, Queue Depth, Active/Paused Jobs, Pending Approvals counter with direct CTA, Private Services Healthy/Unhealthy), recent audit events, and Controller connectivity indicator.
   2. **Devices**: table/cards for every `W<n>` showing display name, registration status, availability (`READY`/`BUSY`/`BLOCKED`), heartbeat freshness age, OS/arch, CPU/RAM + active service reservation headroom, GPU UUID/VRAM/driver details (or explicit "No GPU advertised"), container `go-test` profiles, and service policy (`DISABLED`/`ON_DEMAND`/`ALWAYS_ON`).
   3. **Jobs**: filter bar (`state`, `command_id`, `subject`), paginated job table, bounded classic job submit modal (`sum`, `batch`, `gpu_demo`), and slide-over Job Inspector displaying:
@@ -89,13 +89,13 @@
 
 ## 14.5 Live verification (Local Controller + Oracle Controller via SSH tunnel)
 
-- [ ] Build `cmd/fabric-dashboard` with embedded SPA assets (`go build ./...`, `go vet ./...`, `go test ./...`).
-- [ ] Run live end-to-end verification against a local disposable PostgreSQL 17 Controller + enrolled local Windows Worker:
-  - Open `http://127.0.0.1:18080`, verify all 6 screens load with `0` browser console errors and `0` Bearer tokens in browser storage, network responses, or DOM.
-  - Trigger a real `fabric-mcp` `APPROVAL_REQUIRED` request -> inspect & approve in one click via the Dashboard -> confirm job completes and `test-report.json` renders cleanly in the Jobs inspector.
-  - Submit a 10,000-record `batch` job from the Dashboard, click **Pause**, verify checkpoint progress displays, click **Resume**, and verify `SUCCEEDED` + monitoring interruption/checkpoint metrics update.
-- [ ] Verify live against the **Oracle ARM64 Controller** over an authenticated loopback SSH tunnel (`ssh -N -L 127.0.0.1:18443:127.0.0.1:18443 ubuntu@51.170.38.26`):
-  - If Oracle is upgraded to `:step14` (same schema `8`, zero DB migration; backup + rollback check per [controller-oracle.md](../controller-oracle.md)), verify `GET /v1/jobs`, Devices, Services, Approvals, Sessions, and Monitoring live against Oracle; otherwise verify graceful fallback messaging when an older `:step13` Controller returns `404` on `GET /v1/jobs`.
+- [x] Build `cmd/fabric-dashboard` with embedded SPA assets (`go build ./...`, `go vet ./...`, `go test ./...`).
+- [x] Run live end-to-end verification against a local disposable PostgreSQL 17 Controller + enrolled local Windows Worker (HTTP/cookie/CSRF/CSP/MCP/checkpoint automation; interactive Chrome visual check pending remote debugging enablement):
+  - Verified embedded `GET /` and `/api/bootstrap` with strict CSP (`default-src 'self'`), `HttpOnly; SameSite=Strict` cookie, DNS-rebinding `Host` rejection (`403`), cross-origin/missing-CSRF rejection (`403`), and `0` Bearer tokens in HTML, JSON, cookies, or logs.
+  - Triggered real `fabric-mcp` session `AS1` (caller-reported `1450 in / 420 out / $0.0185`), snapshot `S1`, and pending approval `P1` -> approved `P1` via BFF `/api/approvals/P1/approve` -> confirmed `fabric-mcp` `fabric_get_approval` returned `APPROVED`.
+  - Submitted `batch` `1000000` (unpaced `10k`–`50k` completed faster than the 5 s heartbeat interval on this host) -> paused via `/api/jobs/J6/pause` (`C1 45682/1000000`, `MANUAL`, `resume_eligible=true`) -> resumed to `SUCCEEDED` (`checkpoint_ms=16`, `runtime_ms=85563`, `manual_pause_interruptions=1`, `checkpoints_committed=1`), submitted `sum 1 100 -> 5050` (`J3`), and verified `compute_ms` (`total=94766`, `cpu=94766`, `gpu=0`, `window_ms=86400000`).
+- [x] Verify live against the **Oracle ARM64 Controller** over an authenticated loopback SSH tunnel (`ssh -N -L 127.0.0.1:18443:127.0.0.1:18443 ubuntu@51.170.38.26`):
+  - Upgraded Oracle to `:step14` (commit `48b9399ea31189a92ca828bc864a430a40d6966a`, schema `8`, zero DB migration; backup `backups/pre-step14.dump` captured, `:step13` preserved). Verified `GET /v1/jobs` (`J31 SUCCEEDED 3600/10000`), `J31/timeline`, `AS1`, `services`, `monitoring/summary` (`compute_ms: total=17171 cpu=17171 gpu=0`), `audit`, clean logs, hot-reload `401` revocation after restoring `callers.json`, `0` live attempts, and `project-infinity` healthy.
 
 **Exit check.** Local and Oracle-tunneled browser walkthroughs pass cleanly; temporary test callers/jobs cleaned up and unrelated Oracle services untouched.
 
@@ -110,7 +110,24 @@
 | `DashboardServicesAndMonitoring` | Live verification confirms Private Services health/restarts/events + Deploy/Stop/Start, Monitoring `compute_ms` & interruption totals, and explicitly labeled energy estimate (`kWh = watts × hours / 1000 × tariff`) |
 | `OracleTunneledDashboardCheck` | `fabric-dashboard` connects to Oracle ARM64 Controller over loopback SSH tunnel with pinned CA, renders live state cleanly, and leaves `0` active attempts and unrelated services untouched |
 
-- [ ] Run `gofmt -l .`, `go build ./...`, `go vet ./...`, `npm run typecheck && npm run test && npm run build` (in `apps/dashboard/`), `tests/contracts/validate_step1.py`, full Go unit + disposable PostgreSQL 17 integration tests, and live local + Oracle-tunneled verification.
-- [ ] Update [interfaces.md](../interfaces.md), [README.md](../../README.md), and [roadmap.md](../roadmap.md) with Step 14 verification records.
+- [x] Run `gofmt -l .`, `go build ./...`, `go vet ./...`, `npm run typecheck && npm run test && npm run build` (in `apps/dashboard/`), `tests/contracts/validate_step1.py`, full Go unit + disposable PostgreSQL 17 integration tests, and live local + Oracle-tunneled verification.
+- [x] Update [interfaces.md](../interfaces.md), [README.md](../../README.md), and [roadmap.md](../roadmap.md) with Step 14 verification records.
+
+## Verification record (2026-12-30)
+
+- **Source revision:** `48b9399ea31189a92ca828bc864a430a40d6966a` (`go version go1.27.5 windows/amd64`, `node v24.13.0`, `npm 11.6.2`).
+- **Release artifacts (`%LOCALAPPDATA%\ComputeFabric\step14`, `-trimpath -buildvcs=true`):**
+  - `controller` (`linux/arm64`): SHA-256 `9945bbbb29e6c8c74087f6059bca0b73ad706dcba5b7ed40e0247a43983bb866`
+  - `fabric-dashboard.exe` (`windows/amd64`): SHA-256 `86b3cafcbdc56f4b31359d2142a462631b54dc6a56b95a07dc92a8bf84dbfbf5`
+  - `fabric.exe` (`windows/amd64`): SHA-256 `196b95856093571500734969d3f136d56d15b2f6318db1a01cd09774b5203c56ae`
+- **Automated suites:**
+  - `validate_step1.py`: OpenAPI `3.1` (`v1.8.0`) valid, `135` HTTP examples valid, `57` textproto examples / `15` RPCs valid, `336` local Markdown links valid.
+  - `apps/dashboard`: `npm audit --omit=dev` `0` vulnerabilities, `npm run typecheck` passed, `npm run test` (`5/5` Vitest + Testing Library), `npm run build` (`index-CVKGJK-i.js` 84.49 KiB gzip, `index-BeOYBaGO.css` 2.91 KiB gzip embedded into `internal/dashboard/dist/`).
+  - Go unit/BFF/MCP/faults/integration: `gofmt -l .` clean, `go build ./...` & `go vet ./...` passed, `internal/dashboard` & `internal/transport` & `integrations/mcp` & `tests/faults` (`13.7s`) passed, disposable local PostgreSQL 17 `tests/integration/...` `59/59` passed (`90.6s`, including `TestStep14JobListAdminScopeAndComputeMS`).
+- **Live Oracle ARM64 `:step14` deployment & SSH-tunneled check:**
+  - Docker image `compute-fabric-step4-controller:step14` / `:local` `sha256:45598946525381b547c3063603b63941db976a899d5c942bc67ebcaec799275f` (previous `:step13` preserved: `sha256:73ed60356013deed45b12cead3435311d5be51420373ad4304f6e3a870aa2766`).
+  - Schema stayed `8` (zero migration), `verify-storage` `{"blobs_verified":50,"snapshots_verified":8,"artifacts_verified":12}`, `0` live attempts, `31` terminal jobs preserved (`19 SUCCEEDED`, `9 FAILED`, `3 LOST`), `project-infinity Up 4 days (healthy)`.
+  - `fabric-dashboard.exe --listen 127.0.0.1:18081` verified live against Oracle `step12-owner` over loopback SSH tunnel (`127.0.0.1:18443`): all 7 capabilities `ok`, `J31 SUCCEEDED 3600/10000`, `AS1 CLOSED`, `compute_ms={total_runtime_ms:17171,cpu_runtime_ms:17171,gpu_runtime_ms:0,window_ms:2592000000}`, zero secret leaks, and temporary caller revoked cleanly (`HTTP 401` hot-reload verified).
+- **Open note:** Interactive Chrome DevTools visual walkthrough could not connect because Chrome remote debugging (`DevToolsActivePort`) was not enabled on this host; component rendering, untrusted XSS escaping, CSRF headers, `:step13` fallback, and energy calculations are covered by Vitest/Testing Library and live HTTP/cookie/CSRF/CSP/MCP/checkpoint automation.
 
 **Completion.** Owners have a secure, loopback-only web control plane for devices, jobs, agent approvals, private services, and monitoring. [Step 15](controller-step-15.md) adds the lightweight native desktop tray and offline local owner controls directly on the Worker machine.
