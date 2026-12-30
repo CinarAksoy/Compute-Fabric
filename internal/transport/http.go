@@ -172,6 +172,9 @@ func (h HTTP) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/jobs/{id}/artifacts", h.listArtifacts)
 	mux.HandleFunc("GET /v1/jobs/{id}/artifacts/{artifact_id}", h.getArtifact)
 	mux.HandleFunc("GET /v1/jobs/{id}/artifacts/{artifact_id}/content", h.downloadArtifact)
+	mux.HandleFunc("POST /v1/replays", h.createReplay)
+	mux.HandleFunc("GET /v1/replays", h.listReplays)
+	mux.HandleFunc("GET /v1/replays/{id}", h.getReplay)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := &requestLogInfo{}
 		routed := r
@@ -583,7 +586,7 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 	}
 	if raw, exists := m["checkpoint_policy"]; exists {
 		cp, ok := raw.(map[string]any)
-		if s.Command != "batch" || !ok || !fields(cp, []string{"version", "format_version", "runtime_version"}, nil) {
+		if s.Command != "batch" || !ok || !fields(cp, []string{"version", "format_version", "runtime_version"}, []string{"migratable"}) {
 			return s, scheduler.Invalid()
 		}
 		v, ok1 := integer(cp["version"], scheduler.CheckpointVersion, scheduler.CheckpointVersion)
@@ -592,7 +595,15 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 		if !ok1 || !ok2 || !ok3 {
 			return s, scheduler.Invalid()
 		}
-		s.Checkpoint = &scheduler.CheckpointPolicy{Version: v, FormatVersion: fv, RuntimeVersion: rv}
+		var migratable bool
+		if rawMig, hasMig := cp["migratable"]; hasMig {
+			b, okB := rawMig.(bool)
+			if !okB {
+				return s, scheduler.Invalid()
+			}
+			migratable = b
+		}
+		s.Checkpoint = &scheduler.CheckpointPolicy{Version: v, FormatVersion: fv, RuntimeVersion: rv, Migratable: migratable}
 	} else if s.Command == "batch" {
 		return s, scheduler.Invalid()
 	}

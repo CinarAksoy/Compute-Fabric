@@ -978,3 +978,191 @@ Step 14 ([ADR-011](../adr/0011-owner-web-dashboard-and-bff.md)) extends the HTTP
   - Read-only `audit:read` / `monitoring:read` tokens remain strictly unable to mutate foreign-subject jobs or read foreign artifact contents (`403 FORBIDDEN`).
 - **Additive `compute_ms` on `GET /v1/monitoring/summary`:** Optional object carrying `total_runtime_ms`, `cpu_runtime_ms`, `gpu_runtime_ms`, and `window_ms` aggregated from schema `8` `job_telemetry`, `jobs`, and `attempts` rows. GPU runtime includes jobs with `requirements.gpu` or attempts recording `selected_gpu_id`.
 - **Loopback BFF (`cmd/fabric-dashboard`):** Binds strictly to `127.0.0.1:<port>` (or `[::1]:<port>`), holds Controller CA and bearer token server-side (re-reading `FABRIC_CALLER_TOKEN_FILE` per request), issues its session cookie only through a one-time launch-token exchange (`POST /api/auth/exchange`), answers every other `/api/*` route except `GET /api/health` with `401` until that session exists, enforces `Host`/`Origin`/`Sec-Fetch-Site`/CSRF cookie+header checks, serves the embedded React SPA under strict CSP, and never exposes raw Controller credentials to the browser.
+
+## 16. Step 19 additive cross-device checkpoint migration and deterministic replay/evaluation contract
+
+Step 19 ([ADR-015](../adr/0015-checkpoint-migration-and-replay-eval.md)) extends the HTTP API (`1.9.0`), Worker protocol (`checkpoint_version = 2`, 19 total RPCs), and PostgreSQL schema (`8 -> 9`, `009.sql`) additively while preserving 100% compatibility with Step 1–18 jobs, `LOCAL_ONLY` checkpoints, and `checkpoint_version = 1` Workers:
+
+- **Opt-in migratable checkpoints (`CheckpointPolicy.migratable: true`):** When a `batch` job sets `migratable: true`, only Workers advertising `Capabilities.checkpoint.version = 2` and claiming with `ClaimWorkRequest.checkpoint_version = 2` may claim it. Legacy `checkpoint_version = 1` Workers continue executing non-migratable `batch` jobs and never receive migratable or remote-migration offers.
+- **Fenced incremental checkpoint upload (`BeginCheckpointUpload`, `WriteCheckpointBlobChunk`, `CommitCheckpoint`):** After cooperative exit `75` and local verification, the Worker declares the canonical manifest digest/size and segment descriptors (`CheckpointBlobDescriptor`). The Controller validates the active `CHECKPOINTING` attempt's fencing token, enforces subject/global storage quotas, deduplicates blobs already stored in `blobs(owner, subject, sha256)`, and returns `upload_id` (`CU<n>`), `missing_blobs`, and `chunk_size_bytes = 32768`. Missing blobs stream via `WriteCheckpointBlobChunk`, verify SHA-256 on completion, and promote into `blobs`. Supplying `checkpoint_upload_id` and `portable: true` on `CommitCheckpoint` atomically verifies all blobs and commits `storage_mode = DURABLE_CONTROLLER`, `portable = true`, `source_os`, `source_arch`, `durable_blob_count`, and `durable_bytes`. If durable upload fails within the pause grace window, the Worker degrades safely by committing `LOCAL_ONLY`.
+- **Cross-device restore & locality-first scheduling (`ReadCheckpointManifest`, `ReadCheckpointBlobChunk`):** A `PAUSED` checkpoint is eligible for remote claim only when `storage_mode == DURABLE_CONTROLLER`, `portable == true`, `checkpoint_version >= 2`, `(format_version, runtime_version)` match, and `JobSpec.Requirements` fit the target Worker. Locality is preferred when the origin Worker is fresh and `READY`. Before `AcceptAttempt`, the resuming Worker calls `ReadCheckpointManifest` and `ReadCheckpointBlobChunk` (fenced strictly to `attempt.resume_checkpoint`), stages files atomically, and runs full SHA-256 and record-continuity verification against `resume_checkpoint.device_id` (`source_device_id`). Any transfer or integrity failure declines cleanly with `DECLINE_REASON_CHECKPOINT_UNAVAILABLE` (`0` execution attempts consumed). On remote resume, the Controller records `migrated_from_device_id` and audits `checkpoint.migrate`.
+- **Deterministic Replay and Evaluation (`POST /v1/replays`, `GET /v1/replays`, `GET /v1/replays/{id}`):** Evaluates immutable recorded `job` (`J<n>`), `session` (`AS<n>`), or `trace` (`tr_<hex>`) histories against an optional candidate `ReplayPolicy` (delegation/profile/resource/checkpoint/routing checks) and returns a redacted, bounded (`<= 128 KiB`) `EvalReport` (`EV<n>`). Enforces `side_effects: "disabled"` across OpenAPI, Go validation, PostgreSQL `CHECK`, and CLI `fabric eval`, producing zero new jobs, attempts, approvals, or services.
+
+```textproto HeartbeatRequest
+capabilities {
+  os: OPERATING_SYSTEM_LINUX
+  architecture: ARCHITECTURE_ARM64
+  logical_cpu_cores: 4
+  memory_mib: 4096
+  supported_commands { command_id: "sum" workspace_id: "demo" }
+  supported_commands { command_id: "batch" workspace_id: "demo" }
+  checkpoint {
+    version: 2
+    format_version: 1
+    runtime_version: 1
+  }
+}
+availability: AVAILABILITY_READY
+```
+
+```textproto ClaimWorkRequest
+checkpoint_version: 2
+```
+
+```textproto BeginCheckpointUploadRequest
+attempt { job_id: "J8" attempt_id: "A8" fencing_token: 1 }
+manifest_digest: "4444444444444444444444444444444444444444444444444444444444444444"
+manifest_size: 412
+segments {
+  name: "seg-A8-g1-1-4500.dat"
+  sha256: "5555555555555555555555555555555555555555555555555555555555555555"
+  size: 93796
+}
+```
+
+```textproto BeginCheckpointUploadResponse
+upload_id: "CU1"
+missing_blobs {
+  sha256: "4444444444444444444444444444444444444444444444444444444444444444"
+  size: 412
+  confirmed_offset: 0
+}
+missing_blobs {
+  sha256: "5555555555555555555555555555555555555555555555555555555555555555"
+  size: 93796
+  confirmed_offset: 0
+}
+reused_blob_count: 0
+reused_bytes: 0
+chunk_size_bytes: 32768
+expires_at { seconds: 1798714800 }
+replayed: false
+```
+
+```textproto WriteCheckpointBlobChunkRequest
+attempt { job_id: "J8" attempt_id: "A8" fencing_token: 1 }
+upload_id: "CU1"
+sha256: "4444444444444444444444444444444444444444444444444444444444444444"
+offset: 0
+data: "{\"format_version\":1}"
+```
+
+```textproto WriteCheckpointBlobChunkResponse
+upload_id: "CU1"
+sha256: "4444444444444444444444444444444444444444444444444444444444444444"
+confirmed_offset: 412
+complete: true
+```
+
+```textproto CommitCheckpointRequest
+attempt { job_id: "J8" attempt_id: "A8" fencing_token: 1 }
+reason: PAUSE_REASON_MANUAL
+confirmed_process_exited: true
+confirmed_files_verified: true
+manifest {
+  format_version: 1
+  runtime_version: 1
+  processed_records: 4500
+  total_records: 10000
+  input_digest: "3ac8d6f9ee8b4c9896592f8bc40eb0574cd9d70d1ee652822ca99d3d3ab08c8f"
+  manifest_digest: "4444444444444444444444444444444444444444444444444444444444444444"
+  segment_count: 1
+  total_bytes: 93796
+}
+checkpoint_upload_id: "CU1"
+portable: true
+```
+
+```textproto CommitCheckpointResponse
+replayed: false
+job_state: JOB_STATE_PAUSED
+attempt_state: ATTEMPT_STATE_CHECKPOINTED
+checkpoint {
+  checkpoint_id: "C2"
+  job_id: "J8"
+  source_attempt_id: "A8"
+  device_id: "W1"
+  format_version: 1
+  runtime_version: 1
+  processed_records: 4500
+  total_records: 10000
+  input_digest: "3ac8d6f9ee8b4c9896592f8bc40eb0574cd9d70d1ee652822ca99d3d3ab08c8f"
+  manifest_digest: "4444444444444444444444444444444444444444444444444444444444444444"
+  generation: 1
+  storage_mode: CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER
+  portable: true
+  source_os: OPERATING_SYSTEM_WINDOWS
+  source_arch: ARCHITECTURE_AMD64
+  durable_blob_count: 2
+  durable_bytes: 94208
+}
+```
+
+```textproto ClaimWorkResponse
+offer {
+  attempt { job_id: "J8" attempt_id: "A9" fencing_token: 2 }
+  job {
+    command_id: "batch"
+    arguments: "10000"
+    workspace_id: "demo"
+    requirements { logical_cpu_cores: 1 memory_mib: 64 os: OPERATING_SYSTEM_ANY architecture: ARCHITECTURE_ANY }
+    timeout_seconds: 300
+    retry_policy { max_execution_attempts: 1 retry_on_failure: false retry_on_loss: false }
+    checkpoint_policy { version: 1 format_version: 1 runtime_version: 1 migratable: true }
+  }
+  offer { expires_at { seconds: 1798711210 } remaining_ms: 10000 }
+  resume_checkpoint {
+    checkpoint_id: "C2"
+    job_id: "J8"
+    source_attempt_id: "A8"
+    device_id: "W1"
+    format_version: 1
+    runtime_version: 1
+    processed_records: 4500
+    total_records: 10000
+    input_digest: "3ac8d6f9ee8b4c9896592f8bc40eb0574cd9d70d1ee652822ca99d3d3ab08c8f"
+    manifest_digest: "4444444444444444444444444444444444444444444444444444444444444444"
+    generation: 1
+    storage_mode: CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER
+    portable: true
+    source_os: OPERATING_SYSTEM_WINDOWS
+    source_arch: ARCHITECTURE_AMD64
+    durable_blob_count: 2
+    durable_bytes: 94208
+  }
+  trace_id: "tr_1919191919191919"
+}
+```
+
+```textproto ReadCheckpointManifestRequest
+attempt { job_id: "J8" attempt_id: "A9" fencing_token: 2 }
+checkpoint_id: "C2"
+```
+
+```textproto ReadCheckpointManifestResponse
+checkpoint_id: "C2"
+manifest_digest: "4444444444444444444444444444444444444444444444444444444444444444"
+manifest_size: 412
+manifest_json: "{\"format_version\":1}"
+segments {
+  name: "seg-A8-g1-1-4500.dat"
+  sha256: "5555555555555555555555555555555555555555555555555555555555555555"
+  size: 93796
+}
+```
+
+```textproto ReadCheckpointBlobChunkRequest
+attempt { job_id: "J8" attempt_id: "A9" fencing_token: 2 }
+checkpoint_id: "C2"
+sha256: "5555555555555555555555555555555555555555555555555555555555555555"
+offset: 0
+max_bytes: 32768
+```
+
+```textproto ReadCheckpointBlobChunkResponse
+data: "1,0123456789abcdef\n"
+offset: 0
+next_offset: 19
+total_size: 93796
+eof: false
+```

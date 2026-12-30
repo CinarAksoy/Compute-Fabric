@@ -411,7 +411,7 @@ func TestStep13SchemaUpgradeFrom1To8(t *testing.T) {
 
 			var maxVer int
 			must(t, conn.QueryRow(ctx, "SELECT max(version) FROM fabric_schema").Scan(&maxVer))
-			equal(t, maxVer, 8)
+			equal(t, maxVer, 9)
 
 			var devCount int
 			must(t, conn.QueryRow(ctx, "SELECT count(*) FROM devices").Scan(&devCount))

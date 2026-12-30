@@ -212,7 +212,7 @@ func (w *Worker) capabilities() *pb.Capabilities {
 	}
 	if w.BatchExecutable != "" && w.batchRunner().Configured() {
 		c.Checkpoint = &pb.CheckpointCapabilities{
-			Version:        scheduler.CheckpointVersion,
+			Version:        scheduler.CheckpointMigrationVersion,
 			FormatVersion:  scheduler.CheckpointFormatVersion,
 			RuntimeVersion: scheduler.CheckpointRuntimeVersion,
 		}
@@ -773,8 +773,12 @@ func (w *Worker) verifyResumeCheckpoint(j *pb.JobSpec, cp *pb.CheckpointRef) (st
 	if cp == nil {
 		return "", nil
 	}
+	sourceDeviceID := w.Device
 	if cp.DeviceId != w.Device {
-		return "", errors.New("checkpoint belongs to different device")
+		if cp.GetStorageMode() != pb.CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER || !cp.GetPortable() {
+			return "", errors.New("checkpoint belongs to different device")
+		}
+		sourceDeviceID = cp.DeviceId
 	}
 	total, err := demo.BatchArguments(j.Arguments)
 	if err != nil {
@@ -794,7 +798,7 @@ func (w *Worker) verifyResumeCheckpoint(j *pb.JobSpec, cp *pb.CheckpointRef) (st
 		RuntimeVersion:   cp.RuntimeVersion,
 		JobID:            cp.JobId,
 		SourceAttemptID:  cp.SourceAttemptId,
-		DeviceID:         w.Device,
+		DeviceID:         sourceDeviceID,
 		TotalRecords:     total,
 		InputDigest:      cp.InputDigest,
 		ManifestDigest:   cp.ManifestDigest,
@@ -855,7 +859,17 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		if offer.Job.GetCommandId() != "batch" {
 			return
 		}
-		name, verifyErr := w.verifyResumeCheckpoint(offer.Job, resume)
+		var name string
+		var verifyErr error
+		if resume.GetDeviceId() != w.Device {
+			if resume.GetStorageMode() != pb.CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER || !resume.GetPortable() {
+				verifyErr = errors.New("cross-device checkpoint is not durable and portable")
+			} else {
+				name, verifyErr = w.downloadAndVerifyCheckpoint(ctx, ref, offer.Job, resume, offerEnd)
+			}
+		} else {
+			name, verifyErr = w.verifyResumeCheckpoint(offer.Job, resume)
+		}
 		if verifyErr != nil {
 			slog.Warn("resume checkpoint unavailable before accept", "attempt", ref.AttemptId, "checkpoint", resume.CheckpointId, "error", verifyErr.Error())
 			if w.remember(n) {
@@ -948,6 +962,14 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		defer close(renewed)
 		w.renew(runCtx, ref, grantStart, &liveUntil, &manualPause, &cancelRequested)
 	}()
+	var stopRenewOnce sync.Once
+	stopRenew := func() {
+		stopRenewOnce.Do(func() {
+			cancel()
+			<-renewed
+		})
+	}
+	defer stopRenew()
 
 	initProgress := ""
 	if resume != nil {
@@ -997,6 +1019,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 				"--resume-manifest", resumeManifest,
 				"--resume-digest", resume.ManifestDigest,
 				"--resume-generation", strconv.FormatUint(uint64(resume.Generation), 10),
+				"--resume-device-id", resume.DeviceId,
 			)
 		}
 		if len(w.BatchExtraArgs) > 0 {
@@ -1190,18 +1213,17 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		}
 		staged.Cleanup()
 	}
-	cancel()
-	<-renewed
-
-	// Cooperative checkpoint path for batch jobs.
+	// Cooperative checkpoint path for batch jobs. Keep runCtx and lease renewal
+	// active into handleCheckpointExit when durable migration upload is enabled.
 	if isBatch && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == int32(checkpoint.ExitCodeCheckpointed) {
-		w.handleCheckpointExit(ctx, ref, offer.Job, layout, resumeManifest, outcome, pauseCause.Load().(string), &pb.AttemptTimings{
+		w.handleCheckpointExit(ctx, runCtx, stopRenew, &liveUntil, ref, offer.Job, layout, resumeManifest, outcome, pauseCause.Load().(string), &pb.AttemptTimings{
 			StagingMs:    stagingMS,
 			RuntimeMs:    runtimeMS,
 			CheckpointMs: checkpointMS,
 		})
 		return
 	}
+	stopRenew()
 
 	if isBatch {
 		// On normal completion or failure, clean up unreferenced attempt files
@@ -1260,9 +1282,15 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	}
 }
 
-func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, job *pb.JobSpec, layout checkpoint.Layout, prevManifest string, outcome *pb.Result, cause string, timings *pb.AttemptTimings) {
+func (w *Worker) handleCheckpointExit(ctx, runCtx context.Context, stopRenew func(), liveUntil *atomic.Int64, ref *pb.AttemptRef, job *pb.JobSpec, layout checkpoint.Layout, prevManifest string, outcome *pb.Result, cause string, timings *pb.AttemptTimings) {
+	defer stopRenew()
+	migratable := job.GetCheckpointPolicy().GetMigratable()
+	if !migratable {
+		stopRenew()
+	}
 	var summary checkpoint.Summary
 	if err := json.Unmarshal(outcome.Stdout.Data, &summary); err != nil || summary.Status != "CHECKPOINTED" || summary.ManifestFile == "" {
+		stopRenew()
 		slog.Error("invalid checkpoint summary from batch process", "attempt", ref.AttemptId)
 		w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, prevManifest)
 		w.failAttempt(ctx, ref, outcome, cause == "OWNER_ACTIVITY")
@@ -1270,6 +1298,7 @@ func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, j
 	}
 	total, err := demo.BatchArguments(job.Arguments)
 	if err != nil {
+		stopRenew()
 		w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, prevManifest)
 		w.failAttempt(ctx, ref, outcome, cause == "OWNER_ACTIVITY")
 		return
@@ -1288,6 +1317,7 @@ func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, j
 		ProcessedRecords: &processed,
 	})
 	if err != nil {
+		stopRenew()
 		slog.Error("checkpoint verification failed before commit", "attempt", ref.AttemptId, "error", err.Error())
 		w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, prevManifest)
 		w.failAttempt(ctx, ref, outcome, cause == "OWNER_ACTIVITY")
@@ -1295,6 +1325,18 @@ func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, j
 	}
 	slog.Info("checkpoint verified", "attempt", ref.AttemptId, "generation", manifest.Generation, "processed_records", manifest.ProcessedRecords)
 	w.updateActiveJobCheckpoint(fmt.Sprintf("%d/%d", manifest.ProcessedRecords, manifest.TotalRecords))
+	var uploadID *string
+	var portable *bool
+	if migratable {
+		id, uploadErr := w.uploadDurableCheckpoint(runCtx, ref, layout.JobDir, summary.ManifestFile, manifest, digest, liveUntil)
+		stopRenew()
+		if uploadErr != nil {
+			slog.Warn("durable checkpoint upload failed; falling back to LOCAL_ONLY commit", "attempt", ref.AttemptId, "error", uploadErr.Error())
+		} else {
+			uploadID = proto.String(id)
+			portable = proto.Bool(true)
+		}
+	}
 	pr := pb.PauseReason_PAUSE_REASON_OWNER_ACTIVITY
 	if cause == "MANUAL" {
 		pr = pb.PauseReason_PAUSE_REASON_MANUAL
@@ -1315,7 +1357,9 @@ func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, j
 			SegmentCount:     uint32(len(manifest.Segments)),
 			TotalBytes:       uint64(totalBytes),
 		},
-		Timings: timings,
+		Timings:            timings,
+		CheckpointUploadId: uploadID,
+		Portable:           portable,
 	}
 	rawReq, err := proto.Marshal(req)
 	if err != nil {

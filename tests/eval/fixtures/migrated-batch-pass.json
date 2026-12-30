@@ -1,0 +1,129 @@
+{
+  "name": "migrated-batch-pass",
+  "description": "Windows AMD64 to Linux ARM64 migrated 10,000-record batch job with durable portable checkpoint passes default and portable policies.",
+  "side_effects": "disabled",
+  "policy": {
+    "allowed_projects": ["calc-demo"],
+    "max_cpu_cores": 4,
+    "max_memory_mib": 1024,
+    "max_timeout_seconds": 300,
+    "require_migratable_checkpoints": true,
+    "prefer_target_os": "LINUX",
+    "prefer_target_arch": "ARM64",
+    "expect_terminal_state": "SUCCEEDED"
+  },
+  "expect_all_passed": true,
+  "bundle": {
+    "eval_id": "EV1",
+    "owner": "owner",
+    "subject": "owner-cli",
+    "source_type": "fixture",
+    "source_id": "migrated-batch-pass",
+    "trace_id": "tr_1919191919191919",
+    "created_at": "2026-12-31T10:05:00Z",
+    "jobs": [
+      {
+        "job_id": "J8",
+        "owner": "owner",
+        "subject": "owner-cli",
+        "command_id": "batch",
+        "state": "SUCCEEDED",
+        "project_alias": "calc-demo",
+        "trace_id": "tr_1919191919191919",
+        "cpu_cores": 2,
+        "memory_mib": 256,
+        "timeout_seconds": 300,
+        "required_os": "ANY",
+        "required_arch": "ANY",
+        "migratable_requested": true,
+        "max_attempts": 3,
+        "attempts_used": 2,
+        "runtime_ms": 4200,
+        "checkpoint_ms": 680,
+        "processed_records": 10000,
+        "total_records": 10000,
+        "attempts": [
+          {
+            "attempt_id": "A1",
+            "worker_id": "W1",
+            "worker_os": "WINDOWS",
+            "worker_arch": "AMD64",
+            "state": "CHECKPOINTED",
+            "pause_reason": "OWNER_ACTIVITY",
+            "committed_checkpoint_id": "C1",
+            "runtime_ms": 2050,
+            "checkpoint_ms": 680
+          },
+          {
+            "attempt_id": "A2",
+            "worker_id": "W2",
+            "worker_os": "LINUX",
+            "worker_arch": "ARM64",
+            "state": "SUCCEEDED",
+            "resume_checkpoint_id": "C1",
+            "migrated_from_device_id": "W1",
+            "runtime_ms": 2150,
+            "checkpoint_ms": 0
+          }
+        ],
+        "checkpoints": [
+          {
+            "checkpoint_id": "C1",
+            "job_id": "J8",
+            "source_attempt_id": "A1",
+            "device_id": "W1",
+            "generation": 1,
+            "processed_records": 5200,
+            "total_records": 10000,
+            "storage_mode": "DURABLE_CONTROLLER",
+            "portable": true,
+            "source_os": "WINDOWS",
+            "source_arch": "AMD64",
+            "durable_blob_count": 2,
+            "durable_bytes": 131072,
+            "pause_reason": "OWNER_ACTIVITY"
+          }
+        ]
+      }
+    ],
+    "audit_events": [
+      {
+        "id": 101,
+        "actor_type": "caller",
+        "subject": "owner-cli",
+        "action": "job.submit",
+        "resource_id": "J8",
+        "outcome": "QUEUED",
+        "project_alias": "calc-demo",
+        "trace_id": "tr_1919191919191919"
+      },
+      {
+        "id": 102,
+        "actor_type": "worker",
+        "subject": "W1",
+        "action": "checkpoint.commit",
+        "resource_id": "C1",
+        "outcome": "DURABLE_CONTROLLER",
+        "trace_id": "tr_1919191919191919"
+      },
+      {
+        "id": 103,
+        "actor_type": "worker",
+        "subject": "W2",
+        "action": "attempt.accept",
+        "resource_id": "A2",
+        "outcome": "MIGRATED_FROM_W1",
+        "trace_id": "tr_1919191919191919"
+      },
+      {
+        "id": 104,
+        "actor_type": "worker",
+        "subject": "W2",
+        "action": "attempt.report",
+        "resource_id": "A2",
+        "outcome": "SUCCEEDED",
+        "trace_id": "tr_1919191919191919"
+      }
+    ]
+  }
+}

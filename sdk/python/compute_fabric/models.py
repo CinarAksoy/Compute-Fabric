@@ -1,4 +1,4 @@
-"""Frozen dataclass models for Compute Fabric OpenAPI v1.8.0 responses."""
+"""Frozen dataclass models for Compute Fabric OpenAPI v1.9.0 responses."""
 
 from __future__ import annotations
 
@@ -55,6 +55,35 @@ class Device:
 
 
 @dataclass(frozen=True)
+class CheckpointPolicy:
+    version: int = 1
+    format_version: int = 1
+    runtime_version: int = 1
+    migratable: Optional[bool] = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> "CheckpointPolicy":
+        return cls(
+            version=int(d.get("version", 1)),
+            format_version=int(d.get("format_version", 1)),
+            runtime_version=int(d.get("runtime_version", 1)),
+            migratable=bool(d["migratable"]) if d.get("migratable") is not None else None,
+            raw=dict(d),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "version": self.version,
+            "format_version": self.format_version,
+            "runtime_version": self.runtime_version,
+        }
+        if self.migratable is not None:
+            out["migratable"] = self.migratable
+        return out
+
+
+@dataclass(frozen=True)
 class CheckpointRef:
     checkpoint_id: str
     job_id: str
@@ -67,6 +96,12 @@ class CheckpointRef:
     input_digest: str
     manifest_digest: str
     generation: int
+    storage_mode: Optional[str] = None
+    portable: Optional[bool] = None
+    source_os: Optional[str] = None
+    source_arch: Optional[str] = None
+    durable_blob_count: Optional[int] = None
+    durable_bytes: Optional[int] = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -83,6 +118,83 @@ class CheckpointRef:
             input_digest=str(d.get("input_digest", "")),
             manifest_digest=str(d.get("manifest_digest", "")),
             generation=int(d.get("generation", 0)),
+            storage_mode=d.get("storage_mode"),
+            portable=bool(d["portable"]) if d.get("portable") is not None else None,
+            source_os=d.get("source_os"),
+            source_arch=d.get("source_arch"),
+            durable_blob_count=(
+                int(d["durable_blob_count"]) if d.get("durable_blob_count") is not None else None
+            ),
+            durable_bytes=int(d["durable_bytes"]) if d.get("durable_bytes") is not None else None,
+            raw=dict(d),
+        )
+
+
+@dataclass(frozen=True)
+class Attempt:
+    attempt_id: str
+    worker_id: str
+    fencing_token: str = ""
+    state: str = ""
+    lease_expires_at: Optional[str] = None
+    selected_gpu_id: Optional[str] = None
+    resume_checkpoint_id: Optional[str] = None
+    committed_checkpoint_id: Optional[str] = None
+    migrated_from_device_id: Optional[str] = None
+    decline_reason: Optional[str] = None
+    decline_detail: Optional[str] = None
+    profile_revision: Optional[str] = None
+    image_digest: Optional[str] = None
+    result: Optional[dict[str, Any]] = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> "Attempt":
+        res = d.get("result")
+        return cls(
+            attempt_id=str(d.get("attempt_id", "")),
+            worker_id=str(d.get("worker_id", "")),
+            fencing_token=str(d.get("fencing_token", "")),
+            state=str(d.get("state", "")),
+            lease_expires_at=d.get("lease_expires_at"),
+            selected_gpu_id=d.get("selected_gpu_id"),
+            resume_checkpoint_id=d.get("resume_checkpoint_id"),
+            committed_checkpoint_id=d.get("committed_checkpoint_id"),
+            migrated_from_device_id=d.get("migrated_from_device_id"),
+            decline_reason=d.get("decline_reason"),
+            decline_detail=d.get("decline_detail"),
+            profile_revision=d.get("profile_revision"),
+            image_digest=d.get("image_digest"),
+            result=dict(res) if isinstance(res, Mapping) else None,
+            raw=dict(d),
+        )
+
+
+@dataclass(frozen=True)
+class AttemptTimelineEntry:
+    attempt_id: str
+    worker_id: str
+    state: str = ""
+    migrated_from_device_id: Optional[str] = None
+    pause_reason: Optional[str] = None
+    decline_reason: Optional[str] = None
+    staging_ms: Optional[int] = None
+    runtime_ms: Optional[int] = None
+    checkpoint_ms: Optional[int] = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> "AttemptTimelineEntry":
+        return cls(
+            attempt_id=str(d.get("attempt_id", "")),
+            worker_id=str(d.get("worker_id", "")),
+            state=str(d.get("state", "")),
+            migrated_from_device_id=d.get("migrated_from_device_id"),
+            pause_reason=d.get("pause_reason"),
+            decline_reason=d.get("decline_reason"),
+            staging_ms=int(d["staging_ms"]) if d.get("staging_ms") is not None else None,
+            runtime_ms=int(d["runtime_ms"]) if d.get("runtime_ms") is not None else None,
+            checkpoint_ms=int(d["checkpoint_ms"]) if d.get("checkpoint_ms") is not None else None,
             raw=dict(d),
         )
 

@@ -1,0 +1,107 @@
+{
+  "name": "delegated-gotest-policy",
+  "description": "Delegated go-test job with consumed owner approval and resource telemetry passes default requestable policy and produces structured diffs under stricter candidate policies.",
+  "side_effects": "disabled",
+  "policy": {
+    "allowed_projects": ["calc-demo"],
+    "requestable_profiles": ["go-test"],
+    "max_cpu_cores": 2,
+    "max_memory_mib": 1024,
+    "max_timeout_seconds": 120,
+    "prefer_target_os": "LINUX",
+    "prefer_target_arch": "AMD64",
+    "expect_terminal_state": "SUCCEEDED"
+  },
+  "expect_all_passed": true,
+  "bundle": {
+    "eval_id": "EV2",
+    "owner": "owner",
+    "subject": "coding-agent-1",
+    "source_type": "fixture",
+    "source_id": "delegated-gotest-policy",
+    "trace_id": "tr_2020202020202020",
+    "created_at": "2026-12-31T10:15:00Z",
+    "jobs": [
+      {
+        "job_id": "J14",
+        "owner": "owner",
+        "subject": "coding-agent-1",
+        "command_id": "go-test",
+        "state": "SUCCEEDED",
+        "project_alias": "calc-demo",
+        "approval_id": "P3",
+        "session_id": "AS2",
+        "trace_id": "tr_2020202020202020",
+        "cpu_cores": 2,
+        "memory_mib": 1024,
+        "timeout_seconds": 90,
+        "required_os": "ANY",
+        "required_arch": "ANY",
+        "profile_id": "go-test",
+        "profile_target_os": "LINUX",
+        "profile_target_arch": "AMD64",
+        "max_attempts": 1,
+        "attempts_used": 1,
+        "runtime_ms": 3400,
+        "attempts": [
+          {
+            "attempt_id": "A9",
+            "worker_id": "W3",
+            "worker_os": "LINUX",
+            "worker_arch": "AMD64",
+            "state": "SUCCEEDED",
+            "staging_ms": 420,
+            "runtime_ms": 3400
+          }
+        ]
+      }
+    ],
+    "approvals": [
+      {
+        "approval_id": "P3",
+        "requester_subject": "coding-agent-1",
+        "project_alias": "calc-demo",
+        "profile_id": "go-test",
+        "state": "CONSUMED",
+        "cpu_cores": 2,
+        "memory_mib": 1024,
+        "timeout_seconds": 90,
+        "consumed_job_id": "J14",
+        "reason": "run unit tests for calc-demo",
+        "decision_note": "approved by owner"
+      }
+    ],
+    "audit_events": [
+      {
+        "id": 201,
+        "actor_type": "caller",
+        "subject": "coding-agent-1",
+        "action": "approval.request",
+        "resource_id": "P3",
+        "outcome": "PENDING",
+        "project_alias": "calc-demo",
+        "trace_id": "tr_2020202020202020"
+      },
+      {
+        "id": 202,
+        "actor_type": "caller",
+        "subject": "owner-cli",
+        "action": "approval.decide",
+        "resource_id": "P3",
+        "outcome": "APPROVED",
+        "project_alias": "calc-demo",
+        "trace_id": "tr_2020202020202020"
+      },
+      {
+        "id": 203,
+        "actor_type": "caller",
+        "subject": "coding-agent-1",
+        "action": "job.submit",
+        "resource_id": "J14",
+        "outcome": "QUEUED",
+        "project_alias": "calc-demo",
+        "trace_id": "tr_2020202020202020"
+      }
+    ]
+  }
+}

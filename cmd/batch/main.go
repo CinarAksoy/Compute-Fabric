@@ -32,6 +32,7 @@ func run(args []string) int {
 		resumeManifest string
 		resumeDigest   string
 		resumeGen      uint
+		resumeDeviceID string
 		paceMS         int
 		barrierRecord  uint64
 		barrierReady   string
@@ -48,6 +49,7 @@ func run(args []string) int {
 	fs.StringVar(&resumeManifest, "resume-manifest", "", "optional committed manifest filename under manifests/")
 	fs.StringVar(&resumeDigest, "resume-digest", "", "expected SHA-256 digest of resume manifest")
 	fs.UintVar(&resumeGen, "resume-generation", 0, "expected generation of resume manifest")
+	fs.StringVar(&resumeDeviceID, "resume-device-id", "", "optional source device identifier of resume manifest (defaults to --device-id)")
 	// Test-only pacing / deterministic barrier flags (never supplied by user job arguments).
 	fs.IntVar(&paceMS, "pace-ms", 0, "optional per-100-record delay in milliseconds for testing")
 	fs.Uint64Var(&barrierRecord, "barrier-record", 0, "optional record ID at which to wait for barrier release")
@@ -71,7 +73,10 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	helper, err := checkpoint.Open(jobDir, jobID, attemptID, deviceID, total, requestFile, stageDir, resumeManifest, resumeDigest, uint32(resumeGen))
+	if resumeDeviceID == "" {
+		resumeDeviceID = deviceID
+	}
+	helper, err := checkpoint.OpenWithSourceDevice(jobDir, jobID, attemptID, deviceID, resumeDeviceID, total, requestFile, stageDir, resumeManifest, resumeDigest, uint32(resumeGen))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

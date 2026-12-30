@@ -45,12 +45,14 @@ const MinGPUVRAM = 256
 const MaxMemoryMiB = 1048576
 
 const CheckpointVersion uint32 = 1
+const CheckpointMigrationVersion uint32 = 2
 const CheckpointFormatVersion uint32 = 1
 const CheckpointRuntimeVersion uint32 = 1
 const MaxPauseCycles = 20
 const MaxZeroProgressPauses = 2
 const MaxCheckpointSegments = 1000
 const MaxCheckpointTotalBytes uint64 = 256 << 20
+const MaxInlineCheckpointManifestBytes = 49152
 
 const WorkspaceVersion uint32 = 1
 const DefaultMaxSnapshotBytes uint64 = 64 << 20
@@ -95,6 +97,7 @@ type CheckpointPolicy struct {
 	Version        uint32 `json:"version"`
 	FormatVersion  uint32 `json:"format_version"`
 	RuntimeVersion uint32 `json:"runtime_version"`
+	Migratable     bool   `json:"migratable,omitempty"`
 }
 
 type SnapshotRef struct {
@@ -140,6 +143,19 @@ func OS(v pb.OperatingSystem) string        { return enumName(v, "OPERATING_SYST
 func Arch(v pb.Architecture) string         { return enumName(v, "ARCHITECTURE_") }
 func Availability(v pb.Availability) string { return enumName(v, "AVAILABILITY_") }
 func PauseReason(v pb.PauseReason) string   { return enumName(v, "PAUSE_REASON_") }
+func CheckpointStorageMode(v pb.CheckpointStorageMode) string {
+	return enumName(v, "CHECKPOINT_STORAGE_MODE_")
+}
+func ParseCheckpointStorageMode(s string) pb.CheckpointStorageMode {
+	switch s {
+	case "LOCAL_ONLY":
+		return pb.CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_LOCAL_ONLY
+	case "DURABLE_CONTROLLER":
+		return pb.CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER
+	default:
+		return pb.CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_UNSPECIFIED
+	}
+}
 func ServicePolicyMode(v pb.ServicePolicyMode) string {
 	return enumName(v, "SERVICE_POLICY_MODE_")
 }
@@ -201,7 +217,11 @@ func (s Spec) Proto() *pb.JobSpec {
 		job.Requirements.Gpu = &pb.GpuRequirements{Version: r.GPU.Version, Runtime: r.GPU.Runtime, MinVramMib: r.GPU.MinVRAM}
 	}
 	if s.Checkpoint != nil {
-		job.CheckpointPolicy = &pb.CheckpointPolicy{Version: s.Checkpoint.Version, FormatVersion: s.Checkpoint.FormatVersion, RuntimeVersion: s.Checkpoint.RuntimeVersion}
+		cp := &pb.CheckpointPolicy{Version: s.Checkpoint.Version, FormatVersion: s.Checkpoint.FormatVersion, RuntimeVersion: s.Checkpoint.RuntimeVersion}
+		if s.Checkpoint.Migratable {
+			cp.Migratable = proto.Bool(true)
+		}
+		job.CheckpointPolicy = cp
 	}
 	if s.Snapshot != nil {
 		job.Snapshot = &pb.SnapshotRef{SnapshotId: s.Snapshot.SnapshotID, ManifestDigest: s.Snapshot.ManifestDigest}
@@ -271,10 +291,17 @@ func SelectAssignment(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, checkpoin
 	if job.CommandId == "batch" {
 		cp := job.CheckpointPolicy
 		cc := c.GetCheckpoint()
-		return "", "", r == nil && job.Snapshot == nil && job.ExecutionProfile == nil && selected == "" && cp != nil &&
-			cp.Version == CheckpointVersion && cp.FormatVersion == CheckpointFormatVersion && cp.RuntimeVersion == CheckpointRuntimeVersion &&
-			checkpointVersion == CheckpointVersion && cc != nil &&
-			cc.Version == CheckpointVersion && cc.FormatVersion == cp.FormatVersion && cc.RuntimeVersion == cp.RuntimeVersion
+		if r != nil || job.Snapshot != nil || job.ExecutionProfile != nil || selected != "" || cp == nil ||
+			cp.Version != CheckpointVersion || cp.FormatVersion != CheckpointFormatVersion || cp.RuntimeVersion != CheckpointRuntimeVersion ||
+			checkpointVersion < CheckpointVersion || checkpointVersion > CheckpointMigrationVersion ||
+			cc == nil || (cc.Version != CheckpointVersion && cc.Version != CheckpointMigrationVersion) ||
+			cc.FormatVersion != cp.FormatVersion || cc.RuntimeVersion != cp.RuntimeVersion {
+			return "", "", false
+		}
+		if cp.GetMigratable() && (checkpointVersion < CheckpointMigrationVersion || cc.Version < CheckpointMigrationVersion) {
+			return "", "", false
+		}
+		return "", "", true
 	}
 	if job.CommandId == "inventory" {
 		wc := c.GetWorkspace()
@@ -406,6 +433,12 @@ func ParseServiceID(value string) (int64, error) {
 func ParseServiceInstanceID(value string) (int64, error) {
 	return ParsePrefixedID(value, "SI")
 }
+func ParseCheckpointUploadID(value string) (int64, error) {
+	return ParsePrefixedID(value, "CU")
+}
+func ParseReplayID(value string) (int64, error) {
+	return ParsePrefixedID(value, "EV")
+}
 func Invalid() error { return status.Error(codes.InvalidArgument, "Invalid request fields") }
 func Precondition() error {
 	return status.Error(codes.FailedPrecondition, "Assignment is no longer valid")
@@ -435,10 +468,13 @@ func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 	if commands["gpu_demo"] && (c.GetGpu().GetVersion() != GPUVersion || c.Os != pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS || c.Architecture != pb.Architecture_ARCHITECTURE_AMD64) {
 		return Invalid()
 	}
-	if commands["batch"] && (c.Checkpoint == nil || c.Checkpoint.Version != CheckpointVersion || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
+	validCheckpointVer := func(v uint32) bool {
+		return v == CheckpointVersion || v == CheckpointMigrationVersion
+	}
+	if commands["batch"] && (c.Checkpoint == nil || !validCheckpointVer(c.Checkpoint.Version) || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
 		return Invalid()
 	}
-	if c.Checkpoint != nil && (c.Checkpoint.Version != CheckpointVersion || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
+	if c.Checkpoint != nil && (!validCheckpointVer(c.Checkpoint.Version) || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
 		return Invalid()
 	}
 	if (commands["inventory"] || commands[ProfileIDGoTest]) && (c.Workspace == nil || c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxArtifactBytes == 0) {

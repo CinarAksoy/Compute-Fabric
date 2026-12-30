@@ -15,7 +15,7 @@
 
 ## 19.1 Define Cross-Device Checkpoint Migration and Replay/Eval contracts (`ADR-015`)
 
-- [ ] Draft `ADR-015` (`docs/adr/0015-checkpoint-migration-and-replay-eval.md`) covering:
+- [x] Draft [ADR-015](../adr/0015-checkpoint-migration-and-replay-eval.md) (`docs/adr/0015-checkpoint-migration-and-replay-eval.md`) covering:
   - Durable checkpoint lifecycle (`LOCAL_ONLY` vs `DURABLE_CONTROLLER`), content-addressed incremental segment upload reusing Step 7's `blobs` table & `artifact.Volume` (only new segments upload on generation `N+1`), quota accounting, retention, and garbage collection in `CleanupStorage` and `verify-storage`.
   - Portability & cross-device scheduling policy: locality-first preference (origin Worker claims first if `READY`), cross-device claim eligibility (`storage_mode == DURABLE_CONTROLLER && portable == true && checkpoint_version >= 2` + matching `format_version`, `runtime_version`, and `JobSpec.Requirements`), and `migrated_from_device_id` provenance in attempts, timelines, and audit events.
   - Cross-device verification semantics in [checkpoint.go](../../internal/checkpoint/checkpoint.go): `Binding.DeviceID` validates the checkpoint's *producing* `origin_device_id` during restore, while new segments/manifests produced after migration carry the resuming Worker's `device_id`.

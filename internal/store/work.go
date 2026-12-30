@@ -41,13 +41,48 @@ func offer(ctx context.Context, tx pgx.Tx, j Job, a Attempt, now time.Time) (*pb
 	}}}, nil
 }
 
+func originDeviceReadyForLocalResume(ctx context.Context, tx pgx.Tx, now time.Time, deviceID int64, spec *pb.JobSpec, cp Checkpoint) (bool, error) {
+	orig, err := scanDevice(tx.QueryRow(ctx, "SELECT "+deviceFields+" FROM devices WHERE id=$1", deviceID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !orig.fresh(now) || orig.Availability != "READY" {
+		return false, nil
+	}
+	var busy bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM attempts WHERE device=$1 AND state IN ('OFFERED','RUNNING','CHECKPOINTING'))", deviceID).Scan(&busy); err != nil {
+		return false, err
+	}
+	if busy {
+		return false, nil
+	}
+	var origCaps pb.Capabilities
+	if err := proto.Unmarshal(orig.Capabilities, &origCaps); err != nil {
+		return false, nil
+	}
+	resCPU, resMem, err := activeServiceReservations(ctx, tx, deviceID)
+	if err != nil {
+		return false, err
+	}
+	effCaps := scheduler.SubtractServiceCapacity(&origCaps, resCPU, resMem)
+	cc := origCaps.GetCheckpoint()
+	if cc == nil || cc.FormatVersion != cp.FormatVersion || cc.RuntimeVersion != cp.RuntimeVersion {
+		return false, nil
+	}
+	_, _, eligible := scheduler.SelectAssignment(spec, effCaps, origCaps.GetGpu().GetVersion(), cc.GetVersion(), origCaps.GetWorkspace().GetVersion(), origCaps.GetContainer().GetVersion(), now.Sub(*orig.Heartbeat), "")
+	return eligible, nil
+}
+
 func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkRequest) (out *pb.ClaimWorkResponse, err error) {
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		d, err := authorize(ctx, tx, now, w)
 		if err != nil {
 			return err
 		}
-		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointVersion || r.GetWorkspaceVersion() > scheduler.WorkspaceVersion || r.GetContainerVersion() > scheduler.ContainerVersion || r.GetCancelVersion() > scheduler.CancelVersion {
+		if r.GetGpuVersion() > scheduler.GPUVersion || r.GetCheckpointVersion() > scheduler.CheckpointMigrationVersion || r.GetWorkspaceVersion() > scheduler.WorkspaceVersion || r.GetContainerVersion() > scheduler.ContainerVersion || r.GetCancelVersion() > scheduler.CancelVersion {
 			return scheduler.Invalid()
 		}
 		if !d.fresh(now) {
@@ -72,9 +107,15 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			if err != nil {
 				return err
 			}
-			if spec.Checkpoint != nil && r.GetCheckpointVersion() != scheduler.CheckpointVersion {
-				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
-				return nil
+			if spec.Checkpoint != nil {
+				minCPVer := scheduler.CheckpointVersion
+				if spec.Checkpoint.Migratable || a.MigratedFromDevice != nil {
+					minCPVer = scheduler.CheckpointMigrationVersion
+				}
+				if r.GetCheckpointVersion() < minCPVer {
+					out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
+					return nil
+				}
 			}
 			if spec.Snapshot != nil && r.GetWorkspaceVersion() != scheduler.WorkspaceVersion {
 				out = noWork(pb.NoWorkReason_NO_WORK_REASON_SLOT_BUSY)
@@ -111,10 +152,15 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		if err != nil {
 			return err
 		}
-		var chosen *Job
-		var selected *string
-		var selectedRev *string
-		var selectedImage *string
+		type pickedCandidate struct {
+			job          Job
+			gpu          *string
+			profileRev   *string
+			imageDigest  *string
+			migratedFrom *int64
+		}
+		var localPick *pickedCandidate
+		var remotePick *pickedCandidate
 		for _, j := range candidates {
 			if j.State == "PAUSED" && j.CurrentCheckpoint == nil {
 				continue
@@ -129,7 +175,8 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			if err != nil {
 				return err
 			}
-			gpu, imgDigest, eligible := scheduler.SelectAssignment(spec.Proto(), effectiveCaps, r.GetGpuVersion(), r.GetCheckpointVersion(), r.GetWorkspaceVersion(), r.GetContainerVersion(), now.Sub(*d.Heartbeat), "")
+			protoSpec := spec.Proto()
+			gpu, imgDigest, eligible := scheduler.SelectAssignment(protoSpec, effectiveCaps, r.GetGpuVersion(), r.GetCheckpointVersion(), r.GetWorkspaceVersion(), r.GetContainerVersion(), now.Sub(*d.Heartbeat), "")
 			if !eligible {
 				continue
 			}
@@ -144,44 +191,94 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 					continue
 				}
 			}
+			var migratedFrom *int64
 			if j.CurrentCheckpoint != nil {
 				cp, err := loadCheckpoint(ctx, tx, *j.CurrentCheckpoint)
 				if err != nil {
 					return err
 				}
 				cc := caps.GetCheckpoint()
-				if cp.Device != w.ID || cc == nil || cc.FormatVersion != cp.FormatVersion || cc.RuntimeVersion != cp.RuntimeVersion {
+				if cc == nil || cc.FormatVersion != cp.FormatVersion || cc.RuntimeVersion != cp.RuntimeVersion {
 					continue
 				}
+				if cp.Device != w.ID {
+					if !cp.IsDurablePortable() || r.GetCheckpointVersion() < scheduler.CheckpointMigrationVersion || cc.Version < scheduler.CheckpointMigrationVersion {
+						continue
+					}
+					// Locality-first: if the originating device is READY, idle, and compatible,
+					// allow it to resume locally instead of migrating away.
+					origReady, err := originDeviceReadyForLocalResume(ctx, tx, now, cp.Device, protoSpec, cp)
+					if err != nil {
+						return err
+					}
+					if origReady {
+						continue
+					}
+					srcDev := cp.Device
+					migratedFrom = &srcDev
+				}
 			}
-			candidate := j
-			chosen = &candidate
+			pick := &pickedCandidate{job: j, migratedFrom: migratedFrom}
 			if gpu != "" {
-				selected = &gpu
+				g := gpu
+				pick.gpu = &g
 			}
 			if spec.ExecutionProfile != nil {
 				rev := spec.ExecutionProfile.Revision
-				selectedRev = &rev
+				pick.profileRev = &rev
 			}
 			if imgDigest != "" {
-				selectedImage = &imgDigest
+				img := imgDigest
+				pick.imageDigest = &img
 			}
-			break
+			if migratedFrom == nil {
+				localPick = pick
+				break
+			}
+			if remotePick == nil {
+				remotePick = pick
+			}
+		}
+		chosen := localPick
+		if chosen == nil {
+			chosen = remotePick
 		}
 		if chosen == nil {
 			out = noWork(pb.NoWorkReason_NO_WORK_REASON_NO_ELIGIBLE_JOB)
 			return nil
 		}
-		j := *chosen
+		j := chosen.job
 		if j.Fence >= scheduler.MaxID {
 			return scheduler.Precondition()
 		}
-		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration), GPU: selected, ResumeCheckpoint: j.CurrentCheckpoint, ProfileRevision: selectedRev, ImageDigest: selectedImage}
-		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id,resume_checkpoint,profile_revision,image_digest,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU, a.ResumeCheckpoint, a.ProfileRevision, a.ImageDigest, now).Scan(&a.ID); err != nil {
+		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration), GPU: chosen.gpu, ResumeCheckpoint: j.CurrentCheckpoint, ProfileRevision: chosen.profileRev, ImageDigest: chosen.imageDigest, MigratedFromDevice: chosen.migratedFrom}
+		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id,resume_checkpoint,profile_revision,image_digest,created_at,migrated_from_device) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU, a.ResumeCheckpoint, a.ProfileRevision, a.ImageDigest, now, a.MigratedFromDevice).Scan(&a.ID); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, "UPDATE jobs SET latest=$1,fence=$2,state='LEASED',pause_reason=NULL,unavailable_reason=NULL,updated_at=$3 WHERE id=$4", a.ID, a.Fence, now, j.ID); err != nil {
 			return err
+		}
+		if a.MigratedFromDevice != nil && a.ResumeCheckpoint != nil {
+			traceStr := ""
+			if j.TraceID != nil {
+				traceStr = *j.TraceID
+			}
+			pa := ""
+			if j.ProjectAlias != nil {
+				pa = *j.ProjectAlias
+			}
+			recordAuditEvent(ctx, tx, now, AuditInput{
+				ActorType: "system", Owner: j.Owner, Subject: j.Subject,
+				Action: "checkpoint.migrate", ResourceID: ID("J", j.ID), Outcome: "OFFERED",
+				Detail:       ID("C", *a.ResumeCheckpoint) + " " + ID("W", *a.MigratedFromDevice) + " -> " + ID("W", w.ID),
+				ProjectAlias: pa, SessionID: j.SessionID, TraceID: traceStr,
+				Metadata: map[string]any{
+					"source_device_id": ID("W", *a.MigratedFromDevice),
+					"target_device_id": ID("W", w.ID),
+					"checkpoint_id":    ID("C", *a.ResumeCheckpoint),
+					"attempt_id":       ID("A", a.ID),
+				},
+			})
 		}
 		out, err = offer(ctx, tx, j, a, now)
 		return err
@@ -340,11 +437,13 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 			nextJobState = "PAUSED"
 			reason := "MANUAL"
 			pauseReason = &reason
-			detail := "CHECKPOINT_UNAVAILABLE"
-			if r.Detail != nil {
-				detail = *r.Detail
+			if a.MigratedFromDevice == nil {
+				detail := "CHECKPOINT_UNAVAILABLE"
+				if r.Detail != nil {
+					detail = *r.Detail
+				}
+				unavailable = &detail
 			}
-			unavailable = &detail
 		} else if r.Reason == pb.DeclineReason_DECLINE_REASON_STAGING_FAILED || r.Reason == pb.DeclineReason_DECLINE_REASON_RUNTIME_UNAVAILABLE || r.Reason == pb.DeclineReason_DECLINE_REASON_PROFILE_UNAVAILABLE {
 			stagingFailures++
 			detail := r.Reason.String()[len("DECLINE_REASON_"):]
@@ -488,6 +587,9 @@ func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.C
 		if !r.GetConfirmedProcessExited() || !r.GetConfirmedFilesVerified() || !scheduler.ValidPauseReason(r.Reason) {
 			return scheduler.Invalid()
 		}
+		if r.GetCheckpointUploadId() == "" && r.GetPortable() {
+			return scheduler.Invalid()
+		}
 		spec, err := scheduler.ParseSpec(j.Spec)
 		if err != nil {
 			return err
@@ -540,7 +642,7 @@ func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.C
 			if err != nil {
 				return err
 			}
-			if prev.Device != w.ID || r.Manifest.ProcessedRecords < prev.ProcessedRecords {
+			if (prev.Device != w.ID && !(prev.StorageMode == "DURABLE_CONTROLLER" && prev.Portable)) || r.Manifest.ProcessedRecords < prev.ProcessedRecords {
 				return scheduler.Precondition()
 			}
 			nextGen = prev.Generation + 1
@@ -559,6 +661,41 @@ func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.C
 		effectiveReason := scheduler.PauseReason(r.Reason)
 		if j.PauseRequested || (a.PauseReason != nil && *a.PauseReason == "MANUAL") {
 			effectiveReason = "MANUAL"
+		}
+		var devCapsRaw []byte
+		if err := tx.QueryRow(ctx, "SELECT capabilities FROM devices WHERE id=$1", w.ID).Scan(&devCapsRaw); err != nil {
+			return err
+		}
+		var sourceOSPtr, sourceArchPtr *string
+		var sourceOSStr, sourceArchStr string
+		if len(devCapsRaw) > 0 {
+			var devCaps pb.Capabilities
+			if proto.Unmarshal(devCapsRaw, &devCaps) == nil {
+				if v := scheduler.OS(devCaps.Os); v == "WINDOWS" || v == "LINUX" {
+					sourceOSStr = v
+					sourceOSPtr = &sourceOSStr
+				}
+				if v := scheduler.Arch(devCaps.Architecture); v == "AMD64" || v == "ARM64" {
+					sourceArchStr = v
+					sourceArchPtr = &sourceArchStr
+				}
+			}
+		}
+		var durable *preparedDurableCheckpoint
+		storageMode := "LOCAL_ONLY"
+		portable := false
+		var manifestJSON []byte
+		var cpExpires *time.Time
+		if r.GetCheckpointUploadId() != "" {
+			durable, err = s.prepareDurableCheckpointOnCommit(ctx, tx, now, j, a, w.ID, nextGen, r)
+			if err != nil {
+				return err
+			}
+			storageMode = "DURABLE_CONTROLLER"
+			portable = durable.portable
+			manifestJSON = durable.manifestJSON
+			exp := durable.expiresAt
+			cpExpires = &exp
 		}
 		payload, err := proto.Marshal(canonical)
 		if err != nil {
@@ -579,18 +716,33 @@ func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.C
 			TotalBytes:       r.Manifest.TotalBytes,
 			PauseReason:      effectiveReason,
 			CreatedAt:        now,
+			StorageMode:      storageMode,
+			Portable:         portable,
+			SourceOS:         sourceOSStr,
+			SourceArch:       sourceArchStr,
+			ManifestJSON:     manifestJSON,
+			ExpiresAt:        cpExpires,
 		}
 		err = tx.QueryRow(ctx, `INSERT INTO checkpoints(
 			job,attempt,device,generation,format_version,runtime_version,
 			processed_records,total_records,input_digest,manifest_digest,
-			segment_count,total_bytes,pause_reason,created_at
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+			segment_count,total_bytes,pause_reason,created_at,
+			storage_mode,portable,source_os,source_arch,manifest_json,expires_at
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING id`,
 			cp.Job, cp.Attempt, cp.Device, cp.Generation, cp.FormatVersion, cp.RuntimeVersion,
 			cp.ProcessedRecords, cp.TotalRecords, cp.InputDigest, cp.ManifestDigest,
 			cp.SegmentCount, cp.TotalBytes, cp.PauseReason, cp.CreatedAt,
+			cp.StorageMode, cp.Portable, sourceOSPtr, sourceArchPtr, cp.ManifestJSON, cp.ExpiresAt,
 		).Scan(&cp.ID)
 		if err != nil {
 			return err
+		}
+		if durable != nil {
+			if err := attachDurableCheckpointOnCommit(ctx, tx, cp.ID, j.Owner, j.Subject, durable); err != nil {
+				return err
+			}
+			cp.DurableBlobCount = durable.blobCount
+			cp.DurableBytes = durable.durableBytes
 		}
 		stageMS, runMS, cpMS := attemptTimings(r.Timings)
 		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='CHECKPOINTED', committed_checkpoint=$1, pause_reason=$2, checkpoint_payload=$3, ack_job='PAUSED', completed_at=$4, staging_ms=$5, runtime_ms=$6, checkpoint_ms=$7 WHERE id=$8",
@@ -617,7 +769,13 @@ func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.C
 			ActorType: "worker", Owner: j.Owner, Subject: j.Subject,
 			Action: "checkpoint.commit", ResourceID: ID("J", j.ID), Outcome: effectiveReason,
 			Detail: ID("C", cp.ID), SessionID: j.SessionID, TraceID: traceStr,
-			Metadata: map[string]any{"processed_records": cp.ProcessedRecords, "total_records": cp.TotalRecords, "generation": cp.Generation},
+			Metadata: map[string]any{
+				"processed_records": cp.ProcessedRecords,
+				"total_records":     cp.TotalRecords,
+				"generation":        cp.Generation,
+				"storage_mode":      cp.StorageMode,
+				"portable":          cp.Portable,
+			},
 		})
 		out = &pb.CommitCheckpointResponse{
 			Replayed:     false,

@@ -489,11 +489,13 @@ class CheckpointHelper:
         next_generation: int = 1,
         prev_segments: Sequence[Segment] = (),
         start_record: int = 1,
+        source_device_id: Optional[str] = None,
     ) -> None:
         self.job_dir = job_dir
         self.job_id = job_id
         self.attempt_id = attempt_id
         self.device_id = device_id
+        self.source_device_id = source_device_id or device_id
         self.total_records = total_records
         self.request_file = request_file
         self.stage_dir = stage_dir
@@ -517,13 +519,16 @@ class CheckpointHelper:
         resume_manifest: str = "",
         resume_digest: str = "",
         resume_generation: int = 0,
+        source_device_id: Optional[str] = None,
     ) -> "CheckpointHelper":
         valid_job = validate_root(job_dir)
         valid_stage = validate_root(stage_dir)
+        effective_source_device = source_device_id or device_id
         if (
             not _JOB_ID_RE.match(job_id)
             or not _ATTEMPT_ID_RE.match(attempt_id)
             or not _DEVICE_ID_RE.match(device_id)
+            or not _DEVICE_ID_RE.match(effective_source_device)
         ):
             raise ValidationError("invalid job, attempt, or device ID")
         if total_records < 1 or total_records > MAX_BATCH_RECORDS:
@@ -537,7 +542,7 @@ class CheckpointHelper:
                 "manifests",
                 resume_manifest,
                 job_id=job_id,
-                device_id=device_id,
+                device_id=effective_source_device,
                 total_records=total_records,
                 input_digest=batch_input_digest(total_records),
                 manifest_digest=resume_digest,
@@ -557,6 +562,7 @@ class CheckpointHelper:
             next_generation=next_gen,
             prev_segments=prev_segments,
             start_record=start_rec,
+            source_device_id=effective_source_device,
         )
 
     def should_checkpoint(self) -> bool:

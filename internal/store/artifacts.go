@@ -46,7 +46,7 @@ func (s *Store) checkQuota(ctx context.Context, tx pgx.Tx, now time.Time, owner,
 	if additional <= 0 {
 		return nil
 	}
-	var subjectBlobs, subjectUp, subjectArt int64
+	var subjectBlobs, subjectUp, subjectArt, subjectCP int64
 	if err := tx.QueryRow(ctx, "SELECT COALESCE(SUM(size),0) FROM blobs WHERE owner=$1 AND subject=$2", owner, subject).Scan(&subjectBlobs); err != nil {
 		return err
 	}
@@ -56,10 +56,13 @@ func (s *Store) checkQuota(ctx context.Context, tx pgx.Tx, now time.Time, owner,
 	if err := tx.QueryRow(ctx, "SELECT COALESCE(SUM(size),0) FROM artifact_uploads WHERE owner=$1 AND subject=$2 AND state IN ('OPEN','STAGED') AND expires_at > $3", owner, subject, now).Scan(&subjectArt); err != nil {
 		return err
 	}
-	if subjectBlobs+subjectUp+subjectArt+additional > s.storage.SubjectQuotaBytes {
+	if err := tx.QueryRow(ctx, "SELECT COALESCE(SUM(reserved_bytes),0) FROM checkpoint_uploads WHERE owner=$1 AND subject=$2 AND state='OPEN' AND expires_at > $3", owner, subject, now).Scan(&subjectCP); err != nil {
+		return err
+	}
+	if subjectBlobs+subjectUp+subjectArt+subjectCP+additional > s.storage.SubjectQuotaBytes {
 		return ErrQuotaExceeded
 	}
-	var globalBlobs, globalUp, globalArt int64
+	var globalBlobs, globalUp, globalArt, globalCP int64
 	if err := tx.QueryRow(ctx, "SELECT COALESCE(SUM(size),0) FROM blobs").Scan(&globalBlobs); err != nil {
 		return err
 	}
@@ -69,7 +72,10 @@ func (s *Store) checkQuota(ctx context.Context, tx pgx.Tx, now time.Time, owner,
 	if err := tx.QueryRow(ctx, "SELECT COALESCE(SUM(size),0) FROM artifact_uploads WHERE state IN ('OPEN','STAGED') AND expires_at > $1", now).Scan(&globalArt); err != nil {
 		return err
 	}
-	if globalBlobs+globalUp+globalArt+additional > s.storage.GlobalBudgetBytes {
+	if err := tx.QueryRow(ctx, "SELECT COALESCE(SUM(reserved_bytes),0) FROM checkpoint_uploads WHERE state='OPEN' AND expires_at > $1", now).Scan(&globalCP); err != nil {
+		return err
+	}
+	if globalBlobs+globalUp+globalArt+globalCP+additional > s.storage.GlobalBudgetBytes {
 		return ErrQuotaExceeded
 	}
 	return nil
@@ -1300,14 +1306,16 @@ func (s *Store) CommitArtifact(ctx context.Context, w identity.Worker, r *pb.Com
 // --- Retention, Cleanup, and Restore Verification ---
 
 type CleanupStats struct {
-	ExpiredSessions     int
-	ExpiredArtUploads   int
-	DeletedSnapshots    int
-	DeletedArtifacts    int
-	DeletedBlobs        int
-	SkippedPinnedBlobs  int
-	RemovedOrphanStages int
-	RemovedOrphanBlobs  int
+	ExpiredSessions          int
+	ExpiredArtUploads        int
+	ExpiredCheckpointUploads int
+	DeletedSnapshots         int
+	DeletedArtifacts         int
+	CleanedCheckpoints       int
+	DeletedBlobs             int
+	SkippedPinnedBlobs       int
+	RemovedOrphanStages      int
+	RemovedOrphanBlobs       int
 	// Agent session retention (same window as audit events).
 	ClearedSessionStates int
 	PurgedAgentSessions  int
@@ -1452,14 +1460,29 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 			stats.DeletedSnapshots++
 		}
 
+		// 4b. Expire abandoned checkpoint uploads and GC superseded/terminal/expired durable checkpoint links.
+		if err := s.cleanupCheckpointStorage(ctx, tx, now, &stagesToRemove, &stats); err != nil {
+			return err
+		}
+		protectedCPBlobs, err := collectOpenCheckpointUploadBlobs(ctx, tx)
+		if err != nil {
+			return err
+		}
+
 		// 5. Recheck blob references and remove unreferenced blobs (skipping pinned keys).
 		rows, err = tx.Query(ctx, `SELECT b.owner, b.subject, b.sha256, b.storage_key FROM blobs b
 			WHERE NOT EXISTS (SELECT 1 FROM snapshot_blobs sb WHERE sb.owner=b.owner AND sb.subject=b.subject AND sb.sha256=b.sha256)
 			  AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.owner=b.owner AND a.subject=b.subject AND a.sha256=b.sha256)
+			  AND NOT EXISTS (SELECT 1 FROM checkpoint_blobs cb WHERE cb.owner=b.owner AND cb.subject=b.subject AND cb.sha256=b.sha256)
 			  AND NOT EXISTS (
 			      SELECT 1 FROM upload_sessions u
 			      JOIN upload_session_blobs usb ON usb.session_id = u.id
 			      WHERE u.owner=b.owner AND u.subject=b.subject AND u.state='OPEN' AND usb.sha256=b.sha256
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM checkpoint_uploads cu
+			      JOIN checkpoint_upload_blobs cub ON cub.upload_id = cu.id
+			      WHERE cu.owner=b.owner AND cu.subject=b.subject AND cu.state='OPEN' AND cub.sha256=b.sha256
 			  )`)
 		if err != nil {
 			return err
@@ -1473,6 +1496,9 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 			if err := rows.Scan(&c.owner, &c.subject, &c.sha, &c.key); err != nil {
 				rows.Close()
 				return err
+			}
+			if protectedCPBlobs[c.owner+"\x00"+c.subject+"\x00"+c.sha] {
+				continue
 			}
 			blobCands = append(blobCands, c)
 		}
@@ -1534,6 +1560,21 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 				liveStages[k] = true
 			}
 			r2.Close()
+			r2b, err := tx.Query(ctx, `SELECT cub.staging_key FROM checkpoint_upload_blobs cub
+				JOIN checkpoint_uploads cu ON cu.id = cub.upload_id
+				WHERE cu.state='OPEN' AND cub.published=false`)
+			if err != nil {
+				return err
+			}
+			for r2b.Next() {
+				var k string
+				if err := r2b.Scan(&k); err != nil {
+					r2b.Close()
+					return err
+				}
+				liveStages[k] = true
+			}
+			r2b.Close()
 			r3, err := tx.Query(ctx, "SELECT storage_key FROM blobs")
 			if err != nil {
 				return err
@@ -1571,13 +1612,15 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 }
 
 type VerifyStats struct {
-	BlobsVerified     int `json:"blobs_verified"`
-	SnapshotsVerified int `json:"snapshots_verified"`
-	ArtifactsVerified int `json:"artifacts_verified"`
+	BlobsVerified       int `json:"blobs_verified"`
+	SnapshotsVerified   int `json:"snapshots_verified"`
+	ArtifactsVerified   int `json:"artifacts_verified"`
+	CheckpointsVerified int `json:"checkpoints_verified"`
 }
 
-// VerifyStorageIntegrity verifies every live blob, snapshot reference, and
-// committed artifact in PostgreSQL against the restored persistent volume.
+// VerifyStorageIntegrity verifies every live blob, snapshot reference,
+// committed artifact, and durable checkpoint blob in PostgreSQL against the
+// restored persistent volume.
 func (s *Store) VerifyStorageIntegrity(ctx context.Context) (stats VerifyStats, err error) {
 	if s.storage.Volume == nil {
 		return stats, ErrStorageUnavailable
@@ -1588,6 +1631,7 @@ func (s *Store) VerifyStorageIntegrity(ctx context.Context) (stats VerifyStats, 
 		sha  string
 	}
 	var blobs []blobRow
+	var cpBlobs []checkpointBlobVerifyRow
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
 		rows, err := tx.Query(ctx, "SELECT storage_key, size, sha256 FROM blobs ORDER BY storage_key")
 		if err != nil {
@@ -1608,16 +1652,33 @@ func (s *Store) VerifyStorageIntegrity(ctx context.Context) (stats VerifyStats, 
 		if err := tx.QueryRow(ctx, "SELECT count(*) FROM artifacts WHERE committed=true").Scan(&stats.ArtifactsVerified); err != nil {
 			return err
 		}
+		cpBlobs, err = collectCheckpointBlobsForVerify(ctx, tx)
+		if err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
 		return stats, err
 	}
+	verifiedKeys := make(map[string]bool, len(blobs))
 	for _, b := range blobs {
 		if err := s.storage.Volume.VerifyBlob(b.key, b.size, b.sha); err != nil {
 			return stats, err
 		}
+		verifiedKeys[b.key] = true
 		stats.BlobsVerified++
 	}
+	verifiedCPs := map[int64]bool{}
+	for _, cb := range cpBlobs {
+		if !verifiedKeys[cb.storageKey] {
+			if err := s.storage.Volume.VerifyBlob(cb.storageKey, cb.size, cb.sha256); err != nil {
+				return stats, err
+			}
+			verifiedKeys[cb.storageKey] = true
+		}
+		verifiedCPs[cb.checkpointID] = true
+	}
+	stats.CheckpointsVerified = len(verifiedCPs)
 	return stats, nil
 }

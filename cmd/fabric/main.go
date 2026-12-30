@@ -59,18 +59,25 @@ type checkpointInfo struct {
 	InputDigest      string `json:"input_digest"`
 	ManifestDigest   string `json:"manifest_digest"`
 	Generation       uint32 `json:"generation"`
+	StorageMode      string `json:"storage_mode"`
+	Portable         bool   `json:"portable"`
+	SourceOS         string `json:"source_os"`
+	SourceArch       string `json:"source_arch"`
+	DurableBlobCount int    `json:"durable_blob_count"`
+	DurableBytes     int64  `json:"durable_bytes"`
 }
 type attempt struct {
-	ID                  string `json:"attempt_id"`
-	Worker              string `json:"worker_id"`
-	FencingToken        string `json:"fencing_token"`
-	State               string
-	Result              *result
-	DeclineReason       string `json:"decline_reason"`
-	DeclineDetail       string `json:"decline_detail"`
-	SelectedGPU         string `json:"selected_gpu_id"`
-	ResumeCheckpoint    string `json:"resume_checkpoint_id"`
-	CommittedCheckpoint string `json:"committed_checkpoint_id"`
+	ID                   string `json:"attempt_id"`
+	Worker               string `json:"worker_id"`
+	FencingToken         string `json:"fencing_token"`
+	State                string
+	Result               *result
+	DeclineReason        string `json:"decline_reason"`
+	DeclineDetail        string `json:"decline_detail"`
+	SelectedGPU          string `json:"selected_gpu_id"`
+	ResumeCheckpoint     string `json:"resume_checkpoint_id"`
+	CommittedCheckpoint  string `json:"committed_checkpoint_id"`
+	MigratedFromDeviceID string `json:"migrated_from_device_id"`
 }
 
 var errUsage = errors.New("invalid command arguments")
@@ -128,7 +135,7 @@ func randomKey() (string, error) {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("fabric init <client|worker> | version | devices | jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C] | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id> | dashboard")
+		fmt.Println("fabric init <client|worker> | version | devices | jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C] | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> [--migratable] | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | eval <replay|suite|list|inspect> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id> | inspect <id> | dashboard")
 		return nil
 	}
 	if args[0] == "version" {
@@ -137,6 +144,9 @@ func run(args []string) error {
 	}
 	if args[0] == "init" {
 		return runInit(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
+	if args[0] == "eval" && len(args) >= 2 && args[1] == "suite" {
+		return runEvalSuite(args[2:])
 	}
 	if args[0] == "dashboard" {
 		fmt.Println("Run the loopback-only Owner Web Dashboard with:")
@@ -253,9 +263,9 @@ func run(args []string) error {
 			fmt.Printf("Next cursor: %s\n", list.NextCursor)
 		}
 		return nil
-	case "job":
+	case "job", "inspect":
 		if len(args) != 2 {
-			return fmt.Errorf("%w: fabric job <id>", errUsage)
+			return fmt.Errorf("%w: fabric %s <id>", errUsage, args[0])
 		}
 		if _, err = scheduler.ParseID(args[1], 'J'); err != nil {
 			return err
@@ -321,6 +331,16 @@ func run(args []string) error {
 		if cp := job.CurrentCheckpoint; cp != nil {
 			fmt.Printf("Progress: %d/%d records\n", cp.ProcessedRecords, cp.TotalRecords)
 			fmt.Printf("Checkpoint: %s (gen %d, attempt %s, device %s, digest %s)\n", cp.ID, cp.Generation, cp.SourceAttemptID, cp.DeviceID, cp.ManifestDigest)
+			if cp.StorageMode != "" || cp.Portable || cp.SourceOS != "" || cp.DurableBlobCount > 0 {
+				fmt.Printf("Checkpoint portability: storage_mode=%s portable=%t", cp.StorageMode, cp.Portable)
+				if cp.SourceOS != "" || cp.SourceArch != "" {
+					fmt.Printf(" source=%s/%s", cp.SourceOS, cp.SourceArch)
+				}
+				if cp.DurableBlobCount > 0 || cp.DurableBytes > 0 {
+					fmt.Printf(" durable_blobs=%d durable_bytes=%d", cp.DurableBlobCount, cp.DurableBytes)
+				}
+				fmt.Println()
+			}
 		}
 		if a := job.Latest; a != nil {
 			fmt.Printf("Attempt %s %s on %s\n", a.ID, a.State, a.Worker)
@@ -329,6 +349,9 @@ func run(args []string) error {
 			}
 			if a.ResumeCheckpoint != "" {
 				fmt.Println("Resumed from:", a.ResumeCheckpoint)
+			}
+			if a.MigratedFromDeviceID != "" {
+				fmt.Println("Migrated from device:", a.MigratedFromDeviceID)
 			}
 			if a.CommittedCheckpoint != "" {
 				fmt.Println("Committed checkpoint:", a.CommittedCheckpoint)
@@ -478,6 +501,8 @@ func run(args []string) error {
 		return runMonitor(ctx, client.NewAgentClient(h, token), args[1:])
 	case "services":
 		return runServices(ctx, client.NewAgentClient(h, token), args[1:])
+	case "eval":
+		return runEvalOnline(ctx, client.NewAgentClient(h, token), args[1:])
 	case "audit":
 		var action, subject string
 		limit := 50
@@ -553,15 +578,26 @@ func run(args []string) error {
 				spec.Requirements.OS, spec.Requirements.Arch, spec.Requirements.Memory = "WINDOWS", "AMD64", 256
 				spec.Requirements.GPU = &scheduler.GPURequirements{Version: scheduler.GPUVersion, Runtime: scheduler.GPURuntime, MinVRAM: scheduler.MinGPUVRAM}
 			case "batch":
-				if len(args) != 3 {
-					return fmt.Errorf("%w: fabric run batch <records>", errUsage)
+				var batchArgs []string
+				migratable := false
+				for _, tok := range args[2:] {
+					if tok == "--migratable" {
+						migratable = true
+						continue
+					}
+					batchArgs = append(batchArgs, tok)
 				}
-				_, err = demo.BatchArguments(args[2:])
+				if len(batchArgs) != 1 {
+					return fmt.Errorf("%w: fabric run batch <records> [--migratable]", errUsage)
+				}
+				_, err = demo.BatchArguments(batchArgs)
+				spec.Arguments = batchArgs
 				spec.Timeout = 300
 				spec.Checkpoint = &scheduler.CheckpointPolicy{
 					Version:        scheduler.CheckpointVersion,
 					FormatVersion:  scheduler.CheckpointFormatVersion,
 					RuntimeVersion: scheduler.CheckpointRuntimeVersion,
+					Migratable:     migratable,
 				}
 			default:
 				return fmt.Errorf("%w: fabric run sum <start> <end> | fabric run gpu_demo <elements> <rounds> | fabric run batch <records>", errUsage)

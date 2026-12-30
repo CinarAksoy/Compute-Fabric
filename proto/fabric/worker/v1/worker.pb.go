@@ -370,6 +370,55 @@ func (PauseReason) EnumDescriptor() ([]byte, []int) {
 	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{5}
 }
 
+type CheckpointStorageMode int32
+
+const (
+	CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_UNSPECIFIED        CheckpointStorageMode = 0
+	CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_LOCAL_ONLY         CheckpointStorageMode = 1
+	CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER CheckpointStorageMode = 2
+)
+
+// Enum value maps for CheckpointStorageMode.
+var (
+	CheckpointStorageMode_name = map[int32]string{
+		0: "CHECKPOINT_STORAGE_MODE_UNSPECIFIED",
+		1: "CHECKPOINT_STORAGE_MODE_LOCAL_ONLY",
+		2: "CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER",
+	}
+	CheckpointStorageMode_value = map[string]int32{
+		"CHECKPOINT_STORAGE_MODE_UNSPECIFIED":        0,
+		"CHECKPOINT_STORAGE_MODE_LOCAL_ONLY":         1,
+		"CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER": 2,
+	}
+)
+
+func (x CheckpointStorageMode) Enum() *CheckpointStorageMode {
+	p := new(CheckpointStorageMode)
+	*p = x
+	return p
+}
+
+func (x CheckpointStorageMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CheckpointStorageMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_fabric_worker_v1_worker_proto_enumTypes[6].Descriptor()
+}
+
+func (CheckpointStorageMode) Type() protoreflect.EnumType {
+	return &file_fabric_worker_v1_worker_proto_enumTypes[6]
+}
+
+func (x CheckpointStorageMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use CheckpointStorageMode.Descriptor instead.
+func (CheckpointStorageMode) EnumDescriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{6}
+}
+
 type NoWorkReason int32
 
 const (
@@ -409,11 +458,11 @@ func (x NoWorkReason) String() string {
 }
 
 func (NoWorkReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_fabric_worker_v1_worker_proto_enumTypes[6].Descriptor()
+	return file_fabric_worker_v1_worker_proto_enumTypes[7].Descriptor()
 }
 
 func (NoWorkReason) Type() protoreflect.EnumType {
-	return &file_fabric_worker_v1_worker_proto_enumTypes[6]
+	return &file_fabric_worker_v1_worker_proto_enumTypes[7]
 }
 
 func (x NoWorkReason) Number() protoreflect.EnumNumber {
@@ -422,7 +471,7 @@ func (x NoWorkReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NoWorkReason.Descriptor instead.
 func (NoWorkReason) EnumDescriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{6}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{7}
 }
 
 type DeclineReason int32
@@ -482,11 +531,11 @@ func (x DeclineReason) String() string {
 }
 
 func (DeclineReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_fabric_worker_v1_worker_proto_enumTypes[7].Descriptor()
+	return file_fabric_worker_v1_worker_proto_enumTypes[8].Descriptor()
 }
 
 func (DeclineReason) Type() protoreflect.EnumType {
-	return &file_fabric_worker_v1_worker_proto_enumTypes[7]
+	return &file_fabric_worker_v1_worker_proto_enumTypes[8]
 }
 
 func (x DeclineReason) Number() protoreflect.EnumNumber {
@@ -495,7 +544,7 @@ func (x DeclineReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DeclineReason.Descriptor instead.
 func (DeclineReason) EnumDescriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{7}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{8}
 }
 
 type ResultOutcome int32
@@ -543,11 +592,11 @@ func (x ResultOutcome) String() string {
 }
 
 func (ResultOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_fabric_worker_v1_worker_proto_enumTypes[8].Descriptor()
+	return file_fabric_worker_v1_worker_proto_enumTypes[9].Descriptor()
 }
 
 func (ResultOutcome) Type() protoreflect.EnumType {
-	return &file_fabric_worker_v1_worker_proto_enumTypes[8]
+	return &file_fabric_worker_v1_worker_proto_enumTypes[9]
 }
 
 func (x ResultOutcome) Number() protoreflect.EnumNumber {
@@ -556,7 +605,7 @@ func (x ResultOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResultOutcome.Descriptor instead.
 func (ResultOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{8}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{9}
 }
 
 type ServicePolicyMode int32
@@ -595,11 +644,11 @@ func (x ServicePolicyMode) String() string {
 }
 
 func (ServicePolicyMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_fabric_worker_v1_worker_proto_enumTypes[9].Descriptor()
+	return file_fabric_worker_v1_worker_proto_enumTypes[10].Descriptor()
 }
 
 func (ServicePolicyMode) Type() protoreflect.EnumType {
-	return &file_fabric_worker_v1_worker_proto_enumTypes[9]
+	return &file_fabric_worker_v1_worker_proto_enumTypes[10]
 }
 
 func (x ServicePolicyMode) Number() protoreflect.EnumNumber {
@@ -608,7 +657,7 @@ func (x ServicePolicyMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ServicePolicyMode.Descriptor instead.
 func (ServicePolicyMode) EnumDescriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{9}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{10}
 }
 
 type ServiceState int32
@@ -662,11 +711,11 @@ func (x ServiceState) String() string {
 }
 
 func (ServiceState) Descriptor() protoreflect.EnumDescriptor {
-	return file_fabric_worker_v1_worker_proto_enumTypes[10].Descriptor()
+	return file_fabric_worker_v1_worker_proto_enumTypes[11].Descriptor()
 }
 
 func (ServiceState) Type() protoreflect.EnumType {
-	return &file_fabric_worker_v1_worker_proto_enumTypes[10]
+	return &file_fabric_worker_v1_worker_proto_enumTypes[11]
 }
 
 func (x ServiceState) Number() protoreflect.EnumNumber {
@@ -675,7 +724,7 @@ func (x ServiceState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ServiceState.Descriptor instead.
 func (ServiceState) EnumDescriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{10}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{11}
 }
 
 type ServiceDesiredState int32
@@ -711,11 +760,11 @@ func (x ServiceDesiredState) String() string {
 }
 
 func (ServiceDesiredState) Descriptor() protoreflect.EnumDescriptor {
-	return file_fabric_worker_v1_worker_proto_enumTypes[11].Descriptor()
+	return file_fabric_worker_v1_worker_proto_enumTypes[12].Descriptor()
 }
 
 func (ServiceDesiredState) Type() protoreflect.EnumType {
-	return &file_fabric_worker_v1_worker_proto_enumTypes[11]
+	return &file_fabric_worker_v1_worker_proto_enumTypes[12]
 }
 
 func (x ServiceDesiredState) Number() protoreflect.EnumNumber {
@@ -724,7 +773,7 @@ func (x ServiceDesiredState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ServiceDesiredState.Descriptor instead.
 func (ServiceDesiredState) EnumDescriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{11}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{12}
 }
 
 type ServiceRestartPolicy int32
@@ -763,11 +812,11 @@ func (x ServiceRestartPolicy) String() string {
 }
 
 func (ServiceRestartPolicy) Descriptor() protoreflect.EnumDescriptor {
-	return file_fabric_worker_v1_worker_proto_enumTypes[12].Descriptor()
+	return file_fabric_worker_v1_worker_proto_enumTypes[13].Descriptor()
 }
 
 func (ServiceRestartPolicy) Type() protoreflect.EnumType {
-	return &file_fabric_worker_v1_worker_proto_enumTypes[12]
+	return &file_fabric_worker_v1_worker_proto_enumTypes[13]
 }
 
 func (x ServiceRestartPolicy) Number() protoreflect.EnumNumber {
@@ -776,7 +825,7 @@ func (x ServiceRestartPolicy) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ServiceRestartPolicy.Descriptor instead.
 func (ServiceRestartPolicy) EnumDescriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{12}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{13}
 }
 
 type CommandWorkspace struct {
@@ -1193,7 +1242,7 @@ func (x *WorkspaceCapabilities) GetMaxArtifactBytes() uint64 {
 
 type CheckpointCapabilities struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	Version        uint32                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`                                     // Exactly 1.
+	Version        uint32                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`                                     // 1 for local checkpoints; 2 for durable cross-device migration.
 	FormatVersion  uint32                 `protobuf:"varint,2,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`    // Exactly 1.
 	RuntimeVersion uint32                 `protobuf:"varint,3,opt,name=runtime_version,json=runtimeVersion,proto3" json:"runtime_version,omitempty"` // Exactly 1.
 	unknownFields  protoimpl.UnknownFields
@@ -1604,6 +1653,7 @@ type CheckpointPolicy struct {
 	Version        uint32                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`                                     // Exactly 1.
 	FormatVersion  uint32                 `protobuf:"varint,2,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`    // Exactly 1.
 	RuntimeVersion uint32                 `protobuf:"varint,3,opt,name=runtime_version,json=runtimeVersion,proto3" json:"runtime_version,omitempty"` // Exactly 1.
+	Migratable     *bool                  `protobuf:"varint,4,opt,name=migratable,proto3,oneof" json:"migratable,omitempty"`                         // Opt-in durable cross-device checkpoint migration (Step 19).
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -1657,6 +1707,13 @@ func (x *CheckpointPolicy) GetRuntimeVersion() uint32 {
 		return x.RuntimeVersion
 	}
 	return 0
+}
+
+func (x *CheckpointPolicy) GetMigratable() bool {
+	if x != nil && x.Migratable != nil {
+		return *x.Migratable
+	}
+	return false
 }
 
 type SnapshotRef struct {
@@ -1908,6 +1965,12 @@ type CheckpointRef struct {
 	InputDigest      string                 `protobuf:"bytes,9,opt,name=input_digest,json=inputDigest,proto3" json:"input_digest,omitempty"`           // 64 lowercase hex SHA-256.
 	ManifestDigest   string                 `protobuf:"bytes,10,opt,name=manifest_digest,json=manifestDigest,proto3" json:"manifest_digest,omitempty"` // 64 lowercase hex SHA-256.
 	Generation       uint32                 `protobuf:"varint,11,opt,name=generation,proto3" json:"generation,omitempty"`                              // 1..20.
+	StorageMode      *CheckpointStorageMode `protobuf:"varint,12,opt,name=storage_mode,json=storageMode,proto3,enum=fabric.worker.v1.CheckpointStorageMode,oneof" json:"storage_mode,omitempty"`
+	Portable         *bool                  `protobuf:"varint,13,opt,name=portable,proto3,oneof" json:"portable,omitempty"`
+	SourceOs         *OperatingSystem       `protobuf:"varint,14,opt,name=source_os,json=sourceOs,proto3,enum=fabric.worker.v1.OperatingSystem,oneof" json:"source_os,omitempty"`
+	SourceArch       *Architecture          `protobuf:"varint,15,opt,name=source_arch,json=sourceArch,proto3,enum=fabric.worker.v1.Architecture,oneof" json:"source_arch,omitempty"`
+	DurableBlobCount *uint32                `protobuf:"varint,16,opt,name=durable_blob_count,json=durableBlobCount,proto3,oneof" json:"durable_blob_count,omitempty"`
+	DurableBytes     *uint64                `protobuf:"varint,17,opt,name=durable_bytes,json=durableBytes,proto3,oneof" json:"durable_bytes,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -2015,6 +2078,48 @@ func (x *CheckpointRef) GetManifestDigest() string {
 func (x *CheckpointRef) GetGeneration() uint32 {
 	if x != nil {
 		return x.Generation
+	}
+	return 0
+}
+
+func (x *CheckpointRef) GetStorageMode() CheckpointStorageMode {
+	if x != nil && x.StorageMode != nil {
+		return *x.StorageMode
+	}
+	return CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_UNSPECIFIED
+}
+
+func (x *CheckpointRef) GetPortable() bool {
+	if x != nil && x.Portable != nil {
+		return *x.Portable
+	}
+	return false
+}
+
+func (x *CheckpointRef) GetSourceOs() OperatingSystem {
+	if x != nil && x.SourceOs != nil {
+		return *x.SourceOs
+	}
+	return OperatingSystem_OPERATING_SYSTEM_UNSPECIFIED
+}
+
+func (x *CheckpointRef) GetSourceArch() Architecture {
+	if x != nil && x.SourceArch != nil {
+		return *x.SourceArch
+	}
+	return Architecture_ARCHITECTURE_UNSPECIFIED
+}
+
+func (x *CheckpointRef) GetDurableBlobCount() uint32 {
+	if x != nil && x.DurableBlobCount != nil {
+		return *x.DurableBlobCount
+	}
+	return 0
+}
+
+func (x *CheckpointRef) GetDurableBytes() uint64 {
+	if x != nil && x.DurableBytes != nil {
+		return *x.DurableBytes
 	}
 	return 0
 }
@@ -2259,7 +2364,7 @@ func (x *HeartbeatResponse) GetCancelRequestedAttempt() *AttemptRef {
 type ClaimWorkRequest struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	GpuVersion        uint32                 `protobuf:"varint,1,opt,name=gpu_version,json=gpuVersion,proto3" json:"gpu_version,omitempty"`                      // 0 for legacy/CPU-only; 1 for GPU v1.
-	CheckpointVersion uint32                 `protobuf:"varint,2,opt,name=checkpoint_version,json=checkpointVersion,proto3" json:"checkpoint_version,omitempty"` // 0 for legacy; 1 for cooperative checkpoint v1.
+	CheckpointVersion uint32                 `protobuf:"varint,2,opt,name=checkpoint_version,json=checkpointVersion,proto3" json:"checkpoint_version,omitempty"` // 0 for legacy; 1 for cooperative checkpoint v1; 2 for durable cross-device migration.
 	WorkspaceVersion  uint32                 `protobuf:"varint,3,opt,name=workspace_version,json=workspaceVersion,proto3" json:"workspace_version,omitempty"`    // 0 for legacy; 1 for workspace snapshots & artifacts v1.
 	ContainerVersion  uint32                 `protobuf:"varint,4,opt,name=container_version,json=containerVersion,proto3" json:"container_version,omitempty"`    // 0 for legacy; 1 for isolated container execution profiles v1.
 	CancelVersion     uint32                 `protobuf:"varint,5,opt,name=cancel_version,json=cancelVersion,proto3" json:"cancel_version,omitempty"`             // 0 for legacy; 1 for explicit job cancellation v1.
@@ -3587,7 +3692,9 @@ type CommitCheckpointRequest struct {
 	ConfirmedProcessExited *bool                  `protobuf:"varint,3,opt,name=confirmed_process_exited,json=confirmedProcessExited,proto3,oneof" json:"confirmed_process_exited,omitempty"` // Must be explicitly true.
 	ConfirmedFilesVerified *bool                  `protobuf:"varint,4,opt,name=confirmed_files_verified,json=confirmedFilesVerified,proto3,oneof" json:"confirmed_files_verified,omitempty"` // Must be explicitly true.
 	Manifest               *CheckpointManifest    `protobuf:"bytes,5,opt,name=manifest,proto3" json:"manifest,omitempty"`
-	Timings                *AttemptTimings        `protobuf:"bytes,6,opt,name=timings,proto3" json:"timings,omitempty"` // Optional Worker-measured phase durations (additive Step 12).
+	Timings                *AttemptTimings        `protobuf:"bytes,6,opt,name=timings,proto3" json:"timings,omitempty"`                                                         // Optional Worker-measured phase durations (additive Step 12).
+	CheckpointUploadId     *string                `protobuf:"bytes,7,opt,name=checkpoint_upload_id,json=checkpointUploadId,proto3,oneof" json:"checkpoint_upload_id,omitempty"` // ^CU[1-9][0-9]{0,17}$ when committing durable Controller checkpoint (Step 19).
+	Portable               *bool                  `protobuf:"varint,8,opt,name=portable,proto3,oneof" json:"portable,omitempty"`                                                // Explicit portability declaration for durable checkpoints (Step 19).
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -3664,6 +3771,20 @@ func (x *CommitCheckpointRequest) GetTimings() *AttemptTimings {
 	return nil
 }
 
+func (x *CommitCheckpointRequest) GetCheckpointUploadId() string {
+	if x != nil && x.CheckpointUploadId != nil {
+		return *x.CheckpointUploadId
+	}
+	return ""
+}
+
+func (x *CommitCheckpointRequest) GetPortable() bool {
+	if x != nil && x.Portable != nil {
+		return *x.Portable
+	}
+	return false
+}
+
 type CommitCheckpointResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Replayed      bool                   `protobuf:"varint,1,opt,name=replayed,proto3" json:"replayed,omitempty"`
@@ -3732,6 +3853,710 @@ func (x *CommitCheckpointResponse) GetCheckpoint() *CheckpointRef {
 	return nil
 }
 
+type CheckpointBlobDescriptor struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`     // Canonical manifest or segment filename.
+	Sha256        string                 `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"` // 64 lowercase hex SHA-256.
+	Size          uint64                 `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`    // Byte size.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CheckpointBlobDescriptor) Reset() {
+	*x = CheckpointBlobDescriptor{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckpointBlobDescriptor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckpointBlobDescriptor) ProtoMessage() {}
+
+func (x *CheckpointBlobDescriptor) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckpointBlobDescriptor.ProtoReflect.Descriptor instead.
+func (*CheckpointBlobDescriptor) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *CheckpointBlobDescriptor) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CheckpointBlobDescriptor) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *CheckpointBlobDescriptor) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+type CheckpointMissingBlob struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Sha256          string                 `protobuf:"bytes,1,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Size            uint64                 `protobuf:"varint,2,opt,name=size,proto3" json:"size,omitempty"`
+	ConfirmedOffset uint64                 `protobuf:"varint,3,opt,name=confirmed_offset,json=confirmedOffset,proto3" json:"confirmed_offset,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *CheckpointMissingBlob) Reset() {
+	*x = CheckpointMissingBlob{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckpointMissingBlob) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckpointMissingBlob) ProtoMessage() {}
+
+func (x *CheckpointMissingBlob) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckpointMissingBlob.ProtoReflect.Descriptor instead.
+func (*CheckpointMissingBlob) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *CheckpointMissingBlob) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *CheckpointMissingBlob) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *CheckpointMissingBlob) GetConfirmedOffset() uint64 {
+	if x != nil {
+		return x.ConfirmedOffset
+	}
+	return 0
+}
+
+type BeginCheckpointUploadRequest struct {
+	state          protoimpl.MessageState      `protogen:"open.v1"`
+	Attempt        *AttemptRef                 `protobuf:"bytes,1,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	ManifestDigest string                      `protobuf:"bytes,2,opt,name=manifest_digest,json=manifestDigest,proto3" json:"manifest_digest,omitempty"` // 64 lowercase hex SHA-256 of canonical manifest JSON.
+	ManifestSize   uint64                      `protobuf:"varint,3,opt,name=manifest_size,json=manifestSize,proto3" json:"manifest_size,omitempty"`      // Byte size of canonical manifest JSON.
+	Segments       []*CheckpointBlobDescriptor `protobuf:"bytes,4,rep,name=segments,proto3" json:"segments,omitempty"`                                   // Immutable segment descriptors.
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *BeginCheckpointUploadRequest) Reset() {
+	*x = BeginCheckpointUploadRequest{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[43]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginCheckpointUploadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginCheckpointUploadRequest) ProtoMessage() {}
+
+func (x *BeginCheckpointUploadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[43]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginCheckpointUploadRequest.ProtoReflect.Descriptor instead.
+func (*BeginCheckpointUploadRequest) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{43}
+}
+
+func (x *BeginCheckpointUploadRequest) GetAttempt() *AttemptRef {
+	if x != nil {
+		return x.Attempt
+	}
+	return nil
+}
+
+func (x *BeginCheckpointUploadRequest) GetManifestDigest() string {
+	if x != nil {
+		return x.ManifestDigest
+	}
+	return ""
+}
+
+func (x *BeginCheckpointUploadRequest) GetManifestSize() uint64 {
+	if x != nil {
+		return x.ManifestSize
+	}
+	return 0
+}
+
+func (x *BeginCheckpointUploadRequest) GetSegments() []*CheckpointBlobDescriptor {
+	if x != nil {
+		return x.Segments
+	}
+	return nil
+}
+
+type BeginCheckpointUploadResponse struct {
+	state           protoimpl.MessageState   `protogen:"open.v1"`
+	UploadId        string                   `protobuf:"bytes,1,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"` // ^CU[1-9][0-9]{0,17}$
+	MissingBlobs    []*CheckpointMissingBlob `protobuf:"bytes,2,rep,name=missing_blobs,json=missingBlobs,proto3" json:"missing_blobs,omitempty"`
+	ReusedBlobCount uint32                   `protobuf:"varint,3,opt,name=reused_blob_count,json=reusedBlobCount,proto3" json:"reused_blob_count,omitempty"`
+	ReusedBytes     uint64                   `protobuf:"varint,4,opt,name=reused_bytes,json=reusedBytes,proto3" json:"reused_bytes,omitempty"`
+	ChunkSizeBytes  uint32                   `protobuf:"varint,5,opt,name=chunk_size_bytes,json=chunkSizeBytes,proto3" json:"chunk_size_bytes,omitempty"` // 32768.
+	ExpiresAt       *timestamppb.Timestamp   `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	Replayed        bool                     `protobuf:"varint,7,opt,name=replayed,proto3" json:"replayed,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *BeginCheckpointUploadResponse) Reset() {
+	*x = BeginCheckpointUploadResponse{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginCheckpointUploadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginCheckpointUploadResponse) ProtoMessage() {}
+
+func (x *BeginCheckpointUploadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginCheckpointUploadResponse.ProtoReflect.Descriptor instead.
+func (*BeginCheckpointUploadResponse) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *BeginCheckpointUploadResponse) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *BeginCheckpointUploadResponse) GetMissingBlobs() []*CheckpointMissingBlob {
+	if x != nil {
+		return x.MissingBlobs
+	}
+	return nil
+}
+
+func (x *BeginCheckpointUploadResponse) GetReusedBlobCount() uint32 {
+	if x != nil {
+		return x.ReusedBlobCount
+	}
+	return 0
+}
+
+func (x *BeginCheckpointUploadResponse) GetReusedBytes() uint64 {
+	if x != nil {
+		return x.ReusedBytes
+	}
+	return 0
+}
+
+func (x *BeginCheckpointUploadResponse) GetChunkSizeBytes() uint32 {
+	if x != nil {
+		return x.ChunkSizeBytes
+	}
+	return 0
+}
+
+func (x *BeginCheckpointUploadResponse) GetExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
+}
+
+func (x *BeginCheckpointUploadResponse) GetReplayed() bool {
+	if x != nil {
+		return x.Replayed
+	}
+	return false
+}
+
+type WriteCheckpointBlobChunkRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Attempt       *AttemptRef            `protobuf:"bytes,1,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	UploadId      string                 `protobuf:"bytes,2,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"` // ^CU[1-9][0-9]{0,17}$
+	Sha256        string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Offset        uint64                 `protobuf:"varint,4,opt,name=offset,proto3" json:"offset,omitempty"`
+	Data          []byte                 `protobuf:"bytes,5,opt,name=data,proto3" json:"data,omitempty"` // 0..32768 bytes.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WriteCheckpointBlobChunkRequest) Reset() {
+	*x = WriteCheckpointBlobChunkRequest{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WriteCheckpointBlobChunkRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WriteCheckpointBlobChunkRequest) ProtoMessage() {}
+
+func (x *WriteCheckpointBlobChunkRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WriteCheckpointBlobChunkRequest.ProtoReflect.Descriptor instead.
+func (*WriteCheckpointBlobChunkRequest) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *WriteCheckpointBlobChunkRequest) GetAttempt() *AttemptRef {
+	if x != nil {
+		return x.Attempt
+	}
+	return nil
+}
+
+func (x *WriteCheckpointBlobChunkRequest) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *WriteCheckpointBlobChunkRequest) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *WriteCheckpointBlobChunkRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *WriteCheckpointBlobChunkRequest) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+type WriteCheckpointBlobChunkResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	UploadId        string                 `protobuf:"bytes,1,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
+	Sha256          string                 `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	ConfirmedOffset uint64                 `protobuf:"varint,3,opt,name=confirmed_offset,json=confirmedOffset,proto3" json:"confirmed_offset,omitempty"`
+	Complete        bool                   `protobuf:"varint,4,opt,name=complete,proto3" json:"complete,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *WriteCheckpointBlobChunkResponse) Reset() {
+	*x = WriteCheckpointBlobChunkResponse{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WriteCheckpointBlobChunkResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WriteCheckpointBlobChunkResponse) ProtoMessage() {}
+
+func (x *WriteCheckpointBlobChunkResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WriteCheckpointBlobChunkResponse.ProtoReflect.Descriptor instead.
+func (*WriteCheckpointBlobChunkResponse) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *WriteCheckpointBlobChunkResponse) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *WriteCheckpointBlobChunkResponse) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *WriteCheckpointBlobChunkResponse) GetConfirmedOffset() uint64 {
+	if x != nil {
+		return x.ConfirmedOffset
+	}
+	return 0
+}
+
+func (x *WriteCheckpointBlobChunkResponse) GetComplete() bool {
+	if x != nil {
+		return x.Complete
+	}
+	return false
+}
+
+type ReadCheckpointManifestRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Attempt       *AttemptRef            `protobuf:"bytes,1,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	CheckpointId  string                 `protobuf:"bytes,2,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"` // ^C[1-9][0-9]{0,17}$
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadCheckpointManifestRequest) Reset() {
+	*x = ReadCheckpointManifestRequest{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadCheckpointManifestRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadCheckpointManifestRequest) ProtoMessage() {}
+
+func (x *ReadCheckpointManifestRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadCheckpointManifestRequest.ProtoReflect.Descriptor instead.
+func (*ReadCheckpointManifestRequest) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *ReadCheckpointManifestRequest) GetAttempt() *AttemptRef {
+	if x != nil {
+		return x.Attempt
+	}
+	return nil
+}
+
+func (x *ReadCheckpointManifestRequest) GetCheckpointId() string {
+	if x != nil {
+		return x.CheckpointId
+	}
+	return ""
+}
+
+type ReadCheckpointManifestResponse struct {
+	state          protoimpl.MessageState      `protogen:"open.v1"`
+	CheckpointId   string                      `protobuf:"bytes,1,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"`
+	ManifestDigest string                      `protobuf:"bytes,2,opt,name=manifest_digest,json=manifestDigest,proto3" json:"manifest_digest,omitempty"`
+	ManifestSize   uint64                      `protobuf:"varint,3,opt,name=manifest_size,json=manifestSize,proto3" json:"manifest_size,omitempty"`
+	ManifestJson   []byte                      `protobuf:"bytes,4,opt,name=manifest_json,json=manifestJson,proto3,oneof" json:"manifest_json,omitempty"` // Present inline when <= 49152 bytes; otherwise fetch via ReadCheckpointBlobChunk.
+	Segments       []*CheckpointBlobDescriptor `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ReadCheckpointManifestResponse) Reset() {
+	*x = ReadCheckpointManifestResponse{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadCheckpointManifestResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadCheckpointManifestResponse) ProtoMessage() {}
+
+func (x *ReadCheckpointManifestResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadCheckpointManifestResponse.ProtoReflect.Descriptor instead.
+func (*ReadCheckpointManifestResponse) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *ReadCheckpointManifestResponse) GetCheckpointId() string {
+	if x != nil {
+		return x.CheckpointId
+	}
+	return ""
+}
+
+func (x *ReadCheckpointManifestResponse) GetManifestDigest() string {
+	if x != nil {
+		return x.ManifestDigest
+	}
+	return ""
+}
+
+func (x *ReadCheckpointManifestResponse) GetManifestSize() uint64 {
+	if x != nil {
+		return x.ManifestSize
+	}
+	return 0
+}
+
+func (x *ReadCheckpointManifestResponse) GetManifestJson() []byte {
+	if x != nil {
+		return x.ManifestJson
+	}
+	return nil
+}
+
+func (x *ReadCheckpointManifestResponse) GetSegments() []*CheckpointBlobDescriptor {
+	if x != nil {
+		return x.Segments
+	}
+	return nil
+}
+
+type ReadCheckpointBlobChunkRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Attempt       *AttemptRef            `protobuf:"bytes,1,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	CheckpointId  string                 `protobuf:"bytes,2,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"` // ^C[1-9][0-9]{0,17}$
+	Sha256        string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Offset        uint64                 `protobuf:"varint,4,opt,name=offset,proto3" json:"offset,omitempty"`
+	MaxBytes      uint32                 `protobuf:"varint,5,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"` // 1..32768.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadCheckpointBlobChunkRequest) Reset() {
+	*x = ReadCheckpointBlobChunkRequest{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadCheckpointBlobChunkRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadCheckpointBlobChunkRequest) ProtoMessage() {}
+
+func (x *ReadCheckpointBlobChunkRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadCheckpointBlobChunkRequest.ProtoReflect.Descriptor instead.
+func (*ReadCheckpointBlobChunkRequest) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *ReadCheckpointBlobChunkRequest) GetAttempt() *AttemptRef {
+	if x != nil {
+		return x.Attempt
+	}
+	return nil
+}
+
+func (x *ReadCheckpointBlobChunkRequest) GetCheckpointId() string {
+	if x != nil {
+		return x.CheckpointId
+	}
+	return ""
+}
+
+func (x *ReadCheckpointBlobChunkRequest) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *ReadCheckpointBlobChunkRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *ReadCheckpointBlobChunkRequest) GetMaxBytes() uint32 {
+	if x != nil {
+		return x.MaxBytes
+	}
+	return 0
+}
+
+type ReadCheckpointBlobChunkResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"` // Up to 32768 bytes.
+	Offset        uint64                 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
+	NextOffset    uint64                 `protobuf:"varint,3,opt,name=next_offset,json=nextOffset,proto3" json:"next_offset,omitempty"`
+	TotalSize     uint64                 `protobuf:"varint,4,opt,name=total_size,json=totalSize,proto3" json:"total_size,omitempty"`
+	Eof           bool                   `protobuf:"varint,5,opt,name=eof,proto3" json:"eof,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadCheckpointBlobChunkResponse) Reset() {
+	*x = ReadCheckpointBlobChunkResponse{}
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadCheckpointBlobChunkResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadCheckpointBlobChunkResponse) ProtoMessage() {}
+
+func (x *ReadCheckpointBlobChunkResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadCheckpointBlobChunkResponse.ProtoReflect.Descriptor instead.
+func (*ReadCheckpointBlobChunkResponse) Descriptor() ([]byte, []int) {
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *ReadCheckpointBlobChunkResponse) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ReadCheckpointBlobChunkResponse) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *ReadCheckpointBlobChunkResponse) GetNextOffset() uint64 {
+	if x != nil {
+		return x.NextOffset
+	}
+	return 0
+}
+
+func (x *ReadCheckpointBlobChunkResponse) GetTotalSize() uint64 {
+	if x != nil {
+		return x.TotalSize
+	}
+	return 0
+}
+
+func (x *ReadCheckpointBlobChunkResponse) GetEof() bool {
+	if x != nil {
+		return x.Eof
+	}
+	return false
+}
+
 type SnapshotFileEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`     // Canonical relative POSIX path.
@@ -3743,7 +4568,7 @@ type SnapshotFileEntry struct {
 
 func (x *SnapshotFileEntry) Reset() {
 	*x = SnapshotFileEntry{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[41]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3755,7 +4580,7 @@ func (x *SnapshotFileEntry) String() string {
 func (*SnapshotFileEntry) ProtoMessage() {}
 
 func (x *SnapshotFileEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[41]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3768,7 +4593,7 @@ func (x *SnapshotFileEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotFileEntry.ProtoReflect.Descriptor instead.
 func (*SnapshotFileEntry) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{41}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *SnapshotFileEntry) GetPath() string {
@@ -3804,7 +4629,7 @@ type GetSnapshotManifestRequest struct {
 
 func (x *GetSnapshotManifestRequest) Reset() {
 	*x = GetSnapshotManifestRequest{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[42]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3816,7 +4641,7 @@ func (x *GetSnapshotManifestRequest) String() string {
 func (*GetSnapshotManifestRequest) ProtoMessage() {}
 
 func (x *GetSnapshotManifestRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[42]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3829,7 +4654,7 @@ func (x *GetSnapshotManifestRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSnapshotManifestRequest.ProtoReflect.Descriptor instead.
 func (*GetSnapshotManifestRequest) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{42}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *GetSnapshotManifestRequest) GetAttempt() *AttemptRef {
@@ -3876,7 +4701,7 @@ type GetSnapshotManifestResponse struct {
 
 func (x *GetSnapshotManifestResponse) Reset() {
 	*x = GetSnapshotManifestResponse{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[43]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3888,7 +4713,7 @@ func (x *GetSnapshotManifestResponse) String() string {
 func (*GetSnapshotManifestResponse) ProtoMessage() {}
 
 func (x *GetSnapshotManifestResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[43]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3901,7 +4726,7 @@ func (x *GetSnapshotManifestResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSnapshotManifestResponse.ProtoReflect.Descriptor instead.
 func (*GetSnapshotManifestResponse) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{43}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *GetSnapshotManifestResponse) GetSnapshotId() string {
@@ -3973,7 +4798,7 @@ type ReadSnapshotBlobChunkRequest struct {
 
 func (x *ReadSnapshotBlobChunkRequest) Reset() {
 	*x = ReadSnapshotBlobChunkRequest{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[44]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3985,7 +4810,7 @@ func (x *ReadSnapshotBlobChunkRequest) String() string {
 func (*ReadSnapshotBlobChunkRequest) ProtoMessage() {}
 
 func (x *ReadSnapshotBlobChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[44]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3998,7 +4823,7 @@ func (x *ReadSnapshotBlobChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadSnapshotBlobChunkRequest.ProtoReflect.Descriptor instead.
 func (*ReadSnapshotBlobChunkRequest) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{44}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *ReadSnapshotBlobChunkRequest) GetAttempt() *AttemptRef {
@@ -4049,7 +4874,7 @@ type ReadSnapshotBlobChunkResponse struct {
 
 func (x *ReadSnapshotBlobChunkResponse) Reset() {
 	*x = ReadSnapshotBlobChunkResponse{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[45]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4061,7 +4886,7 @@ func (x *ReadSnapshotBlobChunkResponse) String() string {
 func (*ReadSnapshotBlobChunkResponse) ProtoMessage() {}
 
 func (x *ReadSnapshotBlobChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[45]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4074,7 +4899,7 @@ func (x *ReadSnapshotBlobChunkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadSnapshotBlobChunkResponse.ProtoReflect.Descriptor instead.
 func (*ReadSnapshotBlobChunkResponse) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{45}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *ReadSnapshotBlobChunkResponse) GetData() []byte {
@@ -4125,7 +4950,7 @@ type BeginArtifactUploadRequest struct {
 
 func (x *BeginArtifactUploadRequest) Reset() {
 	*x = BeginArtifactUploadRequest{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[46]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4137,7 +4962,7 @@ func (x *BeginArtifactUploadRequest) String() string {
 func (*BeginArtifactUploadRequest) ProtoMessage() {}
 
 func (x *BeginArtifactUploadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[46]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4150,7 +4975,7 @@ func (x *BeginArtifactUploadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginArtifactUploadRequest.ProtoReflect.Descriptor instead.
 func (*BeginArtifactUploadRequest) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{46}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *BeginArtifactUploadRequest) GetAttempt() *AttemptRef {
@@ -4201,7 +5026,7 @@ type BeginArtifactUploadResponse struct {
 
 func (x *BeginArtifactUploadResponse) Reset() {
 	*x = BeginArtifactUploadResponse{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[47]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4213,7 +5038,7 @@ func (x *BeginArtifactUploadResponse) String() string {
 func (*BeginArtifactUploadResponse) ProtoMessage() {}
 
 func (x *BeginArtifactUploadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[47]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4226,7 +5051,7 @@ func (x *BeginArtifactUploadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginArtifactUploadResponse.ProtoReflect.Descriptor instead.
 func (*BeginArtifactUploadResponse) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{47}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *BeginArtifactUploadResponse) GetUploadId() string {
@@ -4276,7 +5101,7 @@ type WriteArtifactChunkRequest struct {
 
 func (x *WriteArtifactChunkRequest) Reset() {
 	*x = WriteArtifactChunkRequest{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[48]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4288,7 +5113,7 @@ func (x *WriteArtifactChunkRequest) String() string {
 func (*WriteArtifactChunkRequest) ProtoMessage() {}
 
 func (x *WriteArtifactChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[48]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4301,7 +5126,7 @@ func (x *WriteArtifactChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteArtifactChunkRequest.ProtoReflect.Descriptor instead.
 func (*WriteArtifactChunkRequest) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{48}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *WriteArtifactChunkRequest) GetAttempt() *AttemptRef {
@@ -4343,7 +5168,7 @@ type WriteArtifactChunkResponse struct {
 
 func (x *WriteArtifactChunkResponse) Reset() {
 	*x = WriteArtifactChunkResponse{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[49]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4355,7 +5180,7 @@ func (x *WriteArtifactChunkResponse) String() string {
 func (*WriteArtifactChunkResponse) ProtoMessage() {}
 
 func (x *WriteArtifactChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[49]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4368,7 +5193,7 @@ func (x *WriteArtifactChunkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteArtifactChunkResponse.ProtoReflect.Descriptor instead.
 func (*WriteArtifactChunkResponse) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{49}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *WriteArtifactChunkResponse) GetUploadId() string {
@@ -4404,7 +5229,7 @@ type CommitArtifactRequest struct {
 
 func (x *CommitArtifactRequest) Reset() {
 	*x = CommitArtifactRequest{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[50]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4416,7 +5241,7 @@ func (x *CommitArtifactRequest) String() string {
 func (*CommitArtifactRequest) ProtoMessage() {}
 
 func (x *CommitArtifactRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[50]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4429,7 +5254,7 @@ func (x *CommitArtifactRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitArtifactRequest.ProtoReflect.Descriptor instead.
 func (*CommitArtifactRequest) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{50}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *CommitArtifactRequest) GetAttempt() *AttemptRef {
@@ -4470,7 +5295,7 @@ type CommitArtifactResponse struct {
 
 func (x *CommitArtifactResponse) Reset() {
 	*x = CommitArtifactResponse{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[51]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4482,7 +5307,7 @@ func (x *CommitArtifactResponse) String() string {
 func (*CommitArtifactResponse) ProtoMessage() {}
 
 func (x *CommitArtifactResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[51]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4495,7 +5320,7 @@ func (x *CommitArtifactResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitArtifactResponse.ProtoReflect.Descriptor instead.
 func (*CommitArtifactResponse) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{51}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *CommitArtifactResponse) GetArtifact() *ArtifactRef {
@@ -4541,7 +5366,7 @@ type ServiceProfileCapability struct {
 
 func (x *ServiceProfileCapability) Reset() {
 	*x = ServiceProfileCapability{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[52]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4553,7 +5378,7 @@ func (x *ServiceProfileCapability) String() string {
 func (*ServiceProfileCapability) ProtoMessage() {}
 
 func (x *ServiceProfileCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[52]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4566,7 +5391,7 @@ func (x *ServiceProfileCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceProfileCapability.ProtoReflect.Descriptor instead.
 func (*ServiceProfileCapability) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{52}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *ServiceProfileCapability) GetProfileId() string {
@@ -4732,7 +5557,7 @@ type ServiceCapabilities struct {
 
 func (x *ServiceCapabilities) Reset() {
 	*x = ServiceCapabilities{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[53]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4744,7 +5569,7 @@ func (x *ServiceCapabilities) String() string {
 func (*ServiceCapabilities) ProtoMessage() {}
 
 func (x *ServiceCapabilities) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[53]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4757,7 +5582,7 @@ func (x *ServiceCapabilities) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceCapabilities.ProtoReflect.Descriptor instead.
 func (*ServiceCapabilities) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{53}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *ServiceCapabilities) GetVersion() uint32 {
@@ -4825,7 +5650,7 @@ type SyncServicesRequest struct {
 
 func (x *SyncServicesRequest) Reset() {
 	*x = SyncServicesRequest{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[54]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4837,7 +5662,7 @@ func (x *SyncServicesRequest) String() string {
 func (*SyncServicesRequest) ProtoMessage() {}
 
 func (x *SyncServicesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[54]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4850,7 +5675,7 @@ func (x *SyncServicesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncServicesRequest.ProtoReflect.Descriptor instead.
 func (*SyncServicesRequest) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{54}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *SyncServicesRequest) GetServiceVersion() uint32 {
@@ -4883,7 +5708,7 @@ type DesiredServiceAssignment struct {
 
 func (x *DesiredServiceAssignment) Reset() {
 	*x = DesiredServiceAssignment{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[55]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4895,7 +5720,7 @@ func (x *DesiredServiceAssignment) String() string {
 func (*DesiredServiceAssignment) ProtoMessage() {}
 
 func (x *DesiredServiceAssignment) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[55]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4908,7 +5733,7 @@ func (x *DesiredServiceAssignment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DesiredServiceAssignment.ProtoReflect.Descriptor instead.
 func (*DesiredServiceAssignment) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{55}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *DesiredServiceAssignment) GetServiceId() string {
@@ -5026,7 +5851,7 @@ type SyncServicesResponse struct {
 
 func (x *SyncServicesResponse) Reset() {
 	*x = SyncServicesResponse{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[56]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5038,7 +5863,7 @@ func (x *SyncServicesResponse) String() string {
 func (*SyncServicesResponse) ProtoMessage() {}
 
 func (x *SyncServicesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[56]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5051,7 +5876,7 @@ func (x *SyncServicesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncServicesResponse.ProtoReflect.Descriptor instead.
 func (*SyncServicesResponse) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{56}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *SyncServicesResponse) GetServerTime() *timestamppb.Timestamp {
@@ -5087,7 +5912,7 @@ type ReportServiceStatusRequest struct {
 
 func (x *ReportServiceStatusRequest) Reset() {
 	*x = ReportServiceStatusRequest{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[57]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5099,7 +5924,7 @@ func (x *ReportServiceStatusRequest) String() string {
 func (*ReportServiceStatusRequest) ProtoMessage() {}
 
 func (x *ReportServiceStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[57]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5112,7 +5937,7 @@ func (x *ReportServiceStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportServiceStatusRequest.ProtoReflect.Descriptor instead.
 func (*ReportServiceStatusRequest) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{57}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *ReportServiceStatusRequest) GetServiceId() string {
@@ -5203,7 +6028,7 @@ type ReportServiceStatusResponse struct {
 
 func (x *ReportServiceStatusResponse) Reset() {
 	*x = ReportServiceStatusResponse{}
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[58]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5215,7 +6040,7 @@ func (x *ReportServiceStatusResponse) String() string {
 func (*ReportServiceStatusResponse) ProtoMessage() {}
 
 func (x *ReportServiceStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_worker_v1_worker_proto_msgTypes[58]
+	mi := &file_fabric_worker_v1_worker_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5228,7 +6053,7 @@ func (x *ReportServiceStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportServiceStatusResponse.ProtoReflect.Descriptor instead.
 func (*ReportServiceStatusResponse) Descriptor() ([]byte, []int) {
-	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{58}
+	return file_fabric_worker_v1_worker_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *ReportServiceStatusResponse) GetAccepted() bool {
@@ -5330,11 +6155,15 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\vRetryPolicy\x124\n" +
 	"\x16max_execution_attempts\x18\x01 \x01(\rR\x14maxExecutionAttempts\x12(\n" +
 	"\x10retry_on_failure\x18\x02 \x01(\bR\x0eretryOnFailure\x12\"\n" +
-	"\rretry_on_loss\x18\x03 \x01(\bR\vretryOnLoss\"|\n" +
+	"\rretry_on_loss\x18\x03 \x01(\bR\vretryOnLoss\"\xb0\x01\n" +
 	"\x10CheckpointPolicy\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x12%\n" +
 	"\x0eformat_version\x18\x02 \x01(\rR\rformatVersion\x12'\n" +
-	"\x0fruntime_version\x18\x03 \x01(\rR\x0eruntimeVersion\"W\n" +
+	"\x0fruntime_version\x18\x03 \x01(\rR\x0eruntimeVersion\x12#\n" +
+	"\n" +
+	"migratable\x18\x04 \x01(\bH\x00R\n" +
+	"migratable\x88\x01\x01B\r\n" +
+	"\v_migratable\"W\n" +
 	"\vSnapshotRef\x12\x1f\n" +
 	"\vsnapshot_id\x18\x01 \x01(\tR\n" +
 	"snapshotId\x12'\n" +
@@ -5357,7 +6186,7 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\fretry_policy\x18\x06 \x01(\v2\x1d.fabric.worker.v1.RetryPolicyR\vretryPolicy\x12O\n" +
 	"\x11checkpoint_policy\x18\a \x01(\v2\".fabric.worker.v1.CheckpointPolicyR\x10checkpointPolicy\x129\n" +
 	"\bsnapshot\x18\b \x01(\v2\x1d.fabric.worker.v1.SnapshotRefR\bsnapshot\x12R\n" +
-	"\x11execution_profile\x18\t \x01(\v2%.fabric.worker.v1.ExecutionProfileRefR\x10executionProfile\"\xa2\x03\n" +
+	"\x11execution_profile\x18\t \x01(\v2%.fabric.worker.v1.ExecutionProfileRefR\x10executionProfile\"\xe1\x06\n" +
 	"\rCheckpointRef\x12#\n" +
 	"\rcheckpoint_id\x18\x01 \x01(\tR\fcheckpointId\x12\x15\n" +
 	"\x06job_id\x18\x02 \x01(\tR\x05jobId\x12*\n" +
@@ -5372,7 +6201,21 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	" \x01(\tR\x0emanifestDigest\x12\x1e\n" +
 	"\n" +
 	"generation\x18\v \x01(\rR\n" +
-	"generation\"g\n" +
+	"generation\x12O\n" +
+	"\fstorage_mode\x18\f \x01(\x0e2'.fabric.worker.v1.CheckpointStorageModeH\x00R\vstorageMode\x88\x01\x01\x12\x1f\n" +
+	"\bportable\x18\r \x01(\bH\x01R\bportable\x88\x01\x01\x12C\n" +
+	"\tsource_os\x18\x0e \x01(\x0e2!.fabric.worker.v1.OperatingSystemH\x02R\bsourceOs\x88\x01\x01\x12D\n" +
+	"\vsource_arch\x18\x0f \x01(\x0e2\x1e.fabric.worker.v1.ArchitectureH\x03R\n" +
+	"sourceArch\x88\x01\x01\x121\n" +
+	"\x12durable_blob_count\x18\x10 \x01(\rH\x04R\x10durableBlobCount\x88\x01\x01\x12(\n" +
+	"\rdurable_bytes\x18\x11 \x01(\x04H\x05R\fdurableBytes\x88\x01\x01B\x0f\n" +
+	"\r_storage_modeB\v\n" +
+	"\t_portableB\f\n" +
+	"\n" +
+	"_source_osB\x0e\n" +
+	"\f_source_archB\x15\n" +
+	"\x13_durable_blob_countB\x10\n" +
+	"\x0e_durable_bytes\"g\n" +
 	"\n" +
 	"AttemptRef\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1d\n" +
@@ -5512,23 +6355,84 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\x0fmanifest_digest\x18\x06 \x01(\tR\x0emanifestDigest\x12#\n" +
 	"\rsegment_count\x18\a \x01(\rR\fsegmentCount\x12\x1f\n" +
 	"\vtotal_bytes\x18\b \x01(\x04R\n" +
-	"totalBytes\"\xbe\x03\n" +
+	"totalBytes\"\xbc\x04\n" +
 	"\x17CommitCheckpointRequest\x126\n" +
 	"\aattempt\x18\x01 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\aattempt\x125\n" +
 	"\x06reason\x18\x02 \x01(\x0e2\x1d.fabric.worker.v1.PauseReasonR\x06reason\x12=\n" +
 	"\x18confirmed_process_exited\x18\x03 \x01(\bH\x00R\x16confirmedProcessExited\x88\x01\x01\x12=\n" +
 	"\x18confirmed_files_verified\x18\x04 \x01(\bH\x01R\x16confirmedFilesVerified\x88\x01\x01\x12@\n" +
 	"\bmanifest\x18\x05 \x01(\v2$.fabric.worker.v1.CheckpointManifestR\bmanifest\x12:\n" +
-	"\atimings\x18\x06 \x01(\v2 .fabric.worker.v1.AttemptTimingsR\atimingsB\x1b\n" +
+	"\atimings\x18\x06 \x01(\v2 .fabric.worker.v1.AttemptTimingsR\atimings\x125\n" +
+	"\x14checkpoint_upload_id\x18\a \x01(\tH\x02R\x12checkpointUploadId\x88\x01\x01\x12\x1f\n" +
+	"\bportable\x18\b \x01(\bH\x03R\bportable\x88\x01\x01B\x1b\n" +
 	"\x19_confirmed_process_exitedB\x1b\n" +
-	"\x19_confirmed_files_verified\"\xf5\x01\n" +
+	"\x19_confirmed_files_verifiedB\x17\n" +
+	"\x15_checkpoint_upload_idB\v\n" +
+	"\t_portable\"\xf5\x01\n" +
 	"\x18CommitCheckpointResponse\x12\x1a\n" +
 	"\breplayed\x18\x01 \x01(\bR\breplayed\x127\n" +
 	"\tjob_state\x18\x02 \x01(\x0e2\x1a.fabric.worker.v1.JobStateR\bjobState\x12C\n" +
 	"\rattempt_state\x18\x03 \x01(\x0e2\x1e.fabric.worker.v1.AttemptStateR\fattemptState\x12?\n" +
 	"\n" +
 	"checkpoint\x18\x04 \x01(\v2\x1f.fabric.worker.v1.CheckpointRefR\n" +
-	"checkpoint\"S\n" +
+	"checkpoint\"Z\n" +
+	"\x18CheckpointBlobDescriptor\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
+	"\x06sha256\x18\x02 \x01(\tR\x06sha256\x12\x12\n" +
+	"\x04size\x18\x03 \x01(\x04R\x04size\"n\n" +
+	"\x15CheckpointMissingBlob\x12\x16\n" +
+	"\x06sha256\x18\x01 \x01(\tR\x06sha256\x12\x12\n" +
+	"\x04size\x18\x02 \x01(\x04R\x04size\x12)\n" +
+	"\x10confirmed_offset\x18\x03 \x01(\x04R\x0fconfirmedOffset\"\xec\x01\n" +
+	"\x1cBeginCheckpointUploadRequest\x126\n" +
+	"\aattempt\x18\x01 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\aattempt\x12'\n" +
+	"\x0fmanifest_digest\x18\x02 \x01(\tR\x0emanifestDigest\x12#\n" +
+	"\rmanifest_size\x18\x03 \x01(\x04R\fmanifestSize\x12F\n" +
+	"\bsegments\x18\x04 \x03(\v2*.fabric.worker.v1.CheckpointBlobDescriptorR\bsegments\"\xda\x02\n" +
+	"\x1dBeginCheckpointUploadResponse\x12\x1b\n" +
+	"\tupload_id\x18\x01 \x01(\tR\buploadId\x12L\n" +
+	"\rmissing_blobs\x18\x02 \x03(\v2'.fabric.worker.v1.CheckpointMissingBlobR\fmissingBlobs\x12*\n" +
+	"\x11reused_blob_count\x18\x03 \x01(\rR\x0freusedBlobCount\x12!\n" +
+	"\freused_bytes\x18\x04 \x01(\x04R\vreusedBytes\x12(\n" +
+	"\x10chunk_size_bytes\x18\x05 \x01(\rR\x0echunkSizeBytes\x129\n" +
+	"\n" +
+	"expires_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\x1a\n" +
+	"\breplayed\x18\a \x01(\bR\breplayed\"\xba\x01\n" +
+	"\x1fWriteCheckpointBlobChunkRequest\x126\n" +
+	"\aattempt\x18\x01 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\aattempt\x12\x1b\n" +
+	"\tupload_id\x18\x02 \x01(\tR\buploadId\x12\x16\n" +
+	"\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x16\n" +
+	"\x06offset\x18\x04 \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04data\x18\x05 \x01(\fR\x04data\"\x9e\x01\n" +
+	" WriteCheckpointBlobChunkResponse\x12\x1b\n" +
+	"\tupload_id\x18\x01 \x01(\tR\buploadId\x12\x16\n" +
+	"\x06sha256\x18\x02 \x01(\tR\x06sha256\x12)\n" +
+	"\x10confirmed_offset\x18\x03 \x01(\x04R\x0fconfirmedOffset\x12\x1a\n" +
+	"\bcomplete\x18\x04 \x01(\bR\bcomplete\"|\n" +
+	"\x1dReadCheckpointManifestRequest\x126\n" +
+	"\aattempt\x18\x01 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\aattempt\x12#\n" +
+	"\rcheckpoint_id\x18\x02 \x01(\tR\fcheckpointId\"\x97\x02\n" +
+	"\x1eReadCheckpointManifestResponse\x12#\n" +
+	"\rcheckpoint_id\x18\x01 \x01(\tR\fcheckpointId\x12'\n" +
+	"\x0fmanifest_digest\x18\x02 \x01(\tR\x0emanifestDigest\x12#\n" +
+	"\rmanifest_size\x18\x03 \x01(\x04R\fmanifestSize\x12(\n" +
+	"\rmanifest_json\x18\x04 \x01(\fH\x00R\fmanifestJson\x88\x01\x01\x12F\n" +
+	"\bsegments\x18\x05 \x03(\v2*.fabric.worker.v1.CheckpointBlobDescriptorR\bsegmentsB\x10\n" +
+	"\x0e_manifest_json\"\xca\x01\n" +
+	"\x1eReadCheckpointBlobChunkRequest\x126\n" +
+	"\aattempt\x18\x01 \x01(\v2\x1c.fabric.worker.v1.AttemptRefR\aattempt\x12#\n" +
+	"\rcheckpoint_id\x18\x02 \x01(\tR\fcheckpointId\x12\x16\n" +
+	"\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x16\n" +
+	"\x06offset\x18\x04 \x01(\x04R\x06offset\x12\x1b\n" +
+	"\tmax_bytes\x18\x05 \x01(\rR\bmaxBytes\"\x9f\x01\n" +
+	"\x1fReadCheckpointBlobChunkResponse\x12\x12\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\x12\x16\n" +
+	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x1f\n" +
+	"\vnext_offset\x18\x03 \x01(\x04R\n" +
+	"nextOffset\x12\x1d\n" +
+	"\n" +
+	"total_size\x18\x04 \x01(\x04R\ttotalSize\x12\x10\n" +
+	"\x03eof\x18\x05 \x01(\bR\x03eof\"S\n" +
 	"\x11SnapshotFileEntry\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x04R\x04size\x12\x16\n" +
@@ -5734,7 +6638,11 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\vPauseReason\x12\x1c\n" +
 	"\x18PAUSE_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bPAUSE_REASON_OWNER_ACTIVITY\x10\x01\x12\x17\n" +
-	"\x13PAUSE_REASON_MANUAL\x10\x02*\xb2\x01\n" +
+	"\x13PAUSE_REASON_MANUAL\x10\x02*\x98\x01\n" +
+	"\x15CheckpointStorageMode\x12'\n" +
+	"#CHECKPOINT_STORAGE_MODE_UNSPECIFIED\x10\x00\x12&\n" +
+	"\"CHECKPOINT_STORAGE_MODE_LOCAL_ONLY\x10\x01\x12.\n" +
+	"*CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER\x10\x02*\xb2\x01\n" +
 	"\fNoWorkReason\x12\x1e\n" +
 	"\x1aNO_WORK_REASON_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eNO_WORK_REASON_HEARTBEAT_STALE\x10\x01\x12\x1c\n" +
@@ -5785,7 +6693,7 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"\"SERVICE_RESTART_POLICY_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cSERVICE_RESTART_POLICY_NEVER\x10\x01\x12%\n" +
 	"!SERVICE_RESTART_POLICY_ON_FAILURE\x10\x02\x12!\n" +
-	"\x1dSERVICE_RESTART_POLICY_ALWAYS\x10\x032\x95\f\n" +
+	"\x1dSERVICE_RESTART_POLICY_ALWAYS\x10\x032\x90\x10\n" +
 	"\rWorkerService\x12T\n" +
 	"\tHeartbeat\x12\".fabric.worker.v1.HeartbeatRequest\x1a#.fabric.worker.v1.HeartbeatResponse\x12T\n" +
 	"\tClaimWork\x12\".fabric.worker.v1.ClaimWorkRequest\x1a#.fabric.worker.v1.ClaimWorkResponse\x12`\n" +
@@ -5795,7 +6703,11 @@ const file_fabric_worker_v1_worker_proto_rawDesc = "" +
 	"RenewLease\x12#.fabric.worker.v1.RenewLeaseRequest\x1a$.fabric.worker.v1.RenewLeaseResponse\x12]\n" +
 	"\fReportResult\x12%.fabric.worker.v1.ReportResultRequest\x1a&.fabric.worker.v1.ReportResultResponse\x12f\n" +
 	"\x0fBeginCheckpoint\x12(.fabric.worker.v1.BeginCheckpointRequest\x1a).fabric.worker.v1.BeginCheckpointResponse\x12i\n" +
-	"\x10CommitCheckpoint\x12).fabric.worker.v1.CommitCheckpointRequest\x1a*.fabric.worker.v1.CommitCheckpointResponse\x12r\n" +
+	"\x10CommitCheckpoint\x12).fabric.worker.v1.CommitCheckpointRequest\x1a*.fabric.worker.v1.CommitCheckpointResponse\x12x\n" +
+	"\x15BeginCheckpointUpload\x12..fabric.worker.v1.BeginCheckpointUploadRequest\x1a/.fabric.worker.v1.BeginCheckpointUploadResponse\x12\x81\x01\n" +
+	"\x18WriteCheckpointBlobChunk\x121.fabric.worker.v1.WriteCheckpointBlobChunkRequest\x1a2.fabric.worker.v1.WriteCheckpointBlobChunkResponse\x12{\n" +
+	"\x16ReadCheckpointManifest\x12/.fabric.worker.v1.ReadCheckpointManifestRequest\x1a0.fabric.worker.v1.ReadCheckpointManifestResponse\x12~\n" +
+	"\x17ReadCheckpointBlobChunk\x120.fabric.worker.v1.ReadCheckpointBlobChunkRequest\x1a1.fabric.worker.v1.ReadCheckpointBlobChunkResponse\x12r\n" +
 	"\x13GetSnapshotManifest\x12,.fabric.worker.v1.GetSnapshotManifestRequest\x1a-.fabric.worker.v1.GetSnapshotManifestResponse\x12x\n" +
 	"\x15ReadSnapshotBlobChunk\x12..fabric.worker.v1.ReadSnapshotBlobChunkRequest\x1a/.fabric.worker.v1.ReadSnapshotBlobChunkResponse\x12r\n" +
 	"\x13BeginArtifactUpload\x12,.fabric.worker.v1.BeginArtifactUploadRequest\x1a-.fabric.worker.v1.BeginArtifactUploadResponse\x12o\n" +
@@ -5816,202 +6728,232 @@ func file_fabric_worker_v1_worker_proto_rawDescGZIP() []byte {
 	return file_fabric_worker_v1_worker_proto_rawDescData
 }
 
-var file_fabric_worker_v1_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
-var file_fabric_worker_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 59)
+var file_fabric_worker_v1_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 14)
+var file_fabric_worker_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 69)
 var file_fabric_worker_v1_worker_proto_goTypes = []any{
-	(OperatingSystem)(0),                  // 0: fabric.worker.v1.OperatingSystem
-	(Architecture)(0),                     // 1: fabric.worker.v1.Architecture
-	(Availability)(0),                     // 2: fabric.worker.v1.Availability
-	(JobState)(0),                         // 3: fabric.worker.v1.JobState
-	(AttemptState)(0),                     // 4: fabric.worker.v1.AttemptState
-	(PauseReason)(0),                      // 5: fabric.worker.v1.PauseReason
-	(NoWorkReason)(0),                     // 6: fabric.worker.v1.NoWorkReason
-	(DeclineReason)(0),                    // 7: fabric.worker.v1.DeclineReason
-	(ResultOutcome)(0),                    // 8: fabric.worker.v1.ResultOutcome
-	(ServicePolicyMode)(0),                // 9: fabric.worker.v1.ServicePolicyMode
-	(ServiceState)(0),                     // 10: fabric.worker.v1.ServiceState
-	(ServiceDesiredState)(0),              // 11: fabric.worker.v1.ServiceDesiredState
-	(ServiceRestartPolicy)(0),             // 12: fabric.worker.v1.ServiceRestartPolicy
-	(*CommandWorkspace)(nil),              // 13: fabric.worker.v1.CommandWorkspace
-	(*Capabilities)(nil),                  // 14: fabric.worker.v1.Capabilities
-	(*ContainerCapabilities)(nil),         // 15: fabric.worker.v1.ContainerCapabilities
-	(*ExecutionProfileCapability)(nil),    // 16: fabric.worker.v1.ExecutionProfileCapability
-	(*WorkspaceCapabilities)(nil),         // 17: fabric.worker.v1.WorkspaceCapabilities
-	(*CheckpointCapabilities)(nil),        // 18: fabric.worker.v1.CheckpointCapabilities
-	(*GpuCapabilities)(nil),               // 19: fabric.worker.v1.GpuCapabilities
-	(*GpuDevice)(nil),                     // 20: fabric.worker.v1.GpuDevice
-	(*CpuRequirements)(nil),               // 21: fabric.worker.v1.CpuRequirements
-	(*GpuRequirements)(nil),               // 22: fabric.worker.v1.GpuRequirements
-	(*RetryPolicy)(nil),                   // 23: fabric.worker.v1.RetryPolicy
-	(*CheckpointPolicy)(nil),              // 24: fabric.worker.v1.CheckpointPolicy
-	(*SnapshotRef)(nil),                   // 25: fabric.worker.v1.SnapshotRef
-	(*ExecutionProfileRef)(nil),           // 26: fabric.worker.v1.ExecutionProfileRef
-	(*JobSpec)(nil),                       // 27: fabric.worker.v1.JobSpec
-	(*CheckpointRef)(nil),                 // 28: fabric.worker.v1.CheckpointRef
-	(*AttemptRef)(nil),                    // 29: fabric.worker.v1.AttemptRef
-	(*LeaseGrant)(nil),                    // 30: fabric.worker.v1.LeaseGrant
-	(*HeartbeatRequest)(nil),              // 31: fabric.worker.v1.HeartbeatRequest
-	(*HeartbeatResponse)(nil),             // 32: fabric.worker.v1.HeartbeatResponse
-	(*ClaimWorkRequest)(nil),              // 33: fabric.worker.v1.ClaimWorkRequest
-	(*WorkOffer)(nil),                     // 34: fabric.worker.v1.WorkOffer
-	(*AttemptTimings)(nil),                // 35: fabric.worker.v1.AttemptTimings
-	(*NoWork)(nil),                        // 36: fabric.worker.v1.NoWork
-	(*ClaimWorkResponse)(nil),             // 37: fabric.worker.v1.ClaimWorkResponse
-	(*AcceptAttemptRequest)(nil),          // 38: fabric.worker.v1.AcceptAttemptRequest
-	(*AcceptAttemptResponse)(nil),         // 39: fabric.worker.v1.AcceptAttemptResponse
-	(*RejectAttemptRequest)(nil),          // 40: fabric.worker.v1.RejectAttemptRequest
-	(*RejectAttemptResponse)(nil),         // 41: fabric.worker.v1.RejectAttemptResponse
-	(*RenewLeaseRequest)(nil),             // 42: fabric.worker.v1.RenewLeaseRequest
-	(*RenewLeaseResponse)(nil),            // 43: fabric.worker.v1.RenewLeaseResponse
-	(*CapturedOutput)(nil),                // 44: fabric.worker.v1.CapturedOutput
-	(*ArtifactRef)(nil),                   // 45: fabric.worker.v1.ArtifactRef
-	(*Result)(nil),                        // 46: fabric.worker.v1.Result
-	(*ReportResultRequest)(nil),           // 47: fabric.worker.v1.ReportResultRequest
-	(*ReportResultResponse)(nil),          // 48: fabric.worker.v1.ReportResultResponse
-	(*BeginCheckpointRequest)(nil),        // 49: fabric.worker.v1.BeginCheckpointRequest
-	(*BeginCheckpointResponse)(nil),       // 50: fabric.worker.v1.BeginCheckpointResponse
-	(*CheckpointManifest)(nil),            // 51: fabric.worker.v1.CheckpointManifest
-	(*CommitCheckpointRequest)(nil),       // 52: fabric.worker.v1.CommitCheckpointRequest
-	(*CommitCheckpointResponse)(nil),      // 53: fabric.worker.v1.CommitCheckpointResponse
-	(*SnapshotFileEntry)(nil),             // 54: fabric.worker.v1.SnapshotFileEntry
-	(*GetSnapshotManifestRequest)(nil),    // 55: fabric.worker.v1.GetSnapshotManifestRequest
-	(*GetSnapshotManifestResponse)(nil),   // 56: fabric.worker.v1.GetSnapshotManifestResponse
-	(*ReadSnapshotBlobChunkRequest)(nil),  // 57: fabric.worker.v1.ReadSnapshotBlobChunkRequest
-	(*ReadSnapshotBlobChunkResponse)(nil), // 58: fabric.worker.v1.ReadSnapshotBlobChunkResponse
-	(*BeginArtifactUploadRequest)(nil),    // 59: fabric.worker.v1.BeginArtifactUploadRequest
-	(*BeginArtifactUploadResponse)(nil),   // 60: fabric.worker.v1.BeginArtifactUploadResponse
-	(*WriteArtifactChunkRequest)(nil),     // 61: fabric.worker.v1.WriteArtifactChunkRequest
-	(*WriteArtifactChunkResponse)(nil),    // 62: fabric.worker.v1.WriteArtifactChunkResponse
-	(*CommitArtifactRequest)(nil),         // 63: fabric.worker.v1.CommitArtifactRequest
-	(*CommitArtifactResponse)(nil),        // 64: fabric.worker.v1.CommitArtifactResponse
-	(*ServiceProfileCapability)(nil),      // 65: fabric.worker.v1.ServiceProfileCapability
-	(*ServiceCapabilities)(nil),           // 66: fabric.worker.v1.ServiceCapabilities
-	(*SyncServicesRequest)(nil),           // 67: fabric.worker.v1.SyncServicesRequest
-	(*DesiredServiceAssignment)(nil),      // 68: fabric.worker.v1.DesiredServiceAssignment
-	(*SyncServicesResponse)(nil),          // 69: fabric.worker.v1.SyncServicesResponse
-	(*ReportServiceStatusRequest)(nil),    // 70: fabric.worker.v1.ReportServiceStatusRequest
-	(*ReportServiceStatusResponse)(nil),   // 71: fabric.worker.v1.ReportServiceStatusResponse
-	(*timestamppb.Timestamp)(nil),         // 72: google.protobuf.Timestamp
+	(OperatingSystem)(0),                     // 0: fabric.worker.v1.OperatingSystem
+	(Architecture)(0),                        // 1: fabric.worker.v1.Architecture
+	(Availability)(0),                        // 2: fabric.worker.v1.Availability
+	(JobState)(0),                            // 3: fabric.worker.v1.JobState
+	(AttemptState)(0),                        // 4: fabric.worker.v1.AttemptState
+	(PauseReason)(0),                         // 5: fabric.worker.v1.PauseReason
+	(CheckpointStorageMode)(0),               // 6: fabric.worker.v1.CheckpointStorageMode
+	(NoWorkReason)(0),                        // 7: fabric.worker.v1.NoWorkReason
+	(DeclineReason)(0),                       // 8: fabric.worker.v1.DeclineReason
+	(ResultOutcome)(0),                       // 9: fabric.worker.v1.ResultOutcome
+	(ServicePolicyMode)(0),                   // 10: fabric.worker.v1.ServicePolicyMode
+	(ServiceState)(0),                        // 11: fabric.worker.v1.ServiceState
+	(ServiceDesiredState)(0),                 // 12: fabric.worker.v1.ServiceDesiredState
+	(ServiceRestartPolicy)(0),                // 13: fabric.worker.v1.ServiceRestartPolicy
+	(*CommandWorkspace)(nil),                 // 14: fabric.worker.v1.CommandWorkspace
+	(*Capabilities)(nil),                     // 15: fabric.worker.v1.Capabilities
+	(*ContainerCapabilities)(nil),            // 16: fabric.worker.v1.ContainerCapabilities
+	(*ExecutionProfileCapability)(nil),       // 17: fabric.worker.v1.ExecutionProfileCapability
+	(*WorkspaceCapabilities)(nil),            // 18: fabric.worker.v1.WorkspaceCapabilities
+	(*CheckpointCapabilities)(nil),           // 19: fabric.worker.v1.CheckpointCapabilities
+	(*GpuCapabilities)(nil),                  // 20: fabric.worker.v1.GpuCapabilities
+	(*GpuDevice)(nil),                        // 21: fabric.worker.v1.GpuDevice
+	(*CpuRequirements)(nil),                  // 22: fabric.worker.v1.CpuRequirements
+	(*GpuRequirements)(nil),                  // 23: fabric.worker.v1.GpuRequirements
+	(*RetryPolicy)(nil),                      // 24: fabric.worker.v1.RetryPolicy
+	(*CheckpointPolicy)(nil),                 // 25: fabric.worker.v1.CheckpointPolicy
+	(*SnapshotRef)(nil),                      // 26: fabric.worker.v1.SnapshotRef
+	(*ExecutionProfileRef)(nil),              // 27: fabric.worker.v1.ExecutionProfileRef
+	(*JobSpec)(nil),                          // 28: fabric.worker.v1.JobSpec
+	(*CheckpointRef)(nil),                    // 29: fabric.worker.v1.CheckpointRef
+	(*AttemptRef)(nil),                       // 30: fabric.worker.v1.AttemptRef
+	(*LeaseGrant)(nil),                       // 31: fabric.worker.v1.LeaseGrant
+	(*HeartbeatRequest)(nil),                 // 32: fabric.worker.v1.HeartbeatRequest
+	(*HeartbeatResponse)(nil),                // 33: fabric.worker.v1.HeartbeatResponse
+	(*ClaimWorkRequest)(nil),                 // 34: fabric.worker.v1.ClaimWorkRequest
+	(*WorkOffer)(nil),                        // 35: fabric.worker.v1.WorkOffer
+	(*AttemptTimings)(nil),                   // 36: fabric.worker.v1.AttemptTimings
+	(*NoWork)(nil),                           // 37: fabric.worker.v1.NoWork
+	(*ClaimWorkResponse)(nil),                // 38: fabric.worker.v1.ClaimWorkResponse
+	(*AcceptAttemptRequest)(nil),             // 39: fabric.worker.v1.AcceptAttemptRequest
+	(*AcceptAttemptResponse)(nil),            // 40: fabric.worker.v1.AcceptAttemptResponse
+	(*RejectAttemptRequest)(nil),             // 41: fabric.worker.v1.RejectAttemptRequest
+	(*RejectAttemptResponse)(nil),            // 42: fabric.worker.v1.RejectAttemptResponse
+	(*RenewLeaseRequest)(nil),                // 43: fabric.worker.v1.RenewLeaseRequest
+	(*RenewLeaseResponse)(nil),               // 44: fabric.worker.v1.RenewLeaseResponse
+	(*CapturedOutput)(nil),                   // 45: fabric.worker.v1.CapturedOutput
+	(*ArtifactRef)(nil),                      // 46: fabric.worker.v1.ArtifactRef
+	(*Result)(nil),                           // 47: fabric.worker.v1.Result
+	(*ReportResultRequest)(nil),              // 48: fabric.worker.v1.ReportResultRequest
+	(*ReportResultResponse)(nil),             // 49: fabric.worker.v1.ReportResultResponse
+	(*BeginCheckpointRequest)(nil),           // 50: fabric.worker.v1.BeginCheckpointRequest
+	(*BeginCheckpointResponse)(nil),          // 51: fabric.worker.v1.BeginCheckpointResponse
+	(*CheckpointManifest)(nil),               // 52: fabric.worker.v1.CheckpointManifest
+	(*CommitCheckpointRequest)(nil),          // 53: fabric.worker.v1.CommitCheckpointRequest
+	(*CommitCheckpointResponse)(nil),         // 54: fabric.worker.v1.CommitCheckpointResponse
+	(*CheckpointBlobDescriptor)(nil),         // 55: fabric.worker.v1.CheckpointBlobDescriptor
+	(*CheckpointMissingBlob)(nil),            // 56: fabric.worker.v1.CheckpointMissingBlob
+	(*BeginCheckpointUploadRequest)(nil),     // 57: fabric.worker.v1.BeginCheckpointUploadRequest
+	(*BeginCheckpointUploadResponse)(nil),    // 58: fabric.worker.v1.BeginCheckpointUploadResponse
+	(*WriteCheckpointBlobChunkRequest)(nil),  // 59: fabric.worker.v1.WriteCheckpointBlobChunkRequest
+	(*WriteCheckpointBlobChunkResponse)(nil), // 60: fabric.worker.v1.WriteCheckpointBlobChunkResponse
+	(*ReadCheckpointManifestRequest)(nil),    // 61: fabric.worker.v1.ReadCheckpointManifestRequest
+	(*ReadCheckpointManifestResponse)(nil),   // 62: fabric.worker.v1.ReadCheckpointManifestResponse
+	(*ReadCheckpointBlobChunkRequest)(nil),   // 63: fabric.worker.v1.ReadCheckpointBlobChunkRequest
+	(*ReadCheckpointBlobChunkResponse)(nil),  // 64: fabric.worker.v1.ReadCheckpointBlobChunkResponse
+	(*SnapshotFileEntry)(nil),                // 65: fabric.worker.v1.SnapshotFileEntry
+	(*GetSnapshotManifestRequest)(nil),       // 66: fabric.worker.v1.GetSnapshotManifestRequest
+	(*GetSnapshotManifestResponse)(nil),      // 67: fabric.worker.v1.GetSnapshotManifestResponse
+	(*ReadSnapshotBlobChunkRequest)(nil),     // 68: fabric.worker.v1.ReadSnapshotBlobChunkRequest
+	(*ReadSnapshotBlobChunkResponse)(nil),    // 69: fabric.worker.v1.ReadSnapshotBlobChunkResponse
+	(*BeginArtifactUploadRequest)(nil),       // 70: fabric.worker.v1.BeginArtifactUploadRequest
+	(*BeginArtifactUploadResponse)(nil),      // 71: fabric.worker.v1.BeginArtifactUploadResponse
+	(*WriteArtifactChunkRequest)(nil),        // 72: fabric.worker.v1.WriteArtifactChunkRequest
+	(*WriteArtifactChunkResponse)(nil),       // 73: fabric.worker.v1.WriteArtifactChunkResponse
+	(*CommitArtifactRequest)(nil),            // 74: fabric.worker.v1.CommitArtifactRequest
+	(*CommitArtifactResponse)(nil),           // 75: fabric.worker.v1.CommitArtifactResponse
+	(*ServiceProfileCapability)(nil),         // 76: fabric.worker.v1.ServiceProfileCapability
+	(*ServiceCapabilities)(nil),              // 77: fabric.worker.v1.ServiceCapabilities
+	(*SyncServicesRequest)(nil),              // 78: fabric.worker.v1.SyncServicesRequest
+	(*DesiredServiceAssignment)(nil),         // 79: fabric.worker.v1.DesiredServiceAssignment
+	(*SyncServicesResponse)(nil),             // 80: fabric.worker.v1.SyncServicesResponse
+	(*ReportServiceStatusRequest)(nil),       // 81: fabric.worker.v1.ReportServiceStatusRequest
+	(*ReportServiceStatusResponse)(nil),      // 82: fabric.worker.v1.ReportServiceStatusResponse
+	(*timestamppb.Timestamp)(nil),            // 83: google.protobuf.Timestamp
 }
 var file_fabric_worker_v1_worker_proto_depIdxs = []int32{
-	0,  // 0: fabric.worker.v1.Capabilities.os:type_name -> fabric.worker.v1.OperatingSystem
-	1,  // 1: fabric.worker.v1.Capabilities.architecture:type_name -> fabric.worker.v1.Architecture
-	13, // 2: fabric.worker.v1.Capabilities.supported_commands:type_name -> fabric.worker.v1.CommandWorkspace
-	19, // 3: fabric.worker.v1.Capabilities.gpu:type_name -> fabric.worker.v1.GpuCapabilities
-	18, // 4: fabric.worker.v1.Capabilities.checkpoint:type_name -> fabric.worker.v1.CheckpointCapabilities
-	17, // 5: fabric.worker.v1.Capabilities.workspace:type_name -> fabric.worker.v1.WorkspaceCapabilities
-	15, // 6: fabric.worker.v1.Capabilities.container:type_name -> fabric.worker.v1.ContainerCapabilities
-	66, // 7: fabric.worker.v1.Capabilities.service:type_name -> fabric.worker.v1.ServiceCapabilities
-	16, // 8: fabric.worker.v1.ContainerCapabilities.profiles:type_name -> fabric.worker.v1.ExecutionProfileCapability
-	0,  // 9: fabric.worker.v1.ExecutionProfileCapability.target_os:type_name -> fabric.worker.v1.OperatingSystem
-	1,  // 10: fabric.worker.v1.ExecutionProfileCapability.target_arch:type_name -> fabric.worker.v1.Architecture
-	20, // 11: fabric.worker.v1.GpuCapabilities.devices:type_name -> fabric.worker.v1.GpuDevice
-	0,  // 12: fabric.worker.v1.CpuRequirements.os:type_name -> fabric.worker.v1.OperatingSystem
-	1,  // 13: fabric.worker.v1.CpuRequirements.architecture:type_name -> fabric.worker.v1.Architecture
-	22, // 14: fabric.worker.v1.CpuRequirements.gpu:type_name -> fabric.worker.v1.GpuRequirements
-	0,  // 15: fabric.worker.v1.ExecutionProfileRef.target_os:type_name -> fabric.worker.v1.OperatingSystem
-	1,  // 16: fabric.worker.v1.ExecutionProfileRef.target_arch:type_name -> fabric.worker.v1.Architecture
-	21, // 17: fabric.worker.v1.JobSpec.requirements:type_name -> fabric.worker.v1.CpuRequirements
-	23, // 18: fabric.worker.v1.JobSpec.retry_policy:type_name -> fabric.worker.v1.RetryPolicy
-	24, // 19: fabric.worker.v1.JobSpec.checkpoint_policy:type_name -> fabric.worker.v1.CheckpointPolicy
-	25, // 20: fabric.worker.v1.JobSpec.snapshot:type_name -> fabric.worker.v1.SnapshotRef
-	26, // 21: fabric.worker.v1.JobSpec.execution_profile:type_name -> fabric.worker.v1.ExecutionProfileRef
-	72, // 22: fabric.worker.v1.LeaseGrant.expires_at:type_name -> google.protobuf.Timestamp
-	14, // 23: fabric.worker.v1.HeartbeatRequest.capabilities:type_name -> fabric.worker.v1.Capabilities
-	2,  // 24: fabric.worker.v1.HeartbeatRequest.availability:type_name -> fabric.worker.v1.Availability
-	72, // 25: fabric.worker.v1.HeartbeatResponse.recorded_at:type_name -> google.protobuf.Timestamp
-	29, // 26: fabric.worker.v1.HeartbeatResponse.pause_requested_attempt:type_name -> fabric.worker.v1.AttemptRef
-	29, // 27: fabric.worker.v1.HeartbeatResponse.cancel_requested_attempt:type_name -> fabric.worker.v1.AttemptRef
-	29, // 28: fabric.worker.v1.WorkOffer.attempt:type_name -> fabric.worker.v1.AttemptRef
-	27, // 29: fabric.worker.v1.WorkOffer.job:type_name -> fabric.worker.v1.JobSpec
-	30, // 30: fabric.worker.v1.WorkOffer.offer:type_name -> fabric.worker.v1.LeaseGrant
-	28, // 31: fabric.worker.v1.WorkOffer.resume_checkpoint:type_name -> fabric.worker.v1.CheckpointRef
-	6,  // 32: fabric.worker.v1.NoWork.reason:type_name -> fabric.worker.v1.NoWorkReason
-	34, // 33: fabric.worker.v1.ClaimWorkResponse.offer:type_name -> fabric.worker.v1.WorkOffer
-	36, // 34: fabric.worker.v1.ClaimWorkResponse.no_work:type_name -> fabric.worker.v1.NoWork
-	29, // 35: fabric.worker.v1.AcceptAttemptRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	30, // 36: fabric.worker.v1.AcceptAttemptResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
-	29, // 37: fabric.worker.v1.RejectAttemptRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	7,  // 38: fabric.worker.v1.RejectAttemptRequest.reason:type_name -> fabric.worker.v1.DeclineReason
-	3,  // 39: fabric.worker.v1.RejectAttemptResponse.job_state:type_name -> fabric.worker.v1.JobState
-	4,  // 40: fabric.worker.v1.RejectAttemptResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
-	29, // 41: fabric.worker.v1.RenewLeaseRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	30, // 42: fabric.worker.v1.RenewLeaseResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
-	8,  // 43: fabric.worker.v1.Result.outcome:type_name -> fabric.worker.v1.ResultOutcome
-	44, // 44: fabric.worker.v1.Result.stdout:type_name -> fabric.worker.v1.CapturedOutput
-	44, // 45: fabric.worker.v1.Result.stderr:type_name -> fabric.worker.v1.CapturedOutput
-	45, // 46: fabric.worker.v1.Result.artifacts:type_name -> fabric.worker.v1.ArtifactRef
-	29, // 47: fabric.worker.v1.ReportResultRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	46, // 48: fabric.worker.v1.ReportResultRequest.result:type_name -> fabric.worker.v1.Result
-	35, // 49: fabric.worker.v1.ReportResultRequest.timings:type_name -> fabric.worker.v1.AttemptTimings
-	3,  // 50: fabric.worker.v1.ReportResultResponse.job_state:type_name -> fabric.worker.v1.JobState
-	4,  // 51: fabric.worker.v1.ReportResultResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
-	29, // 52: fabric.worker.v1.BeginCheckpointRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	5,  // 53: fabric.worker.v1.BeginCheckpointRequest.reason:type_name -> fabric.worker.v1.PauseReason
-	30, // 54: fabric.worker.v1.BeginCheckpointResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
-	3,  // 55: fabric.worker.v1.BeginCheckpointResponse.job_state:type_name -> fabric.worker.v1.JobState
-	4,  // 56: fabric.worker.v1.BeginCheckpointResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
-	29, // 57: fabric.worker.v1.CommitCheckpointRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	5,  // 58: fabric.worker.v1.CommitCheckpointRequest.reason:type_name -> fabric.worker.v1.PauseReason
-	51, // 59: fabric.worker.v1.CommitCheckpointRequest.manifest:type_name -> fabric.worker.v1.CheckpointManifest
-	35, // 60: fabric.worker.v1.CommitCheckpointRequest.timings:type_name -> fabric.worker.v1.AttemptTimings
-	3,  // 61: fabric.worker.v1.CommitCheckpointResponse.job_state:type_name -> fabric.worker.v1.JobState
-	4,  // 62: fabric.worker.v1.CommitCheckpointResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
-	28, // 63: fabric.worker.v1.CommitCheckpointResponse.checkpoint:type_name -> fabric.worker.v1.CheckpointRef
-	29, // 64: fabric.worker.v1.GetSnapshotManifestRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	54, // 65: fabric.worker.v1.GetSnapshotManifestResponse.files:type_name -> fabric.worker.v1.SnapshotFileEntry
-	29, // 66: fabric.worker.v1.ReadSnapshotBlobChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	29, // 67: fabric.worker.v1.BeginArtifactUploadRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	72, // 68: fabric.worker.v1.BeginArtifactUploadResponse.expires_at:type_name -> google.protobuf.Timestamp
-	29, // 69: fabric.worker.v1.WriteArtifactChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	29, // 70: fabric.worker.v1.CommitArtifactRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
-	45, // 71: fabric.worker.v1.CommitArtifactResponse.artifact:type_name -> fabric.worker.v1.ArtifactRef
-	0,  // 72: fabric.worker.v1.ServiceProfileCapability.target_os:type_name -> fabric.worker.v1.OperatingSystem
-	1,  // 73: fabric.worker.v1.ServiceProfileCapability.target_arch:type_name -> fabric.worker.v1.Architecture
-	12, // 74: fabric.worker.v1.ServiceProfileCapability.default_restart_policy:type_name -> fabric.worker.v1.ServiceRestartPolicy
-	9,  // 75: fabric.worker.v1.ServiceCapabilities.policy:type_name -> fabric.worker.v1.ServicePolicyMode
-	65, // 76: fabric.worker.v1.ServiceCapabilities.profiles:type_name -> fabric.worker.v1.ServiceProfileCapability
-	11, // 77: fabric.worker.v1.DesiredServiceAssignment.desired_state:type_name -> fabric.worker.v1.ServiceDesiredState
-	12, // 78: fabric.worker.v1.DesiredServiceAssignment.restart_policy:type_name -> fabric.worker.v1.ServiceRestartPolicy
-	72, // 79: fabric.worker.v1.SyncServicesResponse.server_time:type_name -> google.protobuf.Timestamp
-	68, // 80: fabric.worker.v1.SyncServicesResponse.services:type_name -> fabric.worker.v1.DesiredServiceAssignment
-	10, // 81: fabric.worker.v1.ReportServiceStatusRequest.state:type_name -> fabric.worker.v1.ServiceState
-	11, // 82: fabric.worker.v1.ReportServiceStatusResponse.desired_state:type_name -> fabric.worker.v1.ServiceDesiredState
-	31, // 83: fabric.worker.v1.WorkerService.Heartbeat:input_type -> fabric.worker.v1.HeartbeatRequest
-	33, // 84: fabric.worker.v1.WorkerService.ClaimWork:input_type -> fabric.worker.v1.ClaimWorkRequest
-	38, // 85: fabric.worker.v1.WorkerService.AcceptAttempt:input_type -> fabric.worker.v1.AcceptAttemptRequest
-	40, // 86: fabric.worker.v1.WorkerService.RejectAttempt:input_type -> fabric.worker.v1.RejectAttemptRequest
-	42, // 87: fabric.worker.v1.WorkerService.RenewLease:input_type -> fabric.worker.v1.RenewLeaseRequest
-	47, // 88: fabric.worker.v1.WorkerService.ReportResult:input_type -> fabric.worker.v1.ReportResultRequest
-	49, // 89: fabric.worker.v1.WorkerService.BeginCheckpoint:input_type -> fabric.worker.v1.BeginCheckpointRequest
-	52, // 90: fabric.worker.v1.WorkerService.CommitCheckpoint:input_type -> fabric.worker.v1.CommitCheckpointRequest
-	55, // 91: fabric.worker.v1.WorkerService.GetSnapshotManifest:input_type -> fabric.worker.v1.GetSnapshotManifestRequest
-	57, // 92: fabric.worker.v1.WorkerService.ReadSnapshotBlobChunk:input_type -> fabric.worker.v1.ReadSnapshotBlobChunkRequest
-	59, // 93: fabric.worker.v1.WorkerService.BeginArtifactUpload:input_type -> fabric.worker.v1.BeginArtifactUploadRequest
-	61, // 94: fabric.worker.v1.WorkerService.WriteArtifactChunk:input_type -> fabric.worker.v1.WriteArtifactChunkRequest
-	63, // 95: fabric.worker.v1.WorkerService.CommitArtifact:input_type -> fabric.worker.v1.CommitArtifactRequest
-	67, // 96: fabric.worker.v1.WorkerService.SyncServices:input_type -> fabric.worker.v1.SyncServicesRequest
-	70, // 97: fabric.worker.v1.WorkerService.ReportServiceStatus:input_type -> fabric.worker.v1.ReportServiceStatusRequest
-	32, // 98: fabric.worker.v1.WorkerService.Heartbeat:output_type -> fabric.worker.v1.HeartbeatResponse
-	37, // 99: fabric.worker.v1.WorkerService.ClaimWork:output_type -> fabric.worker.v1.ClaimWorkResponse
-	39, // 100: fabric.worker.v1.WorkerService.AcceptAttempt:output_type -> fabric.worker.v1.AcceptAttemptResponse
-	41, // 101: fabric.worker.v1.WorkerService.RejectAttempt:output_type -> fabric.worker.v1.RejectAttemptResponse
-	43, // 102: fabric.worker.v1.WorkerService.RenewLease:output_type -> fabric.worker.v1.RenewLeaseResponse
-	48, // 103: fabric.worker.v1.WorkerService.ReportResult:output_type -> fabric.worker.v1.ReportResultResponse
-	50, // 104: fabric.worker.v1.WorkerService.BeginCheckpoint:output_type -> fabric.worker.v1.BeginCheckpointResponse
-	53, // 105: fabric.worker.v1.WorkerService.CommitCheckpoint:output_type -> fabric.worker.v1.CommitCheckpointResponse
-	56, // 106: fabric.worker.v1.WorkerService.GetSnapshotManifest:output_type -> fabric.worker.v1.GetSnapshotManifestResponse
-	58, // 107: fabric.worker.v1.WorkerService.ReadSnapshotBlobChunk:output_type -> fabric.worker.v1.ReadSnapshotBlobChunkResponse
-	60, // 108: fabric.worker.v1.WorkerService.BeginArtifactUpload:output_type -> fabric.worker.v1.BeginArtifactUploadResponse
-	62, // 109: fabric.worker.v1.WorkerService.WriteArtifactChunk:output_type -> fabric.worker.v1.WriteArtifactChunkResponse
-	64, // 110: fabric.worker.v1.WorkerService.CommitArtifact:output_type -> fabric.worker.v1.CommitArtifactResponse
-	69, // 111: fabric.worker.v1.WorkerService.SyncServices:output_type -> fabric.worker.v1.SyncServicesResponse
-	71, // 112: fabric.worker.v1.WorkerService.ReportServiceStatus:output_type -> fabric.worker.v1.ReportServiceStatusResponse
-	98, // [98:113] is the sub-list for method output_type
-	83, // [83:98] is the sub-list for method input_type
-	83, // [83:83] is the sub-list for extension type_name
-	83, // [83:83] is the sub-list for extension extendee
-	0,  // [0:83] is the sub-list for field type_name
+	0,   // 0: fabric.worker.v1.Capabilities.os:type_name -> fabric.worker.v1.OperatingSystem
+	1,   // 1: fabric.worker.v1.Capabilities.architecture:type_name -> fabric.worker.v1.Architecture
+	14,  // 2: fabric.worker.v1.Capabilities.supported_commands:type_name -> fabric.worker.v1.CommandWorkspace
+	20,  // 3: fabric.worker.v1.Capabilities.gpu:type_name -> fabric.worker.v1.GpuCapabilities
+	19,  // 4: fabric.worker.v1.Capabilities.checkpoint:type_name -> fabric.worker.v1.CheckpointCapabilities
+	18,  // 5: fabric.worker.v1.Capabilities.workspace:type_name -> fabric.worker.v1.WorkspaceCapabilities
+	16,  // 6: fabric.worker.v1.Capabilities.container:type_name -> fabric.worker.v1.ContainerCapabilities
+	77,  // 7: fabric.worker.v1.Capabilities.service:type_name -> fabric.worker.v1.ServiceCapabilities
+	17,  // 8: fabric.worker.v1.ContainerCapabilities.profiles:type_name -> fabric.worker.v1.ExecutionProfileCapability
+	0,   // 9: fabric.worker.v1.ExecutionProfileCapability.target_os:type_name -> fabric.worker.v1.OperatingSystem
+	1,   // 10: fabric.worker.v1.ExecutionProfileCapability.target_arch:type_name -> fabric.worker.v1.Architecture
+	21,  // 11: fabric.worker.v1.GpuCapabilities.devices:type_name -> fabric.worker.v1.GpuDevice
+	0,   // 12: fabric.worker.v1.CpuRequirements.os:type_name -> fabric.worker.v1.OperatingSystem
+	1,   // 13: fabric.worker.v1.CpuRequirements.architecture:type_name -> fabric.worker.v1.Architecture
+	23,  // 14: fabric.worker.v1.CpuRequirements.gpu:type_name -> fabric.worker.v1.GpuRequirements
+	0,   // 15: fabric.worker.v1.ExecutionProfileRef.target_os:type_name -> fabric.worker.v1.OperatingSystem
+	1,   // 16: fabric.worker.v1.ExecutionProfileRef.target_arch:type_name -> fabric.worker.v1.Architecture
+	22,  // 17: fabric.worker.v1.JobSpec.requirements:type_name -> fabric.worker.v1.CpuRequirements
+	24,  // 18: fabric.worker.v1.JobSpec.retry_policy:type_name -> fabric.worker.v1.RetryPolicy
+	25,  // 19: fabric.worker.v1.JobSpec.checkpoint_policy:type_name -> fabric.worker.v1.CheckpointPolicy
+	26,  // 20: fabric.worker.v1.JobSpec.snapshot:type_name -> fabric.worker.v1.SnapshotRef
+	27,  // 21: fabric.worker.v1.JobSpec.execution_profile:type_name -> fabric.worker.v1.ExecutionProfileRef
+	6,   // 22: fabric.worker.v1.CheckpointRef.storage_mode:type_name -> fabric.worker.v1.CheckpointStorageMode
+	0,   // 23: fabric.worker.v1.CheckpointRef.source_os:type_name -> fabric.worker.v1.OperatingSystem
+	1,   // 24: fabric.worker.v1.CheckpointRef.source_arch:type_name -> fabric.worker.v1.Architecture
+	83,  // 25: fabric.worker.v1.LeaseGrant.expires_at:type_name -> google.protobuf.Timestamp
+	15,  // 26: fabric.worker.v1.HeartbeatRequest.capabilities:type_name -> fabric.worker.v1.Capabilities
+	2,   // 27: fabric.worker.v1.HeartbeatRequest.availability:type_name -> fabric.worker.v1.Availability
+	83,  // 28: fabric.worker.v1.HeartbeatResponse.recorded_at:type_name -> google.protobuf.Timestamp
+	30,  // 29: fabric.worker.v1.HeartbeatResponse.pause_requested_attempt:type_name -> fabric.worker.v1.AttemptRef
+	30,  // 30: fabric.worker.v1.HeartbeatResponse.cancel_requested_attempt:type_name -> fabric.worker.v1.AttemptRef
+	30,  // 31: fabric.worker.v1.WorkOffer.attempt:type_name -> fabric.worker.v1.AttemptRef
+	28,  // 32: fabric.worker.v1.WorkOffer.job:type_name -> fabric.worker.v1.JobSpec
+	31,  // 33: fabric.worker.v1.WorkOffer.offer:type_name -> fabric.worker.v1.LeaseGrant
+	29,  // 34: fabric.worker.v1.WorkOffer.resume_checkpoint:type_name -> fabric.worker.v1.CheckpointRef
+	7,   // 35: fabric.worker.v1.NoWork.reason:type_name -> fabric.worker.v1.NoWorkReason
+	35,  // 36: fabric.worker.v1.ClaimWorkResponse.offer:type_name -> fabric.worker.v1.WorkOffer
+	37,  // 37: fabric.worker.v1.ClaimWorkResponse.no_work:type_name -> fabric.worker.v1.NoWork
+	30,  // 38: fabric.worker.v1.AcceptAttemptRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	31,  // 39: fabric.worker.v1.AcceptAttemptResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
+	30,  // 40: fabric.worker.v1.RejectAttemptRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	8,   // 41: fabric.worker.v1.RejectAttemptRequest.reason:type_name -> fabric.worker.v1.DeclineReason
+	3,   // 42: fabric.worker.v1.RejectAttemptResponse.job_state:type_name -> fabric.worker.v1.JobState
+	4,   // 43: fabric.worker.v1.RejectAttemptResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
+	30,  // 44: fabric.worker.v1.RenewLeaseRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	31,  // 45: fabric.worker.v1.RenewLeaseResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
+	9,   // 46: fabric.worker.v1.Result.outcome:type_name -> fabric.worker.v1.ResultOutcome
+	45,  // 47: fabric.worker.v1.Result.stdout:type_name -> fabric.worker.v1.CapturedOutput
+	45,  // 48: fabric.worker.v1.Result.stderr:type_name -> fabric.worker.v1.CapturedOutput
+	46,  // 49: fabric.worker.v1.Result.artifacts:type_name -> fabric.worker.v1.ArtifactRef
+	30,  // 50: fabric.worker.v1.ReportResultRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	47,  // 51: fabric.worker.v1.ReportResultRequest.result:type_name -> fabric.worker.v1.Result
+	36,  // 52: fabric.worker.v1.ReportResultRequest.timings:type_name -> fabric.worker.v1.AttemptTimings
+	3,   // 53: fabric.worker.v1.ReportResultResponse.job_state:type_name -> fabric.worker.v1.JobState
+	4,   // 54: fabric.worker.v1.ReportResultResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
+	30,  // 55: fabric.worker.v1.BeginCheckpointRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	5,   // 56: fabric.worker.v1.BeginCheckpointRequest.reason:type_name -> fabric.worker.v1.PauseReason
+	31,  // 57: fabric.worker.v1.BeginCheckpointResponse.grant:type_name -> fabric.worker.v1.LeaseGrant
+	3,   // 58: fabric.worker.v1.BeginCheckpointResponse.job_state:type_name -> fabric.worker.v1.JobState
+	4,   // 59: fabric.worker.v1.BeginCheckpointResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
+	30,  // 60: fabric.worker.v1.CommitCheckpointRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	5,   // 61: fabric.worker.v1.CommitCheckpointRequest.reason:type_name -> fabric.worker.v1.PauseReason
+	52,  // 62: fabric.worker.v1.CommitCheckpointRequest.manifest:type_name -> fabric.worker.v1.CheckpointManifest
+	36,  // 63: fabric.worker.v1.CommitCheckpointRequest.timings:type_name -> fabric.worker.v1.AttemptTimings
+	3,   // 64: fabric.worker.v1.CommitCheckpointResponse.job_state:type_name -> fabric.worker.v1.JobState
+	4,   // 65: fabric.worker.v1.CommitCheckpointResponse.attempt_state:type_name -> fabric.worker.v1.AttemptState
+	29,  // 66: fabric.worker.v1.CommitCheckpointResponse.checkpoint:type_name -> fabric.worker.v1.CheckpointRef
+	30,  // 67: fabric.worker.v1.BeginCheckpointUploadRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	55,  // 68: fabric.worker.v1.BeginCheckpointUploadRequest.segments:type_name -> fabric.worker.v1.CheckpointBlobDescriptor
+	56,  // 69: fabric.worker.v1.BeginCheckpointUploadResponse.missing_blobs:type_name -> fabric.worker.v1.CheckpointMissingBlob
+	83,  // 70: fabric.worker.v1.BeginCheckpointUploadResponse.expires_at:type_name -> google.protobuf.Timestamp
+	30,  // 71: fabric.worker.v1.WriteCheckpointBlobChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	30,  // 72: fabric.worker.v1.ReadCheckpointManifestRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	55,  // 73: fabric.worker.v1.ReadCheckpointManifestResponse.segments:type_name -> fabric.worker.v1.CheckpointBlobDescriptor
+	30,  // 74: fabric.worker.v1.ReadCheckpointBlobChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	30,  // 75: fabric.worker.v1.GetSnapshotManifestRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	65,  // 76: fabric.worker.v1.GetSnapshotManifestResponse.files:type_name -> fabric.worker.v1.SnapshotFileEntry
+	30,  // 77: fabric.worker.v1.ReadSnapshotBlobChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	30,  // 78: fabric.worker.v1.BeginArtifactUploadRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	83,  // 79: fabric.worker.v1.BeginArtifactUploadResponse.expires_at:type_name -> google.protobuf.Timestamp
+	30,  // 80: fabric.worker.v1.WriteArtifactChunkRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	30,  // 81: fabric.worker.v1.CommitArtifactRequest.attempt:type_name -> fabric.worker.v1.AttemptRef
+	46,  // 82: fabric.worker.v1.CommitArtifactResponse.artifact:type_name -> fabric.worker.v1.ArtifactRef
+	0,   // 83: fabric.worker.v1.ServiceProfileCapability.target_os:type_name -> fabric.worker.v1.OperatingSystem
+	1,   // 84: fabric.worker.v1.ServiceProfileCapability.target_arch:type_name -> fabric.worker.v1.Architecture
+	13,  // 85: fabric.worker.v1.ServiceProfileCapability.default_restart_policy:type_name -> fabric.worker.v1.ServiceRestartPolicy
+	10,  // 86: fabric.worker.v1.ServiceCapabilities.policy:type_name -> fabric.worker.v1.ServicePolicyMode
+	76,  // 87: fabric.worker.v1.ServiceCapabilities.profiles:type_name -> fabric.worker.v1.ServiceProfileCapability
+	12,  // 88: fabric.worker.v1.DesiredServiceAssignment.desired_state:type_name -> fabric.worker.v1.ServiceDesiredState
+	13,  // 89: fabric.worker.v1.DesiredServiceAssignment.restart_policy:type_name -> fabric.worker.v1.ServiceRestartPolicy
+	83,  // 90: fabric.worker.v1.SyncServicesResponse.server_time:type_name -> google.protobuf.Timestamp
+	79,  // 91: fabric.worker.v1.SyncServicesResponse.services:type_name -> fabric.worker.v1.DesiredServiceAssignment
+	11,  // 92: fabric.worker.v1.ReportServiceStatusRequest.state:type_name -> fabric.worker.v1.ServiceState
+	12,  // 93: fabric.worker.v1.ReportServiceStatusResponse.desired_state:type_name -> fabric.worker.v1.ServiceDesiredState
+	32,  // 94: fabric.worker.v1.WorkerService.Heartbeat:input_type -> fabric.worker.v1.HeartbeatRequest
+	34,  // 95: fabric.worker.v1.WorkerService.ClaimWork:input_type -> fabric.worker.v1.ClaimWorkRequest
+	39,  // 96: fabric.worker.v1.WorkerService.AcceptAttempt:input_type -> fabric.worker.v1.AcceptAttemptRequest
+	41,  // 97: fabric.worker.v1.WorkerService.RejectAttempt:input_type -> fabric.worker.v1.RejectAttemptRequest
+	43,  // 98: fabric.worker.v1.WorkerService.RenewLease:input_type -> fabric.worker.v1.RenewLeaseRequest
+	48,  // 99: fabric.worker.v1.WorkerService.ReportResult:input_type -> fabric.worker.v1.ReportResultRequest
+	50,  // 100: fabric.worker.v1.WorkerService.BeginCheckpoint:input_type -> fabric.worker.v1.BeginCheckpointRequest
+	53,  // 101: fabric.worker.v1.WorkerService.CommitCheckpoint:input_type -> fabric.worker.v1.CommitCheckpointRequest
+	57,  // 102: fabric.worker.v1.WorkerService.BeginCheckpointUpload:input_type -> fabric.worker.v1.BeginCheckpointUploadRequest
+	59,  // 103: fabric.worker.v1.WorkerService.WriteCheckpointBlobChunk:input_type -> fabric.worker.v1.WriteCheckpointBlobChunkRequest
+	61,  // 104: fabric.worker.v1.WorkerService.ReadCheckpointManifest:input_type -> fabric.worker.v1.ReadCheckpointManifestRequest
+	63,  // 105: fabric.worker.v1.WorkerService.ReadCheckpointBlobChunk:input_type -> fabric.worker.v1.ReadCheckpointBlobChunkRequest
+	66,  // 106: fabric.worker.v1.WorkerService.GetSnapshotManifest:input_type -> fabric.worker.v1.GetSnapshotManifestRequest
+	68,  // 107: fabric.worker.v1.WorkerService.ReadSnapshotBlobChunk:input_type -> fabric.worker.v1.ReadSnapshotBlobChunkRequest
+	70,  // 108: fabric.worker.v1.WorkerService.BeginArtifactUpload:input_type -> fabric.worker.v1.BeginArtifactUploadRequest
+	72,  // 109: fabric.worker.v1.WorkerService.WriteArtifactChunk:input_type -> fabric.worker.v1.WriteArtifactChunkRequest
+	74,  // 110: fabric.worker.v1.WorkerService.CommitArtifact:input_type -> fabric.worker.v1.CommitArtifactRequest
+	78,  // 111: fabric.worker.v1.WorkerService.SyncServices:input_type -> fabric.worker.v1.SyncServicesRequest
+	81,  // 112: fabric.worker.v1.WorkerService.ReportServiceStatus:input_type -> fabric.worker.v1.ReportServiceStatusRequest
+	33,  // 113: fabric.worker.v1.WorkerService.Heartbeat:output_type -> fabric.worker.v1.HeartbeatResponse
+	38,  // 114: fabric.worker.v1.WorkerService.ClaimWork:output_type -> fabric.worker.v1.ClaimWorkResponse
+	40,  // 115: fabric.worker.v1.WorkerService.AcceptAttempt:output_type -> fabric.worker.v1.AcceptAttemptResponse
+	42,  // 116: fabric.worker.v1.WorkerService.RejectAttempt:output_type -> fabric.worker.v1.RejectAttemptResponse
+	44,  // 117: fabric.worker.v1.WorkerService.RenewLease:output_type -> fabric.worker.v1.RenewLeaseResponse
+	49,  // 118: fabric.worker.v1.WorkerService.ReportResult:output_type -> fabric.worker.v1.ReportResultResponse
+	51,  // 119: fabric.worker.v1.WorkerService.BeginCheckpoint:output_type -> fabric.worker.v1.BeginCheckpointResponse
+	54,  // 120: fabric.worker.v1.WorkerService.CommitCheckpoint:output_type -> fabric.worker.v1.CommitCheckpointResponse
+	58,  // 121: fabric.worker.v1.WorkerService.BeginCheckpointUpload:output_type -> fabric.worker.v1.BeginCheckpointUploadResponse
+	60,  // 122: fabric.worker.v1.WorkerService.WriteCheckpointBlobChunk:output_type -> fabric.worker.v1.WriteCheckpointBlobChunkResponse
+	62,  // 123: fabric.worker.v1.WorkerService.ReadCheckpointManifest:output_type -> fabric.worker.v1.ReadCheckpointManifestResponse
+	64,  // 124: fabric.worker.v1.WorkerService.ReadCheckpointBlobChunk:output_type -> fabric.worker.v1.ReadCheckpointBlobChunkResponse
+	67,  // 125: fabric.worker.v1.WorkerService.GetSnapshotManifest:output_type -> fabric.worker.v1.GetSnapshotManifestResponse
+	69,  // 126: fabric.worker.v1.WorkerService.ReadSnapshotBlobChunk:output_type -> fabric.worker.v1.ReadSnapshotBlobChunkResponse
+	71,  // 127: fabric.worker.v1.WorkerService.BeginArtifactUpload:output_type -> fabric.worker.v1.BeginArtifactUploadResponse
+	73,  // 128: fabric.worker.v1.WorkerService.WriteArtifactChunk:output_type -> fabric.worker.v1.WriteArtifactChunkResponse
+	75,  // 129: fabric.worker.v1.WorkerService.CommitArtifact:output_type -> fabric.worker.v1.CommitArtifactResponse
+	80,  // 130: fabric.worker.v1.WorkerService.SyncServices:output_type -> fabric.worker.v1.SyncServicesResponse
+	82,  // 131: fabric.worker.v1.WorkerService.ReportServiceStatus:output_type -> fabric.worker.v1.ReportServiceStatusResponse
+	113, // [113:132] is the sub-list for method output_type
+	94,  // [94:113] is the sub-list for method input_type
+	94,  // [94:94] is the sub-list for extension type_name
+	94,  // [94:94] is the sub-list for extension extendee
+	0,   // [0:94] is the sub-list for field type_name
 }
 
 func init() { file_fabric_worker_v1_worker_proto_init() }
@@ -6019,6 +6961,8 @@ func file_fabric_worker_v1_worker_proto_init() {
 	if File_fabric_worker_v1_worker_proto != nil {
 		return
 	}
+	file_fabric_worker_v1_worker_proto_msgTypes[11].OneofWrappers = []any{}
+	file_fabric_worker_v1_worker_proto_msgTypes[15].OneofWrappers = []any{}
 	file_fabric_worker_v1_worker_proto_msgTypes[21].OneofWrappers = []any{}
 	file_fabric_worker_v1_worker_proto_msgTypes[24].OneofWrappers = []any{
 		(*ClaimWorkResponse_Offer)(nil),
@@ -6029,15 +6973,16 @@ func file_fabric_worker_v1_worker_proto_init() {
 	file_fabric_worker_v1_worker_proto_msgTypes[31].OneofWrappers = []any{}
 	file_fabric_worker_v1_worker_proto_msgTypes[33].OneofWrappers = []any{}
 	file_fabric_worker_v1_worker_proto_msgTypes[39].OneofWrappers = []any{}
-	file_fabric_worker_v1_worker_proto_msgTypes[55].OneofWrappers = []any{}
-	file_fabric_worker_v1_worker_proto_msgTypes[57].OneofWrappers = []any{}
+	file_fabric_worker_v1_worker_proto_msgTypes[48].OneofWrappers = []any{}
+	file_fabric_worker_v1_worker_proto_msgTypes[65].OneofWrappers = []any{}
+	file_fabric_worker_v1_worker_proto_msgTypes[67].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fabric_worker_v1_worker_proto_rawDesc), len(file_fabric_worker_v1_worker_proto_rawDesc)),
-			NumEnums:      13,
-			NumMessages:   59,
+			NumEnums:      14,
+			NumMessages:   69,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

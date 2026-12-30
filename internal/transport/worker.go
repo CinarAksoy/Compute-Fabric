@@ -2,6 +2,9 @@ package transport
 
 import (
 	"context"
+	"errors"
+	"time"
+
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/store"
@@ -11,7 +14,6 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
-	"time"
 )
 
 type workerKey struct{}
@@ -65,11 +67,51 @@ func (w Worker) RenewLease(ctx context.Context, r *pb.RenewLeaseRequest) (*pb.Re
 func (w Worker) ReportResult(ctx context.Context, r *pb.ReportResultRequest) (*pb.ReportResultResponse, error) {
 	return w.Store.Report(ctx, worker(ctx), r)
 }
+func mapStoreError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	switch {
+	case errors.Is(err, store.ErrQuotaExceeded):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, store.ErrExpired):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, store.ErrOffsetConflict):
+		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, store.ErrIntegrity):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, store.ErrStorageUnavailable):
+		return status.Error(codes.Unavailable, err.Error())
+	default:
+		return err
+	}
+}
+
 func (w Worker) BeginCheckpoint(ctx context.Context, r *pb.BeginCheckpointRequest) (*pb.BeginCheckpointResponse, error) {
 	return w.Store.BeginCheckpoint(ctx, worker(ctx), r)
 }
 func (w Worker) CommitCheckpoint(ctx context.Context, r *pb.CommitCheckpointRequest) (*pb.CommitCheckpointResponse, error) {
-	return w.Store.CommitCheckpoint(ctx, worker(ctx), r)
+	out, err := w.Store.CommitCheckpoint(ctx, worker(ctx), r)
+	return out, mapStoreError(err)
+}
+func (w Worker) BeginCheckpointUpload(ctx context.Context, r *pb.BeginCheckpointUploadRequest) (*pb.BeginCheckpointUploadResponse, error) {
+	out, err := w.Store.BeginCheckpointUpload(ctx, worker(ctx), r)
+	return out, mapStoreError(err)
+}
+func (w Worker) WriteCheckpointBlobChunk(ctx context.Context, r *pb.WriteCheckpointBlobChunkRequest) (*pb.WriteCheckpointBlobChunkResponse, error) {
+	out, err := w.Store.WriteCheckpointBlobChunk(ctx, worker(ctx), r)
+	return out, mapStoreError(err)
+}
+func (w Worker) ReadCheckpointManifest(ctx context.Context, r *pb.ReadCheckpointManifestRequest) (*pb.ReadCheckpointManifestResponse, error) {
+	out, err := w.Store.ReadCheckpointManifest(ctx, worker(ctx), r)
+	return out, mapStoreError(err)
+}
+func (w Worker) ReadCheckpointBlobChunk(ctx context.Context, r *pb.ReadCheckpointBlobChunkRequest) (*pb.ReadCheckpointBlobChunkResponse, error) {
+	out, err := w.Store.ReadCheckpointBlobChunk(ctx, worker(ctx), r)
+	return out, mapStoreError(err)
 }
 func (w Worker) GetSnapshotManifest(ctx context.Context, r *pb.GetSnapshotManifestRequest) (*pb.GetSnapshotManifestResponse, error) {
 	return w.Store.GetSnapshotManifest(ctx, worker(ctx), r)

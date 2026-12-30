@@ -39,6 +39,11 @@ var sessionsMonitoringMigration string
 //go:embed 008.sql
 var servicesMigration string
 
+//go:embed 009.sql
+var checkpointMigrationEvalMigration string
+
+const SchemaVersion = 9
+
 const lockID int64 = 60824101
 
 const (
@@ -47,6 +52,7 @@ const (
 	DefaultUploadSessionTTL        = time.Hour
 	DefaultSnapshotTTL             = 24 * time.Hour
 	DefaultArtifactTTL             = 24 * time.Hour
+	DefaultCheckpointTTL           = 24 * time.Hour
 	DefaultAuditRetention          = 30 * 24 * time.Hour
 )
 
@@ -57,6 +63,7 @@ type StorageConfig struct {
 	UploadSessionTTL  time.Duration
 	SnapshotTTL       time.Duration
 	ArtifactTTL       time.Duration
+	CheckpointTTL     time.Duration
 	AuditRetention    time.Duration
 }
 
@@ -89,6 +96,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 			UploadSessionTTL:  DefaultUploadSessionTTL,
 			SnapshotTTL:       DefaultSnapshotTTL,
 			ArtifactTTL:       DefaultArtifactTTL,
+			CheckpointTTL:     DefaultCheckpointTTL,
 			AuditRetention:    DefaultAuditRetention,
 		},
 	}
@@ -120,6 +128,9 @@ func (s *Store) ConfigureStorage(cfg StorageConfig) {
 	}
 	if cfg.ArtifactTTL <= 0 {
 		cfg.ArtifactTTL = DefaultArtifactTTL
+	}
+	if cfg.CheckpointTTL <= 0 {
+		cfg.CheckpointTTL = DefaultCheckpointTTL
 	}
 	if cfg.AuditRetention <= 0 {
 		cfg.AuditRetention = DefaultAuditRetention
@@ -223,6 +234,16 @@ func (s *Store) migrate(ctx context.Context) error {
 		// trial) lack the dispatch timestamp that 008.sql now creates.
 		if _, err = tx.Exec(ctx, schema8Repair); err != nil {
 			return err
+		}
+		fallthrough
+	case 9:
+		if version < 9 {
+			if _, err = tx.Exec(ctx, checkpointMigrationEvalMigration); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (9)"); err != nil {
+				return err
+			}
 		}
 	default:
 		return errors.New("unsupported schema version")

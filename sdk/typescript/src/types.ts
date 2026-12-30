@@ -23,6 +23,8 @@ export type AttemptState =
 
 export type PauseReason = "OWNER_ACTIVITY" | "MANUAL";
 
+export type CheckpointStorageMode = "LOCAL_ONLY" | "DURABLE_CONTROLLER";
+
 export type ServiceState =
   | "PENDING"
   | "STARTING"
@@ -87,6 +89,7 @@ export interface CheckpointPolicy {
   version: number;
   format_version: number;
   runtime_version: number;
+  migratable?: boolean;
 }
 
 export interface SnapshotRef {
@@ -184,6 +187,20 @@ export interface AttemptDetail {
   selected_gpu_id?: string;
   resume_checkpoint_id?: string;
   committed_checkpoint_id?: string;
+  migrated_from_device_id?: string;
+}
+
+export interface AttemptTimelineEntry {
+  attempt_id: string;
+  worker_id: string;
+  state: AttemptState | string;
+  migrated_from_device_id?: string;
+  pause_reason?: PauseReason | string;
+  decline_reason?: string;
+  staging_ms?: number;
+  runtime_ms?: number;
+  checkpoint_ms?: number;
+  [key: string]: unknown;
 }
 
 export interface CheckpointRef {
@@ -198,6 +215,12 @@ export interface CheckpointRef {
   input_digest: string;
   manifest_digest: string;
   generation: number;
+  storage_mode?: CheckpointStorageMode;
+  portable?: boolean;
+  source_os?: string;
+  source_arch?: string;
+  durable_blob_count?: number;
+  durable_bytes?: number;
 }
 
 export interface Job {
@@ -236,6 +259,7 @@ export interface JobSummary {
     attempt_id: string;
     worker_id: string;
     state: string;
+    migrated_from_device_id?: string;
   } | null;
   created_at?: string;
   updated_at?: string;
@@ -471,7 +495,7 @@ export interface JobTimeline {
   session_id?: string;
   trace_id?: string;
   telemetry: Record<string, unknown>;
-  attempts: Record<string, unknown>[];
+  attempts: AttemptTimelineEntry[];
   checkpoints: CheckpointRef[];
   usage: UsageRecord[];
   audit_events: AuditEvent[];

@@ -69,6 +69,7 @@ type Attempt struct {
 	StagingMS              int64
 	RuntimeMS              int64
 	CheckpointMS           int64
+	MigratedFromDevice     *int64
 }
 
 type Checkpoint struct {
@@ -84,10 +85,22 @@ type Checkpoint struct {
 	TotalBytes               uint64
 	PauseReason              string
 	CreatedAt                time.Time
+	StorageMode              string
+	Portable                 bool
+	SourceOS                 string
+	SourceArch               string
+	ManifestJSON             []byte
+	ExpiresAt                *time.Time
+	DurableBlobCount         int32
+	DurableBytes             int64
+}
+
+func (c Checkpoint) IsDurablePortable() bool {
+	return c.StorageMode == "DURABLE_CONTROLLER" && c.Portable && c.DurableBlobCount > 0
 }
 
 func (c Checkpoint) Proto() *pb.CheckpointRef {
-	return &pb.CheckpointRef{
+	ref := &pb.CheckpointRef{
 		CheckpointId:     ID("C", c.ID),
 		JobId:            ID("J", c.Job),
 		SourceAttemptId:  ID("A", c.Attempt),
@@ -100,10 +113,37 @@ func (c Checkpoint) Proto() *pb.CheckpointRef {
 		ManifestDigest:   c.ManifestDigest,
 		Generation:       c.Generation,
 	}
+	if mode := scheduler.ParseCheckpointStorageMode(c.StorageMode); mode != pb.CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_UNSPECIFIED {
+		ref.StorageMode = &mode
+	}
+	if c.StorageMode == "DURABLE_CONTROLLER" {
+		p := c.Portable
+		ref.Portable = &p
+		cnt := uint32(max(c.DurableBlobCount, 0))
+		bytes := uint64(max(c.DurableBytes, 0))
+		ref.DurableBlobCount = &cnt
+		ref.DurableBytes = &bytes
+	} else if c.Portable {
+		p := c.Portable
+		ref.Portable = &p
+	}
+	if c.SourceOS != "" {
+		if v, ok := pb.OperatingSystem_value["OPERATING_SYSTEM_"+c.SourceOS]; ok && v != 0 {
+			osVal := pb.OperatingSystem(v)
+			ref.SourceOs = &osVal
+		}
+	}
+	if c.SourceArch != "" {
+		if v, ok := pb.Architecture_value["ARCHITECTURE_"+c.SourceArch]; ok && v != 0 {
+			archVal := pb.Architecture(v)
+			ref.SourceArch = &archVal
+		}
+	}
+	return ref
 }
 
 func (c Checkpoint) JSON() map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"checkpoint_id":     ID("C", c.ID),
 		"job_id":            ID("J", c.Job),
 		"source_attempt_id": ID("A", c.Attempt),
@@ -116,11 +156,28 @@ func (c Checkpoint) JSON() map[string]any {
 		"manifest_digest":   c.ManifestDigest,
 		"generation":        c.Generation,
 	}
+	if c.StorageMode != "" {
+		out["storage_mode"] = c.StorageMode
+	}
+	if c.StorageMode == "DURABLE_CONTROLLER" {
+		out["portable"] = c.Portable
+		out["durable_blob_count"] = c.DurableBlobCount
+		out["durable_bytes"] = c.DurableBytes
+	} else if c.Portable {
+		out["portable"] = c.Portable
+	}
+	if c.SourceOS != "" {
+		out["source_os"] = c.SourceOS
+	}
+	if c.SourceArch != "" {
+		out["source_arch"] = c.SourceArch
+	}
+	return out
 }
 
 const jobFields = "id,owner,subject,state,spec,used,latest,fence,current_checkpoint,pause_reason,pause_requested,pause_requested_attempt,pause_count,zero_progress_pauses,unavailable_reason,snapshot_id,staging_failures,failure_detail,cancel_requested,cancel_requested_at,cancel_reason,cancellation_outcome,project_alias,approval_id,session_id,trace_id,created_at,updated_at,completed_at"
-const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id,resume_checkpoint,committed_checkpoint,pause_reason,checkpoint_payload,decline_detail,profile_revision,image_digest,created_at,started_at,completed_at,staging_ms,runtime_ms,checkpoint_ms"
-const checkpointFields = "id,job,attempt,device,generation,format_version,runtime_version,processed_records,total_records,input_digest,manifest_digest,segment_count,total_bytes,pause_reason,created_at"
+const attemptFields = "id,job,device,fence,state,expires,renewal,decline,result,ack_job,selected_gpu_id,resume_checkpoint,committed_checkpoint,pause_reason,checkpoint_payload,decline_detail,profile_revision,image_digest,created_at,started_at,completed_at,staging_ms,runtime_ms,checkpoint_ms,migrated_from_device"
+const checkpointFields = "id,job,attempt,device,generation,format_version,runtime_version,processed_records,total_records,input_digest,manifest_digest,segment_count,total_bytes,pause_reason,created_at,storage_mode,portable,COALESCE(source_os,''),COALESCE(source_arch,''),manifest_json,expires_at,(SELECT COUNT(*)::integer FROM checkpoint_blobs cb WHERE cb.checkpoint_id = checkpoints.id),COALESCE((SELECT SUM(cb.size)::bigint FROM checkpoint_blobs cb WHERE cb.checkpoint_id = checkpoints.id), 0)"
 
 func scanJob(row pgx.Row) (Job, error) {
 	var j Job
@@ -130,13 +187,13 @@ func scanJob(row pgx.Row) (Job, error) {
 
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
-	err := row.Scan(&a.ID, &a.Job, &a.Device, &a.Fence, &a.State, &a.Expires, &a.Renewal, &a.Decline, &a.Result, &a.AckJob, &a.GPU, &a.ResumeCheckpoint, &a.CommittedCheckpoint, &a.PauseReason, &a.CheckpointPayload, &a.DeclineDetail, &a.ProfileRevision, &a.ImageDigest, &a.CreatedAt, &a.StartedAt, &a.CompletedAt, &a.StagingMS, &a.RuntimeMS, &a.CheckpointMS)
+	err := row.Scan(&a.ID, &a.Job, &a.Device, &a.Fence, &a.State, &a.Expires, &a.Renewal, &a.Decline, &a.Result, &a.AckJob, &a.GPU, &a.ResumeCheckpoint, &a.CommittedCheckpoint, &a.PauseReason, &a.CheckpointPayload, &a.DeclineDetail, &a.ProfileRevision, &a.ImageDigest, &a.CreatedAt, &a.StartedAt, &a.CompletedAt, &a.StagingMS, &a.RuntimeMS, &a.CheckpointMS, &a.MigratedFromDevice)
 	return a, err
 }
 
 func scanCheckpoint(row pgx.Row) (Checkpoint, error) {
 	var c Checkpoint
-	err := row.Scan(&c.ID, &c.Job, &c.Attempt, &c.Device, &c.Generation, &c.FormatVersion, &c.RuntimeVersion, &c.ProcessedRecords, &c.TotalRecords, &c.InputDigest, &c.ManifestDigest, &c.SegmentCount, &c.TotalBytes, &c.PauseReason, &c.CreatedAt)
+	err := row.Scan(&c.ID, &c.Job, &c.Attempt, &c.Device, &c.Generation, &c.FormatVersion, &c.RuntimeVersion, &c.ProcessedRecords, &c.TotalRecords, &c.InputDigest, &c.ManifestDigest, &c.SegmentCount, &c.TotalBytes, &c.PauseReason, &c.CreatedAt, &c.StorageMode, &c.Portable, &c.SourceOS, &c.SourceArch, &c.ManifestJSON, &c.ExpiresAt, &c.DurableBlobCount, &c.DurableBytes)
 	return c, err
 }
 
@@ -482,9 +539,10 @@ func (s *Store) GetJob(ctx context.Context, owner, subject string, id int64) (ou
 }
 
 type JobLatestAttemptSummary struct {
-	AttemptID string `json:"attempt_id"`
-	WorkerID  string `json:"worker_id"`
-	State     string `json:"state"`
+	AttemptID            string `json:"attempt_id"`
+	WorkerID             string `json:"worker_id"`
+	State                string `json:"state"`
+	MigratedFromDeviceID string `json:"migrated_from_device_id,omitempty"`
 }
 
 type JobSummary struct {
@@ -652,12 +710,17 @@ func (s *Store) ListJobs(ctx context.Context, caller identity.Caller, filter Lis
 			if j.Latest != nil {
 				var attID, devID int64
 				var attState string
-				if qerr := tx.QueryRow(ctx, "SELECT id, device, state FROM attempts WHERE id=$1", *j.Latest).Scan(&attID, &devID, &attState); qerr == nil {
-					sum.LatestAttempt = &JobLatestAttemptSummary{
+				var migratedFrom *int64
+				if qerr := tx.QueryRow(ctx, "SELECT id, device, state, migrated_from_device FROM attempts WHERE id=$1", *j.Latest).Scan(&attID, &devID, &attState, &migratedFrom); qerr == nil {
+					lat := &JobLatestAttemptSummary{
 						AttemptID: ID("A", attID),
 						WorkerID:  ID("W", devID),
 						State:     attState,
 					}
+					if migratedFrom != nil {
+						lat.MigratedFromDeviceID = ID("W", *migratedFrom)
+					}
+					sum.LatestAttempt = lat
 				}
 			}
 			out.Jobs = append(out.Jobs, sum)
@@ -738,7 +801,7 @@ func (s *Store) GetJobForCaller(ctx context.Context, caller identity.Caller, id 
 			eligible := j.UnavailableReason == nil
 			if j.UnavailableReason != nil {
 				out["unavailable_reason"] = *j.UnavailableReason
-			} else if cp != nil {
+			} else if cp != nil && !cp.IsDurablePortable() {
 				d, err := scanDevice(tx.QueryRow(ctx, "SELECT "+deviceFields+" FROM devices WHERE id=$1", cp.Device))
 				if err != nil {
 					return err
@@ -760,6 +823,9 @@ func (s *Store) GetJobForCaller(ctx context.Context, caller identity.Caller, id 
 			return err
 		}
 		attempt := map[string]any{"attempt_id": ID("A", a.ID), "worker_id": ID("W", a.Device), "fencing_token": strconv.FormatInt(a.Fence, 10), "state": a.State, "lease_expires_at": a.Expires.UTC()}
+		if a.MigratedFromDevice != nil {
+			attempt["migrated_from_device_id"] = ID("W", *a.MigratedFromDevice)
+		}
 		if a.GPU != nil {
 			attempt["selected_gpu_id"] = *a.GPU
 		}
@@ -1012,12 +1078,14 @@ func (s *Store) ResumeJobForCaller(ctx context.Context, caller identity.Caller, 
 			if err != nil {
 				return err
 			}
-			d, err := scanDevice(tx.QueryRow(ctx, "SELECT "+deviceFields+" FROM devices WHERE id=$1", cp.Device))
-			if err != nil {
-				return err
-			}
-			if d.Revoked || !now.Before(d.Expires) {
-				return scheduler.Precondition()
+			if !cp.IsDurablePortable() {
+				d, err := scanDevice(tx.QueryRow(ctx, "SELECT "+deviceFields+" FROM devices WHERE id=$1", cp.Device))
+				if err != nil {
+					return err
+				}
+				if d.Revoked || !now.Before(d.Expires) {
+					return scheduler.Precondition()
+				}
 			}
 		}
 		if _, err = tx.Exec(ctx, "UPDATE jobs SET state='QUEUED', pause_reason=NULL, pause_requested=false, pause_requested_attempt=NULL WHERE id=$1", j.ID); err != nil {

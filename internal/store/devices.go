@@ -162,7 +162,7 @@ func (s *Store) Heartbeat(ctx context.Context, w identity.Worker, r *pb.Heartbea
 		}
 		// Automatically requeue owner-activity paused jobs bound to this device
 		// once it reports READY with compatible checkpoint capabilities.
-		if avail == "READY" && r.Capabilities.GetCheckpoint().GetVersion() == scheduler.CheckpointVersion {
+		if avail == "READY" && r.Capabilities.GetCheckpoint().GetVersion() >= scheduler.CheckpointVersion {
 			cp := r.Capabilities.Checkpoint
 			if _, err = tx.Exec(ctx, `UPDATE jobs j SET state='QUEUED', pause_reason=NULL
 				FROM checkpoints c

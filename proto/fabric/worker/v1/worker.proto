@@ -18,6 +18,10 @@ service WorkerService {
   rpc ReportResult(ReportResultRequest) returns (ReportResultResponse);
   rpc BeginCheckpoint(BeginCheckpointRequest) returns (BeginCheckpointResponse);
   rpc CommitCheckpoint(CommitCheckpointRequest) returns (CommitCheckpointResponse);
+  rpc BeginCheckpointUpload(BeginCheckpointUploadRequest) returns (BeginCheckpointUploadResponse);
+  rpc WriteCheckpointBlobChunk(WriteCheckpointBlobChunkRequest) returns (WriteCheckpointBlobChunkResponse);
+  rpc ReadCheckpointManifest(ReadCheckpointManifestRequest) returns (ReadCheckpointManifestResponse);
+  rpc ReadCheckpointBlobChunk(ReadCheckpointBlobChunkRequest) returns (ReadCheckpointBlobChunkResponse);
   rpc GetSnapshotManifest(GetSnapshotManifestRequest) returns (GetSnapshotManifestResponse);
   rpc ReadSnapshotBlobChunk(ReadSnapshotBlobChunkRequest) returns (ReadSnapshotBlobChunkResponse);
   rpc BeginArtifactUpload(BeginArtifactUploadRequest) returns (BeginArtifactUploadResponse);
@@ -81,6 +85,12 @@ enum PauseReason {
   PAUSE_REASON_MANUAL = 2;
 }
 
+enum CheckpointStorageMode {
+  CHECKPOINT_STORAGE_MODE_UNSPECIFIED = 0;
+  CHECKPOINT_STORAGE_MODE_LOCAL_ONLY = 1;
+  CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER = 2;
+}
+
 message CommandWorkspace {
   string command_id = 1;   // "sum", "gpu_demo" with GPU v1, "batch" with checkpoint v1, "inventory" with workspace v1, or "go-test" with container v1.
   string workspace_id = 2; // v1: "demo".
@@ -126,7 +136,7 @@ message WorkspaceCapabilities {
 }
 
 message CheckpointCapabilities {
-  uint32 version = 1; // Exactly 1.
+  uint32 version = 1; // 1 for local checkpoints; 2 for durable cross-device migration.
   uint32 format_version = 2; // Exactly 1.
   uint32 runtime_version = 3; // Exactly 1.
 }
@@ -171,6 +181,7 @@ message CheckpointPolicy {
   uint32 version = 1; // Exactly 1.
   uint32 format_version = 2; // Exactly 1.
   uint32 runtime_version = 3; // Exactly 1.
+  optional bool migratable = 4; // Opt-in durable cross-device checkpoint migration (Step 19).
 }
 
 message SnapshotRef {
@@ -210,6 +221,12 @@ message CheckpointRef {
   string input_digest = 9; // 64 lowercase hex SHA-256.
   string manifest_digest = 10; // 64 lowercase hex SHA-256.
   uint32 generation = 11; // 1..20.
+  optional CheckpointStorageMode storage_mode = 12;
+  optional bool portable = 13;
+  optional OperatingSystem source_os = 14;
+  optional Architecture source_arch = 15;
+  optional uint32 durable_blob_count = 16;
+  optional uint64 durable_bytes = 17;
 }
 
 message AttemptRef {
@@ -242,7 +259,7 @@ message HeartbeatResponse {
 // A Worker calls only when locally ready with no unresolved launch/process.
 message ClaimWorkRequest {
   uint32 gpu_version = 1; // 0 for legacy/CPU-only; 1 for GPU v1.
-  uint32 checkpoint_version = 2; // 0 for legacy; 1 for cooperative checkpoint v1.
+  uint32 checkpoint_version = 2; // 0 for legacy; 1 for cooperative checkpoint v1; 2 for durable cross-device migration.
   uint32 workspace_version = 3; // 0 for legacy; 1 for workspace snapshots & artifacts v1.
   uint32 container_version = 4; // 0 for legacy; 1 for isolated container execution profiles v1.
   uint32 cancel_version = 5; // 0 for legacy; 1 for explicit job cancellation v1.
@@ -416,6 +433,8 @@ message CommitCheckpointRequest {
   optional bool confirmed_files_verified = 4; // Must be explicitly true.
   CheckpointManifest manifest = 5;
   AttemptTimings timings = 6; // Optional Worker-measured phase durations (additive Step 12).
+  optional string checkpoint_upload_id = 7; // ^CU[1-9][0-9]{0,17}$ when committing durable Controller checkpoint (Step 19).
+  optional bool portable = 8; // Explicit portability declaration for durable checkpoints (Step 19).
 }
 
 message CommitCheckpointResponse {
@@ -423,6 +442,79 @@ message CommitCheckpointResponse {
   JobState job_state = 2; // PAUSED.
   AttemptState attempt_state = 3; // CHECKPOINTED.
   CheckpointRef checkpoint = 4;
+}
+
+message CheckpointBlobDescriptor {
+  string name = 1;   // Canonical manifest or segment filename.
+  string sha256 = 2; // 64 lowercase hex SHA-256.
+  uint64 size = 3;   // Byte size.
+}
+
+message CheckpointMissingBlob {
+  string sha256 = 1;
+  uint64 size = 2;
+  uint64 confirmed_offset = 3;
+}
+
+message BeginCheckpointUploadRequest {
+  AttemptRef attempt = 1;
+  string manifest_digest = 2; // 64 lowercase hex SHA-256 of canonical manifest JSON.
+  uint64 manifest_size = 3;   // Byte size of canonical manifest JSON.
+  repeated CheckpointBlobDescriptor segments = 4; // Immutable segment descriptors.
+}
+
+message BeginCheckpointUploadResponse {
+  string upload_id = 1; // ^CU[1-9][0-9]{0,17}$
+  repeated CheckpointMissingBlob missing_blobs = 2;
+  uint32 reused_blob_count = 3;
+  uint64 reused_bytes = 4;
+  uint32 chunk_size_bytes = 5; // 32768.
+  google.protobuf.Timestamp expires_at = 6;
+  bool replayed = 7;
+}
+
+message WriteCheckpointBlobChunkRequest {
+  AttemptRef attempt = 1;
+  string upload_id = 2; // ^CU[1-9][0-9]{0,17}$
+  string sha256 = 3;
+  uint64 offset = 4;
+  bytes data = 5; // 0..32768 bytes.
+}
+
+message WriteCheckpointBlobChunkResponse {
+  string upload_id = 1;
+  string sha256 = 2;
+  uint64 confirmed_offset = 3;
+  bool complete = 4;
+}
+
+message ReadCheckpointManifestRequest {
+  AttemptRef attempt = 1;
+  string checkpoint_id = 2; // ^C[1-9][0-9]{0,17}$
+}
+
+message ReadCheckpointManifestResponse {
+  string checkpoint_id = 1;
+  string manifest_digest = 2;
+  uint64 manifest_size = 3;
+  optional bytes manifest_json = 4; // Present inline when <= 49152 bytes; otherwise fetch via ReadCheckpointBlobChunk.
+  repeated CheckpointBlobDescriptor segments = 5;
+}
+
+message ReadCheckpointBlobChunkRequest {
+  AttemptRef attempt = 1;
+  string checkpoint_id = 2; // ^C[1-9][0-9]{0,17}$
+  string sha256 = 3;
+  uint64 offset = 4;
+  uint32 max_bytes = 5; // 1..32768.
+}
+
+message ReadCheckpointBlobChunkResponse {
+  bytes data = 1; // Up to 32768 bytes.
+  uint64 offset = 2;
+  uint64 next_offset = 3;
+  uint64 total_size = 4;
+  bool eof = 5;
 }
 
 message SnapshotFileEntry {

@@ -34,8 +34,15 @@ type Helper struct {
 }
 
 // Open initializes a cooperative checkpoint helper, optionally verifying and
-// restoring from a committed generation manifest.
+// restoring from a committed generation manifest produced by the same device.
 func Open(jobDir, jobID, attemptID, deviceID string, totalRecords uint64, requestFile, stageDir string, resumeManifestName, resumeDigest string, resumeGen uint32) (*Helper, error) {
+	return OpenWithSourceDevice(jobDir, jobID, attemptID, deviceID, deviceID, totalRecords, requestFile, stageDir, resumeManifestName, resumeDigest, resumeGen)
+}
+
+// OpenWithSourceDevice initializes a cooperative checkpoint helper, optionally
+// verifying and restoring from a committed generation manifest produced by
+// sourceDeviceID while stamping newly written manifests with deviceID.
+func OpenWithSourceDevice(jobDir, jobID, attemptID, deviceID, sourceDeviceID string, totalRecords uint64, requestFile, stageDir, resumeManifestName, resumeDigest string, resumeGen uint32) (*Helper, error) {
 	validJobDir, err := ValidateRoot(jobDir)
 	if err != nil {
 		return nil, err
@@ -44,7 +51,10 @@ func Open(jobDir, jobID, attemptID, deviceID string, totalRecords uint64, reques
 	if err != nil {
 		return nil, err
 	}
-	if !jobIDPattern.MatchString(jobID) || !attemptIDPattern.MatchString(attemptID) || !deviceIDPattern.MatchString(deviceID) {
+	if sourceDeviceID == "" {
+		sourceDeviceID = deviceID
+	}
+	if !jobIDPattern.MatchString(jobID) || !attemptIDPattern.MatchString(attemptID) || !deviceIDPattern.MatchString(deviceID) || !deviceIDPattern.MatchString(sourceDeviceID) {
 		return nil, errors.New("invalid job, attempt, or device ID")
 	}
 	if totalRecords < 1 || totalRecords > demo.MaxBatchRecords {
@@ -66,7 +76,7 @@ func Open(jobDir, jobID, attemptID, deviceID string, totalRecords uint64, reques
 			FormatVersion:  FormatVersion,
 			RuntimeVersion: RuntimeVersion,
 			JobID:          jobID,
-			DeviceID:       deviceID,
+			DeviceID:       sourceDeviceID,
 			TotalRecords:   totalRecords,
 			InputDigest:    demo.BatchInputDigest(totalRecords),
 			ManifestDigest: resumeDigest,

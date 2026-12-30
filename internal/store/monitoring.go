@@ -93,17 +93,18 @@ type JobTelemetrySummary struct {
 }
 
 type AttemptTimelineEntry struct {
-	AttemptID     string     `json:"attempt_id"`
-	WorkerID      string     `json:"worker_id"`
-	State         string     `json:"state"`
-	PauseReason   string     `json:"pause_reason,omitempty"`
-	DeclineReason string     `json:"decline_reason,omitempty"`
-	StagingMS     int64      `json:"staging_ms"`
-	RuntimeMS     int64      `json:"runtime_ms"`
-	CheckpointMS  int64      `json:"checkpoint_ms"`
-	CreatedAt     time.Time  `json:"created_at"`
-	StartedAt     *time.Time `json:"started_at,omitempty"`
-	CompletedAt   *time.Time `json:"completed_at,omitempty"`
+	AttemptID            string     `json:"attempt_id"`
+	WorkerID             string     `json:"worker_id"`
+	MigratedFromDeviceID string     `json:"migrated_from_device_id,omitempty"`
+	State                string     `json:"state"`
+	PauseReason          string     `json:"pause_reason,omitempty"`
+	DeclineReason        string     `json:"decline_reason,omitempty"`
+	StagingMS            int64      `json:"staging_ms"`
+	RuntimeMS            int64      `json:"runtime_ms"`
+	CheckpointMS         int64      `json:"checkpoint_ms"`
+	CreatedAt            time.Time  `json:"created_at"`
+	StartedAt            *time.Time `json:"started_at,omitempty"`
+	CompletedAt          *time.Time `json:"completed_at,omitempty"`
 }
 
 type JobTimeline struct {
@@ -618,6 +619,9 @@ func (s *Store) GetJobTimeline(ctx context.Context, owner string, jobID int64) (
 				RuntimeMS:    a.RuntimeMS,
 				CheckpointMS: a.CheckpointMS,
 				CreatedAt:    a.CreatedAt.UTC(),
+			}
+			if a.MigratedFromDevice != nil {
+				entry.MigratedFromDeviceID = ID("W", *a.MigratedFromDevice)
 			}
 			if a.PauseReason != nil {
 				entry.PauseReason = *a.PauseReason

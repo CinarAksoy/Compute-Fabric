@@ -106,6 +106,7 @@ def validate_shared_examples(document, pool, examples):
         "AttemptState": "ATTEMPT_STATE_",
         "DeclineReason": "DECLINE_REASON_",
         "PauseReason": "PAUSE_REASON_",
+        "CheckpointStorageMode": "CHECKPOINT_STORAGE_MODE_",
         "ServicePolicyMode": "SERVICE_POLICY_MODE_",
         "ServiceState": "SERVICE_STATE_",
         "ServiceDesiredState": "SERVICE_DESIRED_STATE_",
@@ -177,11 +178,11 @@ def validate_shared_examples(document, pool, examples):
 
     batch = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batchPaused"]["value"]
     batch_device = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batch"]["value"]["devices"][0]
-    batch_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.job.command_id == "batch")
-    batch_begin = examples["BeginCheckpointRequest"][-1]
-    batch_commit = examples["CommitCheckpointRequest"][-1]
-    batch_commit_resp = examples["CommitCheckpointResponse"][-1]
-    batch_caps = next(r.capabilities.checkpoint for r in examples["HeartbeatRequest"] if r.capabilities.HasField("checkpoint"))
+    batch_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.attempt.job_id == "J3")
+    batch_begin = next(r for r in examples["BeginCheckpointRequest"] if r.attempt == batch_offer.attempt)
+    batch_commit = next(r for r in examples["CommitCheckpointRequest"] if r.attempt == batch_offer.attempt)
+    batch_commit_resp = next(r for r in examples["CommitCheckpointResponse"] if r.checkpoint.job_id == "J3")
+    batch_caps = next(r.capabilities.checkpoint for r in examples["HeartbeatRequest"] if r.capabilities.HasField("checkpoint") and r.capabilities.checkpoint.version == 1)
     batch_claim = next(r for r in examples["ClaimWorkRequest"] if r.checkpoint_version == 1)
     batch_spec = MessageToDict(batch_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
     batch_spec["requirements"]["os"] = batch_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
@@ -351,6 +352,70 @@ def validate_shared_examples(document, pool, examples):
     ):
         raise ValueError("Worked HTTP Step 14 MonitoringSummary.compute_ms example invalid")
     print("Job list summaries and MonitoringSummary.compute_ms examples agree")
+
+    if document["info"]["version"] != "1.9.0":
+        raise ValueError(f"Expected OpenAPI version 1.9.0, got {document['info']['version']}")
+    s19_job = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batchMigratedCompleted"]["value"]
+    s19_dev = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batchMigration"]["value"]["devices"][0]
+    s19_caps = next(r.capabilities.checkpoint for r in examples["HeartbeatRequest"] if r.capabilities.HasField("checkpoint") and r.capabilities.checkpoint.version == 2)
+    s19_claim = next(r for r in examples["ClaimWorkRequest"] if r.checkpoint_version == 2)
+    s19_begin_up = examples["BeginCheckpointUploadRequest"][-1]
+    s19_begin_up_resp = examples["BeginCheckpointUploadResponse"][-1]
+    s19_write_chunk = examples["WriteCheckpointBlobChunkRequest"][-1]
+    s19_write_chunk_resp = examples["WriteCheckpointBlobChunkResponse"][-1]
+    s19_commit = next(r for r in examples["CommitCheckpointRequest"] if r.attempt.job_id == "J8")
+    s19_commit_resp = next(r for r in examples["CommitCheckpointResponse"] if r.checkpoint.job_id == "J8")
+    s19_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.attempt.job_id == "J8")
+    s19_read_manifest = examples["ReadCheckpointManifestRequest"][-1]
+    s19_read_manifest_resp = examples["ReadCheckpointManifestResponse"][-1]
+    s19_read_chunk = examples["ReadCheckpointBlobChunkRequest"][-1]
+    s19_read_chunk_resp = examples["ReadCheckpointBlobChunkResponse"][-1]
+    s19_spec = MessageToDict(s19_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    s19_spec["requirements"]["os"] = s19_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
+    s19_spec["requirements"]["architecture"] = s19_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
+    s19_cp_dict = MessageToDict(s19_commit_resp.checkpoint, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    s19_cp_dict["processed_records"] = int(s19_cp_dict["processed_records"])
+    s19_cp_dict["total_records"] = int(s19_cp_dict["total_records"])
+    s19_cp_dict["durable_bytes"] = int(s19_cp_dict["durable_bytes"])
+    s19_cp_dict["storage_mode"] = s19_cp_dict["storage_mode"].removeprefix("CHECKPOINT_STORAGE_MODE_")
+    s19_cp_dict["source_os"] = s19_cp_dict["source_os"].removeprefix("OPERATING_SYSTEM_")
+    s19_cp_dict["source_arch"] = s19_cp_dict["source_arch"].removeprefix("ARCHITECTURE_")
+    if s19_spec != s19_job["spec"] or MessageToDict(s19_caps, preserving_proto_field_name=True, always_print_fields_with_no_presence=True) != s19_dev["capabilities"]["checkpoint"]:
+        raise ValueError("Step 19 migrated batch normalized request or checkpoint v2 capability examples disagree")
+    if not (
+        s19_claim.checkpoint_version == 2 == s19_caps.version
+        and s19_begin_up.attempt == s19_write_chunk.attempt == s19_commit.attempt
+        and s19_begin_up_resp.upload_id == s19_write_chunk.upload_id == s19_write_chunk_resp.upload_id == s19_commit.checkpoint_upload_id
+        and s19_commit.HasField("portable") and s19_commit.portable
+        and s19_commit_resp.checkpoint == s19_offer.resume_checkpoint
+        and s19_job["current_checkpoint"] == s19_cp_dict
+        and s19_job["latest_attempt"]["attempt_id"] == s19_offer.attempt.attempt_id
+        and s19_job["latest_attempt"]["resume_checkpoint_id"] == s19_commit_resp.checkpoint.checkpoint_id
+        and s19_job["latest_attempt"]["migrated_from_device_id"] == s19_commit_resp.checkpoint.device_id
+        and s19_read_manifest.attempt == s19_read_chunk.attempt == s19_offer.attempt
+        and s19_read_manifest.checkpoint_id == s19_read_manifest_resp.checkpoint_id == s19_read_chunk.checkpoint_id == s19_commit_resp.checkpoint.checkpoint_id
+        and s19_read_manifest_resp.manifest_digest == s19_begin_up.manifest_digest
+        and s19_read_chunk.sha256 == s19_read_manifest_resp.segments[0].sha256 == s19_begin_up.segments[0].sha256
+        and s19_read_chunk_resp.total_size == s19_begin_up.segments[0].size
+    ):
+        raise ValueError("Worked HTTP and protobuf Step 19 durable checkpoint migration examples disagree")
+
+    s19_replay_req = paths["/v1/replays"]["post"]["requestBody"]["content"]["application/json"]["example"]
+    s19_replay_201 = paths["/v1/replays"]["post"]["responses"]["201"]["content"]["application/json"]["example"]
+    s19_replay_list = paths["/v1/replays"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    s19_replay_get = paths["/v1/replays/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    if not (
+        s19_replay_req["side_effects"] == "disabled"
+        and s19_replay_201["side_effects"] == "disabled"
+        and s19_replay_201["redacted"] is True
+        and s19_replay_201["source_type"] == s19_replay_req["source_type"] == "job"
+        and s19_replay_201["source_id"] == s19_replay_req["source_id"] == s19_job["job_id"]
+        and s19_replay_201["eval_id"] == s19_replay_get["eval_id"] == s19_replay_list["replays"][0]["eval_id"]
+        and s19_replay_201["summary"]["migrations_observed"] == 1
+        and s19_replay_201["summary"]["migrated_from_device_ids"] == [s19_job["latest_attempt"]["migrated_from_device_id"]]
+    ):
+        raise ValueError("Worked HTTP Step 19 replay/evaluation examples disagree")
+    print("Step 19 durable checkpoint migration, v2 capabilities, and zero-side-effect replay examples agree")
 
 
 def validate_enrollment_example(document):

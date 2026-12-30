@@ -118,6 +118,79 @@ class CheckpointHelperTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 safe_path(l1.manifests_dir, bad)
 
+    def test_cross_device_restore_and_source_device_binding(self) -> None:
+        # W1 produces gen-1 checkpoint at record 400 of 1000.
+        l1 = prepare_layout(self.ws, "J12", "A1")
+        h1 = CheckpointHelper.open(
+            l1.job_dir, "J12", "A1", "W1", 1000, l1.request_file, l1.stage_dir
+        )
+        s1 = h1.run(on_record=lambda r: Path(l1.request_file).write_text("MANUAL") if r == 400 else None)
+        self.assertEqual(s1.status, "CHECKPOINTED")
+        self.assertEqual(s1.processed_records, 400)
+
+        # Mismatched source_device_id ("W3") and omitted source_device_id on W2 must fail.
+        l_bad = prepare_layout(self.ws, "J12", "A2")
+        with self.assertRaises(IntegrityError):
+            CheckpointHelper.open(
+                l_bad.job_dir,
+                "J12",
+                "A2",
+                "W2",
+                1000,
+                l_bad.request_file,
+                l_bad.stage_dir,
+                resume_manifest=s1.manifest_file,
+                resume_digest=s1.manifest_digest,
+                resume_generation=1,
+                source_device_id="W3",
+            )
+        with self.assertRaises(IntegrityError):
+            CheckpointHelper.open(
+                l_bad.job_dir,
+                "J12",
+                "A2",
+                "W2",
+                1000,
+                l_bad.request_file,
+                l_bad.stage_dir,
+                resume_manifest=s1.manifest_file,
+                resume_digest=s1.manifest_digest,
+                resume_generation=1,
+            )
+
+        # W2 restores with source_device_id="W1" and completes; final manifest is stamped "W2".
+        l2 = prepare_layout(self.ws, "J12", "A3")
+        h2 = CheckpointHelper.open(
+            l2.job_dir,
+            "J12",
+            "A3",
+            "W2",
+            1000,
+            l2.request_file,
+            l2.stage_dir,
+            resume_manifest=s1.manifest_file,
+            resume_digest=s1.manifest_digest,
+            resume_generation=1,
+            source_device_id="W1",
+        )
+        self.assertEqual(h2.start_record, 401)
+        self.assertEqual(h2.device_id, "W2")
+        self.assertEqual(h2.source_device_id, "W1")
+        s2 = h2.run()
+        self.assertEqual(s2.status, "COMPLETED")
+        self.assertEqual(s2.output_digest, batch_reference_digest(1000))
+
+        fm, out_dig = verify_final_output(
+            l2.job_dir,
+            job_id="J12",
+            device_id="W2",
+            total_records=1000,
+            input_digest=batch_input_digest(1000),
+        )
+        self.assertEqual(fm.device_id, "W2")
+        self.assertEqual(out_dig, batch_reference_digest(1000))
+        self.assertEqual(len(fm.segments), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

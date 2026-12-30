@@ -688,6 +688,7 @@ type BatchRequest struct {
 	CPUCores       uint32
 	MemoryMiB      uint32
 	TimeoutSeconds uint32
+	Migratable     bool
 	Retry          scheduler.Retry
 	SessionID      string
 	TraceID        string
@@ -726,6 +727,7 @@ func (c *AgentClient) SubmitBatch(ctx context.Context, idempotencyKey string, re
 			Version:        scheduler.CheckpointVersion,
 			FormatVersion:  scheduler.CheckpointFormatVersion,
 			RuntimeVersion: scheduler.CheckpointRuntimeVersion,
+			Migratable:     req.Migratable,
 		},
 	}
 	return c.SubmitJobWithOptions(ctx, idempotencyKey, spec, SubmitJobOptions{
@@ -819,19 +821,20 @@ type JobResult struct {
 }
 
 type AttemptDetail struct {
-	AttemptID           string     `json:"attempt_id"`
-	WorkerID            string     `json:"worker_id"`
-	FencingToken        string     `json:"fencing_token"`
-	State               string     `json:"state"`
-	LeaseExpiresAt      time.Time  `json:"lease_expires_at"`
-	SelectedGPU         string     `json:"selected_gpu_id,omitempty"`
-	ResumeCheckpoint    string     `json:"resume_checkpoint_id,omitempty"`
-	CommittedCheckpoint string     `json:"committed_checkpoint_id,omitempty"`
-	DeclineReason       string     `json:"decline_reason,omitempty"`
-	DeclineDetail       string     `json:"decline_detail,omitempty"`
-	ProfileRevision     string     `json:"profile_revision,omitempty"`
-	ImageDigest         string     `json:"image_digest,omitempty"`
-	Result              *JobResult `json:"result,omitempty"`
+	AttemptID            string     `json:"attempt_id"`
+	WorkerID             string     `json:"worker_id"`
+	FencingToken         string     `json:"fencing_token"`
+	State                string     `json:"state"`
+	LeaseExpiresAt       time.Time  `json:"lease_expires_at"`
+	SelectedGPU          string     `json:"selected_gpu_id,omitempty"`
+	ResumeCheckpoint     string     `json:"resume_checkpoint_id,omitempty"`
+	CommittedCheckpoint  string     `json:"committed_checkpoint_id,omitempty"`
+	MigratedFromDeviceID string     `json:"migrated_from_device_id,omitempty"`
+	DeclineReason        string     `json:"decline_reason,omitempty"`
+	DeclineDetail        string     `json:"decline_detail,omitempty"`
+	ProfileRevision      string     `json:"profile_revision,omitempty"`
+	ImageDigest          string     `json:"image_digest,omitempty"`
+	Result               *JobResult `json:"result,omitempty"`
 }
 
 type SchedulingStatus struct {
@@ -852,6 +855,12 @@ type CheckpointInfo struct {
 	InputDigest      string `json:"input_digest"`
 	ManifestDigest   string `json:"manifest_digest"`
 	Generation       uint32 `json:"generation"`
+	StorageMode      string `json:"storage_mode,omitempty"`
+	Portable         bool   `json:"portable,omitempty"`
+	SourceOS         string `json:"source_os,omitempty"`
+	SourceArch       string `json:"source_arch,omitempty"`
+	DurableBlobCount int    `json:"durable_blob_count,omitempty"`
+	DurableBytes     int64  `json:"durable_bytes,omitempty"`
 }
 
 type JobDetail struct {

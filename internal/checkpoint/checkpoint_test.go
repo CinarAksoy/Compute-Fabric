@@ -203,3 +203,114 @@ func TestCorruptedMalformedTraversalAndRetention(t *testing.T) {
 		t.Fatal("corrupted segment accepted")
 	}
 }
+
+func TestCrossDeviceRestoreAndSourceDeviceBinding(t *testing.T) {
+	ws := t.TempDir()
+	// W1 produces gen-1 checkpoint at record 350 of 1000.
+	l1, err := PrepareLayout(ws, "J20", "A1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := Open(l1.JobDir, "J20", "A1", "W1", 1000, l1.RequestFile, l1.StageDir, "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1.OnRecord = func(id uint64) {
+		if id == 350 {
+			_ = RequestCheckpoint(l1.RequestFile, "MANUAL")
+		}
+	}
+	s1, err := h1.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Status != "CHECKPOINTED" || s1.ProcessedRecords != 350 || s1.Generation != 1 {
+		t.Fatalf("unexpected gen-1 summary: %+v", s1)
+	}
+
+	// Mismatched sourceDeviceID ("W3") must be strictly rejected.
+	lBad, err := PrepareLayout(ws, "J20", "A2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenWithSourceDevice(lBad.JobDir, "J20", "A2", "W2", "W3", 1000, lBad.RequestFile, lBad.StageDir, s1.ManifestFile, s1.ManifestDigest, s1.Generation); err == nil {
+		t.Fatal("expected mismatched sourceDeviceID W3 to be rejected")
+	}
+	// Default same-device Open on W2 must also reject manifest produced by W1.
+	if _, err := Open(lBad.JobDir, "J20", "A2", "W2", 1000, lBad.RequestFile, lBad.StageDir, s1.ManifestFile, s1.ManifestDigest, s1.Generation); err == nil {
+		t.Fatal("expected same-device Open on W2 to reject W1 manifest")
+	}
+
+	// W2 restores from W1's gen-1 manifest, interrupts at record 700 -> gen-2 stamped with W2.
+	l2, err := PrepareLayout(ws, "J20", "A3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := OpenWithSourceDevice(l2.JobDir, "J20", "A3", "W2", "W1", 1000, l2.RequestFile, l2.StageDir, s1.ManifestFile, s1.ManifestDigest, s1.Generation)
+	if err != nil {
+		t.Fatalf("cross-device OpenWithSourceDevice failed: %v", err)
+	}
+	if h2.StartRecord != 351 || h2.DeviceID != "W2" {
+		t.Fatalf("unexpected helper state: start=%d device=%s", h2.StartRecord, h2.DeviceID)
+	}
+	h2.OnRecord = func(id uint64) {
+		if id == 700 {
+			_ = RequestCheckpoint(l2.RequestFile, "OWNER_ACTIVITY")
+		}
+	}
+	s2, err := h2.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.Status != "CHECKPOINTED" || s2.ProcessedRecords != 700 || s2.Generation != 2 || s2.SegmentCount != 2 {
+		t.Fatalf("unexpected gen-2 summary: %+v", s2)
+	}
+	// Verify gen-2 manifest is stamped with resuming Worker "W2".
+	m2, _, _, err := VerifyManifest(l2.JobDir, "manifests", s2.ManifestFile, Binding{
+		FormatVersion:  FormatVersion,
+		RuntimeVersion: RuntimeVersion,
+		JobID:          "J20",
+		DeviceID:       "W2",
+		TotalRecords:   1000,
+		InputDigest:    demo.BatchInputDigest(1000),
+		ManifestDigest: s2.ManifestDigest,
+		Generation:     2,
+	})
+	if err != nil {
+		t.Fatalf("gen-2 manifest not stamped with W2: %v", err)
+	}
+	if m2.DeviceID != "W2" || m2.SourceAttemptID != "A3" {
+		t.Fatalf("unexpected gen-2 identity: %+v", m2)
+	}
+
+	// W2 resumes gen-2 (with empty sourceDeviceID defaulting to W2) and completes 701..1000.
+	l3, err := PrepareLayout(ws, "J20", "A4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h3, err := OpenWithSourceDevice(l3.JobDir, "J20", "A4", "W2", "", 1000, l3.RequestFile, l3.StageDir, s2.ManifestFile, s2.ManifestDigest, s2.Generation)
+	if err != nil {
+		t.Fatalf("same-device fallback OpenWithSourceDevice failed: %v", err)
+	}
+	s3, err := h3.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3.Status != "COMPLETED" || s3.ProcessedRecords != 1000 || s3.OutputDigest != demo.BatchReferenceDigest(1000) {
+		t.Fatalf("unexpected final summary: %+v", s3)
+	}
+	finalM, finalDigest, err := VerifyFinalOutput(l3.JobDir, Binding{
+		FormatVersion:  FormatVersion,
+		RuntimeVersion: RuntimeVersion,
+		JobID:          "J20",
+		DeviceID:       "W2",
+		TotalRecords:   1000,
+		InputDigest:    demo.BatchInputDigest(1000),
+	})
+	if err != nil {
+		t.Fatalf("final output verification failed: %v", err)
+	}
+	if finalM.DeviceID != "W2" || finalDigest != demo.BatchReferenceDigest(1000) || len(finalM.Segments) != 3 {
+		t.Fatalf("unexpected final manifest: device=%s digest=%s segs=%d", finalM.DeviceID, finalDigest, len(finalM.Segments))
+	}
+}
