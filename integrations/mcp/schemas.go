@@ -724,4 +724,44 @@ var (
 			"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}
 		}
 	}`)
+	schemaDiscoverServices = json.RawMessage(`{
+		"type": "object",
+		"additionalProperties": false,
+		"properties": {
+			"alias": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+			"state": {"type": "string", "enum": ["PENDING", "STARTING", "HEALTHY", "UNHEALTHY", "CRASH_LOOP_BACKOFF", "STOPPING", "STOPPED", "LOST"]}
+		}
+	}`)
 )
+
+// --- 12. fabric_discover_services (read-only) ---
+
+type DiscoverServicesInput struct {
+	Alias string `json:"alias,omitempty"`
+	State string `json:"state,omitempty"`
+}
+
+type DiscoveredServiceItem struct {
+	ServiceID          string `json:"service_id"`
+	Alias              string `json:"alias"`
+	ProfileID          string `json:"profile_id"`
+	ProfileVersion     uint32 `json:"profile_version"`
+	DesiredState       string `json:"desired_state"`
+	State              string `json:"state"`
+	TargetDeviceID     string `json:"target_device_id,omitempty"`
+	TargetAvailability string `json:"target_availability,omitempty"`
+	AuthRequired       bool   `json:"auth_required"`
+	ReservedCPUCores   uint32 `json:"reserved_cpu_cores"`
+	ReservedMemoryMiB  uint32 `json:"reserved_memory_mib"`
+	RestartCount       uint32 `json:"restart_count"`
+	LastProbeStatus    *int   `json:"last_probe_status,omitempty"`
+	LastHealthAt       string `json:"last_health_at,omitempty"`
+	AccessHint         string `json:"access_hint"`
+}
+
+type DiscoverServicesOutput struct {
+	SchemaVersion int                     `json:"schema_version"`
+	CorrelationID string                  `json:"correlation_id"`
+	TraceID       string                  `json:"trace_id,omitempty"`
+	Services      []DiscoveredServiceItem `json:"services"`
+}

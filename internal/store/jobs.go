@@ -888,6 +888,9 @@ func reconcile(ctx context.Context, tx pgx.Tx, now time.Time) error {
 	if err := reconcileAgentSessions(ctx, tx, now); err != nil {
 		return err
 	}
+	if err := reconcileServices(ctx, tx, now); err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, "SELECT "+attemptFields+" FROM attempts WHERE state IN ('OFFERED','RUNNING','CHECKPOINTING') AND expires <= $1 ORDER BY id", now)
 	if err != nil {
 		return err
@@ -992,6 +995,7 @@ func diagnoseWorkloadScheduling(ctx context.Context, tx pgx.Tx, now time.Time, o
 	}
 	protoSpec := spec.Proto()
 	matchedBusy := false
+	matchedWithoutReserve := false
 	for _, d := range devices {
 		if !d.fresh(now) {
 			continue
@@ -1000,15 +1004,25 @@ func diagnoseWorkloadScheduling(ctx context.Context, tx pgx.Tx, now time.Time, o
 		if proto.Unmarshal(d.Capabilities, &caps) != nil {
 			continue
 		}
-		if _, _, ok := scheduler.SelectAssignment(protoSpec, &caps, caps.GetGpu().GetVersion(), caps.GetCheckpoint().GetVersion(), caps.GetWorkspace().GetVersion(), caps.GetContainer().GetVersion(), now.Sub(*d.Heartbeat), ""); ok {
+		resCPU, resMem, rerr := activeServiceReservations(ctx, tx, d.ID)
+		if rerr != nil {
+			return nil, rerr
+		}
+		effCaps := scheduler.SubtractServiceCapacity(&caps, resCPU, resMem)
+		if _, _, ok := scheduler.SelectAssignment(protoSpec, effCaps, caps.GetGpu().GetVersion(), caps.GetCheckpoint().GetVersion(), caps.GetWorkspace().GetVersion(), caps.GetContainer().GetVersion(), now.Sub(*d.Heartbeat), ""); ok {
 			if d.Availability == "READY" {
 				return map[string]any{"code": "ELIGIBLE", "action": "wait", "message": "An eligible Worker is available for " + spec.Command + "."}, nil
 			}
 			matchedBusy = true
+		} else if _, _, rawOK := scheduler.SelectAssignment(protoSpec, &caps, caps.GetGpu().GetVersion(), caps.GetCheckpoint().GetVersion(), caps.GetWorkspace().GetVersion(), caps.GetContainer().GetVersion(), now.Sub(*d.Heartbeat), ""); rawOK {
+			matchedWithoutReserve = true
 		}
 	}
 	if matchedBusy {
 		return map[string]any{"code": "ELIGIBLE", "action": "wait", "message": "Matching Worker is currently busy or paused by owner policy."}, nil
+	}
+	if matchedWithoutReserve {
+		return map[string]any{"code": "INSUFFICIENT_CAPACITY", "action": "wait", "message": "Matching Worker's remaining capacity after active service reservations is insufficient."}, nil
 	}
 	if spec.Command == "gpu_demo" {
 		return map[string]any{"code": "NO_COMPATIBLE_WORKER", "action": "wait", "message": "No online NVIDIA GPU Worker satisfies the requested CUDA runtime and VRAM."}, nil
@@ -1041,7 +1055,12 @@ func diagnoseProfileScheduling(ctx context.Context, tx pgx.Tx, now time.Time, ow
 		if proto.Unmarshal(d.Capabilities, &caps) != nil {
 			continue
 		}
-		if _, _, ok := scheduler.SelectAssignment(protoSpec, &caps, caps.GetGpu().GetVersion(), caps.GetCheckpoint().GetVersion(), caps.GetWorkspace().GetVersion(), caps.GetContainer().GetVersion(), now.Sub(*d.Heartbeat), ""); ok {
+		resCPU, resMem, rerr := activeServiceReservations(ctx, tx, d.ID)
+		if rerr != nil {
+			return nil, rerr
+		}
+		effCaps := scheduler.SubtractServiceCapacity(&caps, resCPU, resMem)
+		if _, _, ok := scheduler.SelectAssignment(protoSpec, effCaps, caps.GetGpu().GetVersion(), caps.GetCheckpoint().GetVersion(), caps.GetWorkspace().GetVersion(), caps.GetContainer().GetVersion(), now.Sub(*d.Heartbeat), ""); ok {
 			if d.Availability == "READY" {
 				return map[string]any{"code": "ELIGIBLE", "action": "wait", "message": "An eligible container-capable Worker is available."}, nil
 			}
@@ -1061,7 +1080,7 @@ func diagnoseProfileScheduling(ctx context.Context, tx pgx.Tx, now time.Time, ow
 				if prof.Revision == ep.Revision {
 					revMatch = true
 					if spec.Requirements.CPU <= prof.MaxCpuCores && spec.Requirements.Memory <= prof.MaxMemoryMib && spec.Timeout <= prof.MaxTimeoutSeconds &&
-						spec.Requirements.CPU <= caps.LogicalCpuCores && spec.Requirements.Memory <= caps.MemoryMib {
+						spec.Requirements.CPU <= effCaps.LogicalCpuCores && spec.Requirements.Memory <= effCaps.MemoryMib {
 						capMatch = true
 					}
 				}

@@ -36,6 +36,9 @@ var mcpMigration string
 //go:embed 007.sql
 var sessionsMonitoringMigration string
 
+//go:embed 008.sql
+var servicesMigration string
+
 const lockID int64 = 60824101
 
 const (
@@ -199,11 +202,22 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (7)"); err != nil {
 			return err
 		}
+		fallthrough
 	case 7:
 		// Databases that applied an earlier draft of 007.sql (the Step 12 Oracle
 		// trial) converge on the indexes that 007.sql now creates.
 		if _, err = tx.Exec(ctx, schema7Indexes); err != nil {
 			return err
+		}
+		fallthrough
+	case 8:
+		if version < 8 {
+			if _, err = tx.Exec(ctx, servicesMigration); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (8)"); err != nil {
+				return err
+			}
 		}
 	default:
 		return errors.New("unsupported schema version")

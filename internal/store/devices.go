@@ -218,7 +218,15 @@ func (s *Store) Devices(ctx context.Context, owner string) (out []map[string]any
 			if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM attempts WHERE device=$1 AND state IN ('OFFERED','RUNNING','CHECKPOINTING'))", d.ID).Scan(&reserved); err != nil {
 				return err
 			}
+			resCPU, resMem, err := activeServiceReservations(ctx, tx, d.ID)
+			if err != nil {
+				return err
+			}
 			item := map[string]any{"device_id": ID("W", d.ID), "display_name": d.Name, "registration_status": status, "availability": d.Availability, "last_heartbeat_at": nil, "fresh": d.fresh(now), "slot_reserved": reserved, "capabilities": nil}
+			if resCPU > 0 || resMem > 0 {
+				item["reserved_service_cpu_cores"] = resCPU
+				item["reserved_service_memory_mib"] = resMem
+			}
 			if d.Heartbeat != nil {
 				var c pb.Capabilities
 				if err = proto.Unmarshal(d.Capabilities, &c); err != nil {
@@ -266,6 +274,49 @@ func (s *Store) Devices(ctx context.Context, owner string) (out []map[string]any
 						"runtime":  c.Container.Runtime,
 						"profiles": profiles,
 					}
+				}
+				if c.Service != nil {
+					sprofiles := []map[string]any{}
+					for _, sp := range c.Service.Profiles {
+						sprofiles = append(sprofiles, map[string]any{
+							"profile_id":             sp.ProfileId,
+							"version":                sp.Version,
+							"revision":               sp.Revision,
+							"target_os":              scheduler.OS(sp.TargetOs),
+							"target_arch":            scheduler.Arch(sp.TargetArch),
+							"image_digest":           sp.ImageDigest,
+							"default_cpu_cores":      sp.DefaultCpuCores,
+							"default_memory_mib":     sp.DefaultMemoryMib,
+							"max_cpu_cores":          sp.MaxCpuCores,
+							"max_memory_mib":         sp.MaxMemoryMib,
+							"max_pids":               sp.MaxPids,
+							"tmp_mib":                sp.TmpMib,
+							"health_path":            sp.HealthPath,
+							"health_interval_s":      sp.HealthIntervalS,
+							"health_timeout_s":       sp.HealthTimeoutS,
+							"unhealthy_threshold":    sp.UnhealthyThreshold,
+							"startup_grace_s":        sp.StartupGraceS,
+							"default_restart_policy": scheduler.ServiceRestartPolicy(sp.DefaultRestartPolicy),
+							"max_restarts_in_window": sp.MaxRestartsInWindow,
+							"restart_window_s":       sp.RestartWindowS,
+							"auth_required":          sp.AuthRequired,
+						})
+					}
+					item["capabilities"].(map[string]any)["service"] = map[string]any{
+						"version":                c.Service.Version,
+						"runtime":                c.Service.Runtime,
+						"policy":                 scheduler.ServicePolicyMode(c.Service.Policy),
+						"max_service_cpu":        c.Service.MaxServiceCpu,
+						"max_service_memory_mib": c.Service.MaxServiceMemoryMib,
+						"port_range_start":       c.Service.PortRangeStart,
+						"port_range_end":         c.Service.PortRangeEnd,
+						"profiles":               sprofiles,
+					}
+				}
+				if resCPU > 0 || resMem > 0 {
+					eff := scheduler.SubtractServiceCapacity(&c, resCPU, resMem)
+					item["available_cpu_cores"] = eff.LogicalCpuCores
+					item["available_memory_mib"] = eff.MemoryMib
 				}
 			}
 			out = append(out, item)

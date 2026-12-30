@@ -13,6 +13,7 @@ import (
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -59,8 +60,12 @@ const MaxStagingFailures = 3
 
 const ContainerVersion uint32 = 1
 const CancelVersion uint32 = 1
+const ServiceVersion uint32 = 1
 const ProfileIDGoTest = "go-test"
 const ProfileVersionGoTest uint32 = 1
+const ServiceProfileIDDemo = "service-demo"
+const ServiceProfileVersionDemo uint32 = 1
+const MaxServiceRestartsInWindow uint32 = 20
 
 var gpuIDPattern = regexp.MustCompile(`^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -68,6 +73,7 @@ var imageDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var runtimeNamePattern = regexp.MustCompile(`^[A-Z0-9_]{2,32}$`)
 var projectAliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 var traceIDPattern = regexp.MustCompile(`^tr_[0-9a-f]{16,32}$`)
+var serviceHealthPathPattern = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,63}$`)
 
 func ValidGPUId(id string) bool       { return gpuIDPattern.MatchString(id) }
 func ValidSHA256(id string) bool      { return sha256Pattern.MatchString(id) }
@@ -75,6 +81,9 @@ func ValidImageDigest(id string) bool { return imageDigestPattern.MatchString(id
 func ValidRuntimeName(s string) bool  { return runtimeNamePattern.MatchString(s) }
 func ValidProjectAlias(s string) bool { return projectAliasPattern.MatchString(s) }
 func ValidTraceID(s string) bool      { return traceIDPattern.MatchString(s) }
+func ValidServiceHealthPath(s string) bool {
+	return serviceHealthPathPattern.MatchString(s) && !strings.Contains(s, "..")
+}
 
 func NewTraceID() string {
 	var b [8]byte
@@ -131,7 +140,54 @@ func OS(v pb.OperatingSystem) string        { return enumName(v, "OPERATING_SYST
 func Arch(v pb.Architecture) string         { return enumName(v, "ARCHITECTURE_") }
 func Availability(v pb.Availability) string { return enumName(v, "AVAILABILITY_") }
 func PauseReason(v pb.PauseReason) string   { return enumName(v, "PAUSE_REASON_") }
-func JobState(s string) pb.JobState         { return pb.JobState(pb.JobState_value["JOB_STATE_"+s]) }
+func ServicePolicyMode(v pb.ServicePolicyMode) string {
+	return enumName(v, "SERVICE_POLICY_MODE_")
+}
+func ServiceState(v pb.ServiceState) string {
+	return enumName(v, "SERVICE_STATE_")
+}
+func ServiceDesiredState(v pb.ServiceDesiredState) string {
+	return enumName(v, "SERVICE_DESIRED_STATE_")
+}
+func ServiceRestartPolicy(v pb.ServiceRestartPolicy) string {
+	switch v {
+	case pb.ServiceRestartPolicy_SERVICE_RESTART_POLICY_NEVER:
+		return "never"
+	case pb.ServiceRestartPolicy_SERVICE_RESTART_POLICY_ON_FAILURE:
+		return "on-failure"
+	case pb.ServiceRestartPolicy_SERVICE_RESTART_POLICY_ALWAYS:
+		return "always"
+	default:
+		return ""
+	}
+}
+func ParseServiceRestartPolicy(s string) pb.ServiceRestartPolicy {
+	switch s {
+	case "never":
+		return pb.ServiceRestartPolicy_SERVICE_RESTART_POLICY_NEVER
+	case "on-failure":
+		return pb.ServiceRestartPolicy_SERVICE_RESTART_POLICY_ON_FAILURE
+	case "always":
+		return pb.ServiceRestartPolicy_SERVICE_RESTART_POLICY_ALWAYS
+	default:
+		return pb.ServiceRestartPolicy_SERVICE_RESTART_POLICY_UNSPECIFIED
+	}
+}
+func ValidServiceState(s string) bool {
+	switch s {
+	case "PENDING", "STARTING", "HEALTHY", "UNHEALTHY", "CRASH_LOOP_BACKOFF", "STOPPING", "STOPPED", "LOST":
+		return true
+	default:
+		return false
+	}
+}
+func ValidServiceDesiredState(s string) bool {
+	return s == "RUNNING" || s == "STOPPED"
+}
+func ValidServiceRestartPolicy(s string) bool {
+	return s == "never" || s == "on-failure" || s == "always"
+}
+func JobState(s string) pb.JobState { return pb.JobState(pb.JobState_value["JOB_STATE_"+s]) }
 func AttemptState(s string) pb.AttemptState {
 	return pb.AttemptState(pb.AttemptState_value["ATTEMPT_STATE_"+s])
 }
@@ -320,8 +376,35 @@ func ParsePrefixedID(value, prefix string) (int64, error) {
 	return id, nil
 }
 
+// SubtractServiceCapacity returns a shallow copy of capabilities with active
+// service CPU and RAM reservations removed so preemptible jobs never overcommit
+// the Worker.
+func SubtractServiceCapacity(c *pb.Capabilities, resCPU, resMem uint32) *pb.Capabilities {
+	if c == nil || (resCPU == 0 && resMem == 0) {
+		return c
+	}
+	cp := proto.CloneOf(c)
+	if resCPU >= cp.LogicalCpuCores {
+		cp.LogicalCpuCores = 0
+	} else {
+		cp.LogicalCpuCores -= resCPU
+	}
+	if resMem >= cp.MemoryMib {
+		cp.MemoryMib = 0
+	} else {
+		cp.MemoryMib -= resMem
+	}
+	return cp
+}
+
 func ParseSessionID(value string) (int64, error) {
 	return ParsePrefixedID(value, "AS")
+}
+func ParseServiceID(value string) (int64, error) {
+	return ParsePrefixedID(value, "SV")
+}
+func ParseServiceInstanceID(value string) (int64, error) {
+	return ParsePrefixedID(value, "SI")
 }
 func Invalid() error { return status.Error(codes.InvalidArgument, "Invalid request fields") }
 func Precondition() error {
@@ -408,6 +491,55 @@ func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 				return Invalid()
 			}
 			ids[g.Id] = true
+		}
+	}
+	if c.Service != nil {
+		sc := c.Service
+		if sc.Version != ServiceVersion || !ValidRuntimeName(sc.Runtime) ||
+			sc.Policy < pb.ServicePolicyMode_SERVICE_POLICY_MODE_DISABLED ||
+			sc.Policy > pb.ServicePolicyMode_SERVICE_POLICY_MODE_ALWAYS_ON ||
+			sc.MaxServiceCpu > 64 || sc.MaxServiceMemoryMib > MaxMemoryMiB ||
+			len(sc.Profiles) > 8 {
+			return Invalid()
+		}
+		if sc.Policy != pb.ServicePolicyMode_SERVICE_POLICY_MODE_DISABLED {
+			if sc.PortRangeStart < 1024 || sc.PortRangeEnd < sc.PortRangeStart || sc.PortRangeEnd > 65535 ||
+				sc.MaxServiceCpu < 1 || sc.MaxServiceMemoryMib < 32 {
+				return Invalid()
+			}
+		} else if sc.PortRangeStart != 0 || sc.PortRangeEnd != 0 {
+			if sc.PortRangeStart < 1024 || sc.PortRangeEnd < sc.PortRangeStart || sc.PortRangeEnd > 65535 {
+				return Invalid()
+			}
+		}
+		seenSvc := map[string]bool{}
+		for _, prof := range sc.Profiles {
+			if prof == nil || !ValidProjectAlias(prof.ProfileId) || prof.Version < 1 ||
+				!ValidSHA256(prof.Revision) ||
+				prof.TargetOs != pb.OperatingSystem_OPERATING_SYSTEM_LINUX ||
+				(prof.TargetArch != pb.Architecture_ARCHITECTURE_AMD64 && prof.TargetArch != pb.Architecture_ARCHITECTURE_ARM64) ||
+				!ValidImageDigest(prof.ImageDigest) ||
+				prof.MaxCpuCores < 1 || prof.MaxCpuCores > 64 ||
+				prof.DefaultCpuCores < 1 || prof.DefaultCpuCores > prof.MaxCpuCores ||
+				prof.MaxMemoryMib < 32 || prof.MaxMemoryMib > MaxMemoryMiB ||
+				prof.DefaultMemoryMib < 32 || prof.DefaultMemoryMib > prof.MaxMemoryMib ||
+				prof.MaxPids < 16 || prof.MaxPids > 4096 ||
+				prof.TmpMib < 16 || prof.TmpMib > 4096 ||
+				!ValidServiceHealthPath(prof.HealthPath) ||
+				prof.HealthIntervalS < 1 || prof.HealthIntervalS > 300 ||
+				prof.HealthTimeoutS < 1 || prof.HealthTimeoutS > 30 ||
+				prof.UnhealthyThreshold < 1 || prof.UnhealthyThreshold > 10 ||
+				prof.StartupGraceS < 1 || prof.StartupGraceS > 300 ||
+				ServiceRestartPolicy(prof.DefaultRestartPolicy) == "" ||
+				prof.MaxRestartsInWindow < 1 || prof.MaxRestartsInWindow > MaxServiceRestartsInWindow ||
+				prof.RestartWindowS < 10 || prof.RestartWindowS > 3600 {
+				return Invalid()
+			}
+			key := fmt.Sprintf("%s:%d:%s:%d:%d", prof.ProfileId, prof.Version, prof.Revision, prof.TargetOs, prof.TargetArch)
+			if seenSvc[key] {
+				return Invalid()
+			}
+			seenSvc[key] = true
 		}
 	}
 	return nil

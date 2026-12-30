@@ -1,16 +1,16 @@
 openapi: 3.1.0
 info:
   title: Compute Fabric Controller API
-  version: 1.6.0
+  version: 1.7.0
   description: |
     CPU, opt-in GPU, cooperative checkpointing, workspace snapshot/artifact,
     isolated container execution profile, delegated agent permissions, explicit
-    job cancellation, human approvals, audit, durable agent sessions, and
-    end-to-end monitoring v1 job contract. All requests use HTTPS. See
-    ../../docs/contracts/controller-v1.md for transaction, normalization,
-    enrollment recovery, checkpointing, workspace snapshot, artifact, container
-    execution profile, cancellation, approval, agent session, monitoring, and
-    Worker protocol rules.
+    job cancellation, human approvals, audit, durable agent sessions,
+    end-to-end monitoring, and private service registry v1 contract. All
+    requests use HTTPS. See ../../docs/contracts/controller-v1.md for
+    transaction, normalization, enrollment recovery, checkpointing, workspace
+    snapshot, artifact, container execution profile, cancellation, approval,
+    agent session, monitoring, private service, and Worker protocol rules.
 servers:
   - url: https://fabric.example.net
 paths:
@@ -1917,6 +1917,245 @@ paths:
               schema: {$ref: '#/components/schemas/Error'}
               example: {code: STATE_CONFLICT, message: Resource cannot perform the requested transition in its current state.}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/services:
+    post:
+      operationId: deployService
+      summary: Register and place an owner-approved private service
+      description: Requires non-delegated owner scope services:manage and idempotency key.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: X-Fabric-Idempotency-Key
+          in: header
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 128}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ServiceDeployRequest'}
+            example:
+              alias: demo-api
+              profile_id: service-demo
+              profile_version: 1
+              cpu_cores: 1
+              memory_mib: 64
+              restart_policy: always
+      responses:
+        '201':
+          description: Service registered and placed on an eligible always-on or on-demand Worker
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServiceDetail'}
+              example:
+                service_id: SV1
+                owner: owner
+                subject: owner-cli
+                alias: demo-api
+                profile_id: service-demo
+                profile_version: 1
+                profile_revision: '1111111111111111111111111111111111111111111111111111111111111111'
+                target_device_id: W1
+                target_availability: READY
+                desired_state: RUNNING
+                state: PENDING
+                cpu_cores: 1
+                memory_mib: 64
+                restart_policy: always
+                endpoint:
+                  host: 127.0.0.1
+                  port: 19100
+                  health_path: /healthz
+                  auth_required: false
+                  access_hint: 'loopback 127.0.0.1:19100 via owner-authorized SSH tunnel or private tailnet'
+                instance:
+                  instance_id: SI1
+                  service_id: SV1
+                  device_id: W1
+                  generation: 1
+                  state: PENDING
+                  host_port: 19100
+                  reserved_cpu_cores: 1
+                  reserved_memory_mib: 64
+                  image_digest: 'sha256:3333333333333333333333333333333333333333333333333333333333333333'
+                  restart_count: 0
+                  consecutive_failures: 0
+                  created_at: '2026-12-30T14:00:00Z'
+                  updated_at: '2026-12-30T14:00:00Z'
+                trace_id: tr_abcdef0123456789
+                created_at: '2026-12-30T14:00:00Z'
+                updated_at: '2026-12-30T14:00:00Z'
+                replayed: false
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: Idempotency conflict, alias collision, or no eligible service-capable Worker
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+    get:
+      operationId: listServices
+      summary: List private services visible to the caller
+      description: Requires services:read. Delegated agents receive only allowlisted services.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: state
+          in: query
+          schema: {$ref: '#/components/schemas/ServiceState'}
+      responses:
+        '200':
+          description: Filtered private services ordered by service ID
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServiceListResponse'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /v1/services/{id}:
+    get:
+      operationId: getService
+      summary: Inspect a private service and its latest instance health
+      description: Requires services:read. Delegated agents receive 404 for unpermitted services.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ServiceID'}
+      responses:
+        '200':
+          description: Service specification, latest instance, health metadata, and private endpoint info
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServiceDetail'}
+              example:
+                service_id: SV1
+                owner: owner
+                subject: owner-cli
+                alias: demo-api
+                profile_id: service-demo
+                profile_version: 1
+                profile_revision: '1111111111111111111111111111111111111111111111111111111111111111'
+                target_device_id: W1
+                target_availability: READY
+                desired_state: RUNNING
+                state: HEALTHY
+                cpu_cores: 1
+                memory_mib: 64
+                restart_policy: always
+                endpoint:
+                  host: 127.0.0.1
+                  port: 19100
+                  health_path: /healthz
+                  auth_required: false
+                  access_hint: 'loopback 127.0.0.1:19100 via owner-authorized SSH tunnel or private tailnet'
+                instance:
+                  instance_id: SI1
+                  service_id: SV1
+                  device_id: W1
+                  generation: 1
+                  state: HEALTHY
+                  host_port: 19100
+                  reserved_cpu_cores: 1
+                  reserved_memory_mib: 64
+                  image_digest: 'sha256:3333333333333333333333333333333333333333333333333333333333333333'
+                  restart_count: 0
+                  consecutive_failures: 0
+                  last_health_at: '2026-12-30T14:00:05Z'
+                  last_probe_status: 200
+                  last_probe_ms: 4
+                  last_diagnostic: health probe passed
+                  last_reported_at: '2026-12-30T14:00:05Z'
+                  created_at: '2026-12-30T14:00:00Z'
+                  updated_at: '2026-12-30T14:00:05Z'
+                trace_id: tr_abcdef0123456789
+                created_at: '2026-12-30T14:00:00Z'
+                updated_at: '2026-12-30T14:00:05Z'
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/services/{id}/stop:
+    post:
+      operationId: stopService
+      summary: Idempotently stop a private service
+      description: Requires non-delegated owner scope services:manage and idempotency key.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ServiceID'}
+        - name: X-Fabric-Idempotency-Key
+          in: header
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 128}
+      responses:
+        '200':
+          description: Service stop accepted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServiceActionResponse'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /v1/services/{id}/start:
+    post:
+      operationId: startService
+      summary: Idempotently start a stopped private service
+      description: Requires non-delegated owner scope services:manage and idempotency key.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ServiceID'}
+        - name: X-Fabric-Idempotency-Key
+          in: header
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 128}
+      responses:
+        '200':
+          description: Service start accepted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServiceActionResponse'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Service must be stopped and confirmed before restarting
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v1/services/{id}/events:
+    get:
+      operationId: listServiceEvents
+      summary: List bounded recent health and restart events for a service
+      description: Requires services:read. Delegated agents receive 404 for unpermitted services.
+      security:
+        - callerBearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/ServiceID'}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+      responses:
+        '200':
+          description: Recent service health events newest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServiceEventsResponse'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
   /v1/monitoring/summary:
     get:
       operationId: getMonitoringSummary
@@ -2061,6 +2300,185 @@ components:
     AgentSessionID:
       type: string
       pattern: '^AS[1-9][0-9]{0,17}$'
+    ServiceID:
+      type: string
+      pattern: '^SV[1-9][0-9]{0,17}$'
+    ServiceInstanceID:
+      type: string
+      pattern: '^SI[1-9][0-9]{0,17}$'
+    ServicePolicyMode:
+      type: string
+      enum: [DISABLED, ON_DEMAND, ALWAYS_ON]
+    ServiceState:
+      type: string
+      enum: [PENDING, STARTING, HEALTHY, UNHEALTHY, CRASH_LOOP_BACKOFF, STOPPING, STOPPED, LOST]
+    ServiceDesiredState:
+      type: string
+      enum: [RUNNING, STOPPED]
+    ServiceRestartPolicy:
+      type: string
+      enum: [never, on-failure, always]
+    ServiceProfileCapability:
+      type: object
+      additionalProperties: false
+      required: [profile_id, version, revision, target_os, target_arch, image_digest, default_cpu_cores, default_memory_mib, max_cpu_cores, max_memory_mib, max_pids, tmp_mib, health_path, health_interval_s, health_timeout_s, unhealthy_threshold, startup_grace_s, default_restart_policy, max_restarts_in_window, restart_window_s, auth_required]
+      properties:
+        profile_id: {$ref: '#/components/schemas/ProjectAlias'}
+        version: {type: integer, minimum: 1}
+        revision: {$ref: '#/components/schemas/SHA256Hex'}
+        target_os: {type: string, const: LINUX}
+        target_arch: {type: string, enum: [AMD64, ARM64]}
+        image_digest: {$ref: '#/components/schemas/ImageDigest'}
+        default_cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        default_memory_mib: {type: integer, minimum: 32, maximum: 1048576}
+        max_cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        max_memory_mib: {type: integer, minimum: 32, maximum: 1048576}
+        max_pids: {type: integer, minimum: 16, maximum: 4096}
+        tmp_mib: {type: integer, minimum: 16, maximum: 4096}
+        health_path: {type: string, minLength: 1, maxLength: 64}
+        health_interval_s: {type: integer, minimum: 1, maximum: 300}
+        health_timeout_s: {type: integer, minimum: 1, maximum: 30}
+        unhealthy_threshold: {type: integer, minimum: 1, maximum: 10}
+        startup_grace_s: {type: integer, minimum: 1, maximum: 300}
+        default_restart_policy: {$ref: '#/components/schemas/ServiceRestartPolicy'}
+        max_restarts_in_window: {type: integer, minimum: 1, maximum: 20}
+        restart_window_s: {type: integer, minimum: 10, maximum: 3600}
+        auth_required: {type: boolean}
+    ServiceCapabilities:
+      type: object
+      additionalProperties: false
+      required: [version, runtime, policy, max_service_cpu, max_service_memory_mib, port_range_start, port_range_end, profiles]
+      properties:
+        version: {type: integer, const: 1}
+        runtime: {type: string, minLength: 2, maxLength: 32}
+        policy: {$ref: '#/components/schemas/ServicePolicyMode'}
+        max_service_cpu: {type: integer, minimum: 0, maximum: 64}
+        max_service_memory_mib: {type: integer, minimum: 0, maximum: 1048576}
+        port_range_start: {type: integer, minimum: 0, maximum: 65535}
+        port_range_end: {type: integer, minimum: 0, maximum: 65535}
+        profiles:
+          type: array
+          maxItems: 8
+          items: {$ref: '#/components/schemas/ServiceProfileCapability'}
+    ServiceDeployRequest:
+      type: object
+      additionalProperties: false
+      required: [alias, profile_id]
+      properties:
+        alias: {$ref: '#/components/schemas/ProjectAlias'}
+        profile_id: {$ref: '#/components/schemas/ProjectAlias'}
+        profile_version: {type: integer, minimum: 1}
+        profile_revision: {$ref: '#/components/schemas/SHA256Hex'}
+        device_id: {$ref: '#/components/schemas/DeviceID'}
+        cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        memory_mib: {type: integer, minimum: 32, maximum: 1048576}
+        restart_policy: {$ref: '#/components/schemas/ServiceRestartPolicy'}
+    ServiceEndpoint:
+      type: object
+      additionalProperties: false
+      required: [host, port, health_path, auth_required, access_hint]
+      properties:
+        host: {type: string, const: 127.0.0.1}
+        port: {type: integer, minimum: 1024, maximum: 65535}
+        health_path: {type: string, minLength: 1, maxLength: 64}
+        auth_required: {type: boolean}
+        access_hint: {type: string, minLength: 1, maxLength: 256}
+    ServiceInstance:
+      type: object
+      additionalProperties: false
+      required: [instance_id, service_id, device_id, generation, state, host_port, reserved_cpu_cores, reserved_memory_mib, image_digest, restart_count, consecutive_failures, created_at, updated_at]
+      properties:
+        instance_id: {$ref: '#/components/schemas/ServiceInstanceID'}
+        service_id: {$ref: '#/components/schemas/ServiceID'}
+        device_id: {$ref: '#/components/schemas/DeviceID'}
+        generation: {type: integer, minimum: 1}
+        state: {$ref: '#/components/schemas/ServiceState'}
+        host_port: {type: integer, minimum: 1024, maximum: 65535}
+        reserved_cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        reserved_memory_mib: {type: integer, minimum: 32, maximum: 1048576}
+        image_digest: {$ref: '#/components/schemas/ImageDigest'}
+        restart_count: {type: integer, minimum: 0}
+        consecutive_failures: {type: integer, minimum: 0}
+        last_health_at: {$ref: '#/components/schemas/Timestamp'}
+        last_probe_status: {type: integer}
+        last_probe_ms: {type: integer, minimum: 0}
+        last_diagnostic: {type: string, maxLength: 256}
+        last_reported_at: {$ref: '#/components/schemas/Timestamp'}
+        backoff_until: {$ref: '#/components/schemas/Timestamp'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+        stopped_at: {$ref: '#/components/schemas/Timestamp'}
+    ServiceDetail:
+      type: object
+      additionalProperties: false
+      required: [service_id, owner, subject, alias, profile_id, profile_version, profile_revision, desired_state, state, cpu_cores, memory_mib, restart_policy, endpoint, created_at, updated_at]
+      properties:
+        service_id: {$ref: '#/components/schemas/ServiceID'}
+        owner: {type: string, minLength: 1, maxLength: 64}
+        subject: {type: string, minLength: 1, maxLength: 64}
+        alias: {$ref: '#/components/schemas/ProjectAlias'}
+        profile_id: {$ref: '#/components/schemas/ProjectAlias'}
+        profile_version: {type: integer, minimum: 1}
+        profile_revision: {$ref: '#/components/schemas/SHA256Hex'}
+        target_device_id: {$ref: '#/components/schemas/DeviceID'}
+        target_availability: {type: string}
+        desired_state: {$ref: '#/components/schemas/ServiceDesiredState'}
+        state: {$ref: '#/components/schemas/ServiceState'}
+        cpu_cores: {type: integer, minimum: 1, maximum: 64}
+        memory_mib: {type: integer, minimum: 32, maximum: 1048576}
+        restart_policy: {$ref: '#/components/schemas/ServiceRestartPolicy'}
+        endpoint: {$ref: '#/components/schemas/ServiceEndpoint'}
+        instance: {$ref: '#/components/schemas/ServiceInstance'}
+        trace_id: {$ref: '#/components/schemas/TraceID'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+        replayed: {type: boolean}
+    ServiceListResponse:
+      type: object
+      additionalProperties: false
+      required: [services]
+      properties:
+        services:
+          type: array
+          items: {$ref: '#/components/schemas/ServiceDetail'}
+    ServiceActionResponse:
+      type: object
+      additionalProperties: false
+      required: [service_id, alias, desired_state, state, replayed]
+      properties:
+        service_id: {$ref: '#/components/schemas/ServiceID'}
+        alias: {$ref: '#/components/schemas/ProjectAlias'}
+        desired_state: {$ref: '#/components/schemas/ServiceDesiredState'}
+        state: {$ref: '#/components/schemas/ServiceState'}
+        instance_id: {$ref: '#/components/schemas/ServiceInstanceID'}
+        replayed: {type: boolean}
+    ServiceHealthEvent:
+      type: object
+      additionalProperties: false
+      required: [id, service_id, event_type, new_state, restart_count, occurred_at]
+      properties:
+        id: {type: integer, minimum: 1}
+        service_id: {$ref: '#/components/schemas/ServiceID'}
+        instance_id: {$ref: '#/components/schemas/ServiceInstanceID'}
+        device_id: {$ref: '#/components/schemas/DeviceID'}
+        event_type: {type: string}
+        prev_state: {type: string}
+        new_state: {$ref: '#/components/schemas/ServiceState'}
+        restart_count: {type: integer, minimum: 0}
+        probe_status: {type: integer}
+        probe_ms: {type: integer, minimum: 0}
+        diagnostic: {type: string, maxLength: 256}
+        trace_id: {$ref: '#/components/schemas/TraceID'}
+        occurred_at: {$ref: '#/components/schemas/Timestamp'}
+    ServiceEventsResponse:
+      type: object
+      additionalProperties: false
+      required: [service_id, events]
+      properties:
+        service_id: {$ref: '#/components/schemas/ServiceID'}
+        events:
+          type: array
+          items: {$ref: '#/components/schemas/ServiceHealthEvent'}
     TraceID:
       type: string
       pattern: '^tr_[0-9a-f]{16,32}$'
@@ -2355,6 +2773,7 @@ components:
         checkpoint: {$ref: '#/components/schemas/CheckpointCapabilities'}
         workspace: {$ref: '#/components/schemas/WorkspaceCapabilities'}
         container: {$ref: '#/components/schemas/ContainerCapabilities'}
+        service: {$ref: '#/components/schemas/ServiceCapabilities'}
     GpuID:
       type: string
       pattern: '^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -2404,6 +2823,10 @@ components:
             - {type: 'null'}
         fresh: {type: boolean}
         slot_reserved: {type: boolean}
+        reserved_service_cpu_cores: {type: integer, minimum: 0, maximum: 64}
+        reserved_service_memory_mib: {type: integer, minimum: 0, maximum: 1048576}
+        available_cpu_cores: {type: integer, minimum: 0, maximum: 64}
+        available_memory_mib: {type: integer, minimum: 0, maximum: 1048576}
         capabilities:
           oneOf:
             - {$ref: '#/components/schemas/Capabilities'}

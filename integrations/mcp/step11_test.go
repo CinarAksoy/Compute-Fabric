@@ -642,8 +642,8 @@ func TestMCPProtocolDiscoveryInstructionsAndBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Tools) != 11 {
-		t.Fatalf("expected strictly 11 tools, got %d", len(list.Tools))
+	if len(list.Tools) != 12 {
+		t.Fatalf("expected strictly 12 tools, got %d", len(list.Tools))
 	}
 	descByName := map[string]string{}
 	for _, tool := range list.Tools {

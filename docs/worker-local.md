@@ -201,3 +201,38 @@ If an abrupt Worker crash leaves an `active-container` journal while Docker Desk
 | Linux/amd64 + Docker Engine (cgroup v2, seccomp) | `LINUX/AMD64` | **Candidate (untested host runner)** | Container adapter supports `DOCKER_LINUX`, but the Worker process runner (`internal/execution/runner_other.go`) currently blocks non-Windows hosts until a Linux process supervisor is implemented. |
 | macOS / ARM64 hosts / Windows containers | — | **Blocked** | Not verified; container execution profiles remain disabled. |
 | Multi-tenant / untrusted third-party code | — | **Blocked (out of scope)** | Standard Docker/WSL2 containers cover trusted owner projects on owner hardware only; third-party code requires microVM/gVisor-class isolation. |
+
+## 8. Owner-approved private services (Step 13)
+
+Long-running private services (such as internal helper APIs or the `service-demo` reference health/echo service) run in a dedicated `ServiceSupervisor` isolated from the single preemptible job slot. See [ADR-010](adr/0010-private-service-registry-and-health.md).
+
+### Enable on an `ALWAYS_ON` or `ON_DEMAND` Worker
+
+- **Owner-idle separation:** `FABRIC_IDLE_ONLY=true` defaults `FABRIC_SERVICE_POLICY=DISABLED` and rejects `FABRIC_SERVICE_POLICY=ALWAYS_ON` at startup so always-on services never run on idle-only personal machines.
+- **Digest-pinned profile & loopback-only binding:** Build or preload the approved image and supply its immutable `sha256` digest plus an approved loopback port range:
+
+```sh
+FABRIC_SERVICE_POLICY=ALWAYS_ON
+FABRIC_SERVICE_DEMO_IMAGE=sha256:<64-hex-image-id-or-repo@sha256:...>
+FABRIC_SERVICE_MAX_CPU=2
+FABRIC_SERVICE_MAX_MEMORY_MIB=512
+FABRIC_SERVICE_PORT_START=19100
+FABRIC_SERVICE_PORT_END=19199
+# Optional Worker-local bearer token file (never sent to Controller or MCP):
+# FABRIC_SERVICE_TOKEN_FILE=/path/to/service-token.txt
+```
+
+Every managed service container enforces `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--restart=no` (Worker owns exponential backoff `1s -> 60s` and `CRASH_LOOP_BACKOFF` circuit breaker), non-root user `65532:65532`, zero host volume mounts, and strict loopback binding (`127.0.0.1:<port>`).
+
+### Private access patterns (no public port exposure)
+
+- **Same host:** Connect directly to `http://127.0.0.1:<port>/healthz` (and authenticated `/status` or `/echo` with `Authorization: Bearer <token>` if configured).
+- **Remote owner client (SSH port-forward):** Forward only the loopback port over authenticated SSH:
+
+```powershell
+ssh -i $key -o ExitOnForwardFailure=yes -N -L 127.0.0.1:19100:127.0.0.1:19100 ubuntu@<worker-host>
+```
+
+- **Private overlay (Tailscale / WireGuard):** Bind access strictly to private owner-controlled tunnel links; never publish `0.0.0.0:<port>` or expose services to the public internet.
+- **Bounded redacted diagnostics:** Retrieve lifecycle transitions, restart counts, HTTP probe status, and bounded redacted diagnostics (`<= 256` ASCII chars) with `fabric services inspect <SVn>` and `fabric services events <SVn> [--limit 20]`.
+- **Emergency stop:** `worker stop` immediately terminates and removes all local managed service containers (`label=com.computefabric.kind=service`) even while disconnected from the Controller, without touching unrelated host containers, and reports `STOPPED` on reconnect.

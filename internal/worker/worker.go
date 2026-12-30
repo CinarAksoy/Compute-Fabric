@@ -48,6 +48,7 @@ type Worker struct {
 	BatchExtraArgs                                  []string // Test-only pacing/barrier flags; never populated from job args.
 	InventoryExecutable                             string
 	Container                                       *execution.ContainerRunner
+	Services                                        *ServiceSupervisor
 	MaxSnapshotBytes                                uint64
 	MaxArtifactBytes                                uint64
 	HookAfterStaging                                func(ref *pb.AttemptRef, inputDir string) error // Test hook.
@@ -184,6 +185,11 @@ func (w *Worker) capabilities() *pb.Capabilities {
 			}
 			c.Container = cc
 			c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: scheduler.ProfileIDGoTest, WorkspaceId: "demo"})
+		}
+	}
+	if w.Services != nil {
+		if sc := w.Services.Capabilities(); sc != nil {
+			c.Service = sc
 		}
 	}
 	return c
@@ -443,10 +449,44 @@ func (w *Worker) Run(ctx context.Context) error {
 		go w.monitorActivity(hbCtx)
 	}
 	done := make(chan struct{})
+	svcDone := make(chan struct{})
 	// Outstanding reports or checkpoint commits are reconciled before admission is enabled.
 	w.busy.Store(true)
 	go func() { defer close(done); w.heartbeat(hbCtx, ctx) }()
-	defer func() { cancel(); <-done }()
+	if w.Services != nil {
+		if w.Services.Client == nil {
+			w.Services.Client = w.Client
+		}
+		if w.Services.StateDir == "" {
+			w.Services.StateDir = w.Runner.State
+		}
+		if w.Services.Device == "" {
+			w.Services.Device = w.Device
+		}
+		if w.Services.OnDenied == nil {
+			w.Services.OnDenied = func() {
+				w.denied.Store(true)
+				w.connected.Store(false)
+				w.announcedReady.Store(false)
+			}
+		}
+		if w.Services.OnCapsChanged == nil {
+			w.Services.OnCapsChanged = w.notify
+		}
+		go func() {
+			defer close(svcDone)
+			if err := w.Services.Run(hbCtx); err != nil {
+				slog.Error("service supervisor stopped with error", "error", err.Error())
+			}
+		}()
+	} else {
+		close(svcDone)
+	}
+	defer func() {
+		cancel()
+		<-svcDone
+		<-done
+	}()
 	w.notify()
 	if data, err := os.ReadFile(w.pendingPath()); err == nil {
 		var request pb.ReportResultRequest
@@ -521,7 +561,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	// The owner-stop marker and cancellation also apply during an active run.
 	w.denied.Store(true)
+	if w.Services != nil && (Stopped(w.Runner.State) || w.denied.Load()) && Stopped(w.Runner.State) {
+		_ = w.Services.EmergencyStop(context.Background())
+	}
 	cancel()
+	<-svcDone
 	<-done
 	call, stop := context.WithTimeout(context.Background(), rpcTimeout)
 	_, _ = w.Client.Heartbeat(call, &pb.HeartbeatRequest{Capabilities: w.capabilities(), Availability: pb.Availability_AVAILABILITY_BLOCKED})

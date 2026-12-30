@@ -23,6 +23,8 @@ service WorkerService {
   rpc BeginArtifactUpload(BeginArtifactUploadRequest) returns (BeginArtifactUploadResponse);
   rpc WriteArtifactChunk(WriteArtifactChunkRequest) returns (WriteArtifactChunkResponse);
   rpc CommitArtifact(CommitArtifactRequest) returns (CommitArtifactResponse);
+  rpc SyncServices(SyncServicesRequest) returns (SyncServicesResponse);
+  rpc ReportServiceStatus(ReportServiceStatusRequest) returns (ReportServiceStatusResponse);
 }
 
 enum OperatingSystem {
@@ -94,6 +96,7 @@ message Capabilities {
   CheckpointCapabilities checkpoint = 7; // Absent for legacy Workers.
   WorkspaceCapabilities workspace = 8; // Absent for legacy Workers.
   ContainerCapabilities container = 9; // Absent for legacy Workers without verified container runtime.
+  ServiceCapabilities service = 10; // Absent for legacy Workers or when service policy/runtime is disabled.
 }
 
 message ContainerCapabilities {
@@ -501,4 +504,118 @@ message CommitArtifactRequest {
 message CommitArtifactResponse {
   ArtifactRef artifact = 1;
   bool replayed = 2;
+}
+
+enum ServicePolicyMode {
+  SERVICE_POLICY_MODE_UNSPECIFIED = 0;
+  SERVICE_POLICY_MODE_DISABLED = 1;
+  SERVICE_POLICY_MODE_ON_DEMAND = 2;
+  SERVICE_POLICY_MODE_ALWAYS_ON = 3;
+}
+
+enum ServiceState {
+  SERVICE_STATE_UNSPECIFIED = 0;
+  SERVICE_STATE_PENDING = 1;
+  SERVICE_STATE_STARTING = 2;
+  SERVICE_STATE_HEALTHY = 3;
+  SERVICE_STATE_UNHEALTHY = 4;
+  SERVICE_STATE_CRASH_LOOP_BACKOFF = 5;
+  SERVICE_STATE_STOPPING = 6;
+  SERVICE_STATE_STOPPED = 7;
+  SERVICE_STATE_LOST = 8;
+}
+
+enum ServiceDesiredState {
+  SERVICE_DESIRED_STATE_UNSPECIFIED = 0;
+  SERVICE_DESIRED_STATE_RUNNING = 1;
+  SERVICE_DESIRED_STATE_STOPPED = 2;
+}
+
+enum ServiceRestartPolicy {
+  SERVICE_RESTART_POLICY_UNSPECIFIED = 0;
+  SERVICE_RESTART_POLICY_NEVER = 1;
+  SERVICE_RESTART_POLICY_ON_FAILURE = 2;
+  SERVICE_RESTART_POLICY_ALWAYS = 3;
+}
+
+message ServiceProfileCapability {
+  string profile_id = 1;          // e.g. "service-demo".
+  uint32 version = 2;             // 1.
+  string revision = 3;            // 64 lowercase hex SHA-256 of canonical profile config.
+  OperatingSystem target_os = 4;  // OPERATING_SYSTEM_LINUX.
+  Architecture target_arch = 5;   // ARCHITECTURE_AMD64 or ARCHITECTURE_ARM64.
+  string image_digest = 6;        // "sha256:<64-hex>" pinned image digest verified locally.
+  uint32 default_cpu_cores = 7;   // 1..max_cpu_cores.
+  uint32 default_memory_mib = 8;  // 32..max_memory_mib.
+  uint32 max_cpu_cores = 9;       // 1..64.
+  uint32 max_memory_mib = 10;     // 32..1048576.
+  uint32 max_pids = 11;           // 16..4096.
+  uint32 tmp_mib = 12;            // 16..4096.
+  string health_path = 13;        // e.g. "/healthz".
+  uint32 health_interval_s = 14;  // 1..300.
+  uint32 health_timeout_s = 15;   // 1..30.
+  uint32 unhealthy_threshold = 16; // 1..10.
+  uint32 startup_grace_s = 17;    // 1..300.
+  ServiceRestartPolicy default_restart_policy = 18;
+  uint32 max_restarts_in_window = 19; // 1..20.
+  uint32 restart_window_s = 20;   // 10..3600.
+  bool auth_required = 21;
+}
+
+message ServiceCapabilities {
+  uint32 version = 1; // Exactly 1.
+  string runtime = 2; // Verified backend identifier, e.g. "DOCKER_LINUX" or "DOCKER_WSL2".
+  ServicePolicyMode policy = 3; // DISABLED, ON_DEMAND, or ALWAYS_ON.
+  uint32 max_service_cpu = 4; // Max total CPU cores reservable by services.
+  uint32 max_service_memory_mib = 5; // Max total MiB reservable by services.
+  uint32 port_range_start = 6; // Loopback port range start (1024..65535).
+  uint32 port_range_end = 7;   // Loopback port range end (>= port_range_start).
+  repeated ServiceProfileCapability profiles = 8; // 0..8 owner-approved profiles.
+}
+
+message SyncServicesRequest {
+  uint32 service_version = 1; // Exactly 1.
+}
+
+message DesiredServiceAssignment {
+  string service_id = 1;  // ^SV[1-9][0-9]{0,17}$
+  string alias = 2;       // ^[a-z0-9][a-z0-9._-]{0,63}$
+  string instance_id = 3; // ^SI[1-9][0-9]{0,17}$
+  uint64 generation = 4;  // 1..999999999999999999.
+  ServiceDesiredState desired_state = 5;
+  string profile_id = 6;
+  uint32 profile_version = 7;
+  string profile_revision = 8;
+  string image_digest = 9;
+  uint32 cpu_cores = 10;
+  uint32 memory_mib = 11;
+  uint32 host_port = 12; // Loopback 127.0.0.1:<host_port>.
+  string health_path = 13;
+  ServiceRestartPolicy restart_policy = 14;
+  optional string trace_id = 15;
+}
+
+message SyncServicesResponse {
+  google.protobuf.Timestamp server_time = 1;
+  repeated DesiredServiceAssignment services = 2;
+}
+
+message ReportServiceStatusRequest {
+  string service_id = 1;  // ^SV[1-9][0-9]{0,17}$
+  string instance_id = 2; // ^SI[1-9][0-9]{0,17}$
+  uint64 generation = 3;
+  ServiceState state = 4;
+  uint32 restart_count = 5;
+  uint32 consecutive_failures = 6;
+  optional int32 last_probe_status = 7;
+  optional uint32 last_probe_ms = 8;
+  optional string diagnostic = 9; // Bounded redacted ASCII, max 256 chars.
+  optional uint64 backoff_until_unix_ms = 10;
+  optional bool confirmed_stopped = 11; // Must be explicitly true when state is STOPPED.
+}
+
+message ReportServiceStatusResponse {
+  bool accepted = 1;
+  ServiceDesiredState desired_state = 2;
+  bool replayed = 3;
 }

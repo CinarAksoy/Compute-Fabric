@@ -556,10 +556,12 @@ func TestStep9UpgradeFromSchema5(t *testing.T) {
 		ALTER TABLE jobs ADD CONSTRAINT jobs_state_check CHECK (state IN ('QUEUED','LEASED','RUNNING','CHECKPOINTING','PAUSED','SUCCEEDED','FAILED','LOST'));
 		ALTER TABLE attempts DROP CONSTRAINT attempts_state_check;
 		ALTER TABLE attempts ADD CONSTRAINT attempts_state_check CHECK (state IN ('OFFERED','RUNNING','CHECKPOINTING','CHECKPOINTED','DECLINED','EXPIRED','SUCCEEDED','FAILED','LOST'));
+		DROP TABLE IF EXISTS service_controls, service_health_events, service_instances, services;
+		DROP SEQUENCE IF EXISTS service_instance_ids, service_ids;
 		DELETE FROM fabric_schema WHERE version >= 6;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 7)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 8)
 	equal(t, h.job(cpuID), beforeCPU)
 	equal(t, h.job(gtSub.JobID), beforeGT)
 

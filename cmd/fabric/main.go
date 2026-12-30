@@ -126,7 +126,7 @@ func randomKey() (string, error) {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("fabric devices | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id>")
+		fmt.Println("fabric devices | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id>")
 		return nil
 	}
 	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
@@ -380,6 +380,8 @@ func run(args []string) error {
 		return runSessions(ctx, client.NewAgentClient(h, token), args[1:])
 	case "monitor":
 		return runMonitor(ctx, client.NewAgentClient(h, token), args[1:])
+	case "services":
+		return runServices(ctx, client.NewAgentClient(h, token), args[1:])
 	case "audit":
 		var action, subject string
 		limit := 50
@@ -831,4 +833,209 @@ func runMonitor(ctx context.Context, ac *client.AgentClient, args []string) erro
 	fmt.Printf("  Usage (caller-reported=%t): records=%d in=%d out=%d est_cost=$%.4f\n",
 		sum.Usage.CallerReported, sum.Usage.RecordsCount, sum.Usage.InputTokens, sum.Usage.OutputTokens, sum.Usage.EstimatedCostUSD)
 	return nil
+}
+
+func runServices(ctx context.Context, ac *client.AgentClient, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("%w: fabric services <list|deploy|inspect|stop|start|events> ...", errUsage)
+	}
+	switch args[0] {
+	case "list":
+		var stateFilter string
+		for i := 1; i < len(args); i += 2 {
+			if i+1 >= len(args) || args[i] != "--state" {
+				return fmt.Errorf("%w: fabric services list [--state HEALTHY]", errUsage)
+			}
+			stateFilter = args[i+1]
+		}
+		svcs, err := ac.ListServices(ctx, stateFilter)
+		if err != nil {
+			return err
+		}
+		if len(svcs) == 0 {
+			fmt.Println("No services found.")
+			return nil
+		}
+		for _, s := range svcs {
+			restarts := uint32(0)
+			if s.Instance != nil {
+				restarts = s.Instance.RestartCount
+			}
+			fmt.Printf("%s alias=%s state=%s desired=%s profile=%s@v%d device=%s port=127.0.0.1:%d cpu=%d mem=%dMiB restarts=%d\n",
+				s.ServiceID, s.Alias, s.State, s.DesiredState, s.ProfileID, s.ProfileVersion, s.TargetDeviceID, s.Endpoint.Port, s.CPUCores, s.MemoryMiB, restarts)
+		}
+		return nil
+	case "deploy":
+		var req client.DeployServiceRequest
+		var key string
+		for i := 1; i < len(args); i += 2 {
+			if i+1 >= len(args) {
+				return fmt.Errorf("%w: fabric services deploy --name <alias> --profile <id> [--device <WID>] [--cpu <n>] [--memory <mib>] [--restart <never|on-failure|always>] [--key <key>]", errUsage)
+			}
+			switch args[i] {
+			case "--name":
+				req.Alias = args[i+1]
+			case "--profile":
+				req.ProfileID = args[i+1]
+			case "--device":
+				req.DeviceID = args[i+1]
+			case "--cpu":
+				v, err := strconv.ParseUint(args[i+1], 10, 32)
+				if err != nil || v < 1 || v > 64 {
+					return fmt.Errorf("%w: invalid --cpu", errUsage)
+				}
+				req.CPUCores = uint32(v)
+			case "--memory":
+				v, err := strconv.ParseUint(args[i+1], 10, 32)
+				if err != nil || v < 32 {
+					return fmt.Errorf("%w: invalid --memory", errUsage)
+				}
+				req.MemoryMiB = uint32(v)
+			case "--restart":
+				req.RestartPolicy = args[i+1]
+			case "--key":
+				key = args[i+1]
+			default:
+				return fmt.Errorf("%w: unknown flag %s", errUsage, args[i])
+			}
+		}
+		if req.Alias == "" || req.ProfileID == "" {
+			return fmt.Errorf("%w: --name and --profile are required", errUsage)
+		}
+		if key == "" {
+			var err error
+			key, err = randomKey()
+			if err != nil {
+				return err
+			}
+		}
+		s, err := ac.DeployService(ctx, key, req)
+		if err != nil {
+			return err
+		}
+		replayed := s.Replayed != nil && *s.Replayed
+		fmt.Printf("%s alias=%s state=%s desired=%s device=%s endpoint=http://%s:%d%s replayed=%t key=%s\n",
+			s.ServiceID, s.Alias, s.State, s.DesiredState, s.TargetDeviceID, s.Endpoint.Host, s.Endpoint.Port, s.Endpoint.HealthPath, replayed, key)
+		return nil
+	case "inspect":
+		if len(args) != 2 {
+			return fmt.Errorf("%w: fabric services inspect <SVn>", errUsage)
+		}
+		if _, err := scheduler.ParseServiceID(args[1]); err != nil {
+			return err
+		}
+		s, err := ac.GetService(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Service %s (%s)\n", s.ServiceID, s.Alias)
+		fmt.Printf("  State:         %s (desired: %s)\n", s.State, s.DesiredState)
+		fmt.Printf("  Profile:       %s v%d (%s)\n", s.ProfileID, s.ProfileVersion, s.ProfileRevision)
+		fmt.Printf("  Device:        %s (availability: %s)\n", s.TargetDeviceID, s.TargetAvailability)
+		fmt.Printf("  Resources:     %d CPU, %d MiB RAM, restart=%s\n", s.CPUCores, s.MemoryMiB, s.RestartPolicy)
+		fmt.Printf("  Endpoint:      http://%s:%d%s (auth_required=%t)\n", s.Endpoint.Host, s.Endpoint.Port, s.Endpoint.HealthPath, s.Endpoint.AuthRequired)
+		fmt.Printf("  Access:        %s\n", s.Endpoint.AccessHint)
+		if inst := s.Instance; inst != nil {
+			fmt.Printf("  Instance:      %s gen=%d state=%s restarts=%d failures=%d\n",
+				inst.InstanceID, inst.Generation, inst.State, inst.RestartCount, inst.ConsecutiveFailures)
+			if inst.LastProbeStatus != nil {
+				ms := 0
+				if inst.LastProbeMS != nil {
+					ms = *inst.LastProbeMS
+				}
+				fmt.Printf("  Last probe:    HTTP %d (%dms)\n", *inst.LastProbeStatus, ms)
+			}
+			if inst.LastDiagnostic != "" {
+				fmt.Printf("  Diagnostic:    %s\n", inst.LastDiagnostic)
+			}
+		}
+		return nil
+	case "stop":
+		if len(args) < 2 {
+			return fmt.Errorf("%w: fabric services stop <SVn> [--key <key>]", errUsage)
+		}
+		if _, err := scheduler.ParseServiceID(args[1]); err != nil {
+			return err
+		}
+		var key string
+		for i := 2; i < len(args); i += 2 {
+			if i+1 >= len(args) || args[i] != "--key" {
+				return fmt.Errorf("%w: fabric services stop <SVn> [--key <key>]", errUsage)
+			}
+			key = args[i+1]
+		}
+		if key == "" {
+			var err error
+			key, err = randomKey()
+			if err != nil {
+				return err
+			}
+		}
+		res, err := ac.StopService(ctx, args[1], key)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s alias=%s desired=%s state=%s replayed=%t\n", res.ServiceID, res.Alias, res.DesiredState, res.State, res.Replayed)
+		return nil
+	case "start":
+		if len(args) < 2 {
+			return fmt.Errorf("%w: fabric services start <SVn> [--key <key>]", errUsage)
+		}
+		if _, err := scheduler.ParseServiceID(args[1]); err != nil {
+			return err
+		}
+		var key string
+		for i := 2; i < len(args); i += 2 {
+			if i+1 >= len(args) || args[i] != "--key" {
+				return fmt.Errorf("%w: fabric services start <SVn> [--key <key>]", errUsage)
+			}
+			key = args[i+1]
+		}
+		if key == "" {
+			var err error
+			key, err = randomKey()
+			if err != nil {
+				return err
+			}
+		}
+		res, err := ac.StartService(ctx, args[1], key)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s alias=%s desired=%s state=%s instance=%s replayed=%t\n", res.ServiceID, res.Alias, res.DesiredState, res.State, res.InstanceID, res.Replayed)
+		return nil
+	case "events":
+		if len(args) < 2 {
+			return fmt.Errorf("%w: fabric services events <SVn> [--limit 20]", errUsage)
+		}
+		if _, err := scheduler.ParseServiceID(args[1]); err != nil {
+			return err
+		}
+		limit := 20
+		for i := 2; i < len(args); i += 2 {
+			if i+1 >= len(args) || args[i] != "--limit" {
+				return fmt.Errorf("%w: fabric services events <SVn> [--limit 20]", errUsage)
+			}
+			v, err := strconv.Atoi(args[i+1])
+			if err != nil || v < 1 || v > 100 {
+				return fmt.Errorf("%w: invalid --limit", errUsage)
+			}
+			limit = v
+		}
+		events, err := ac.ListServiceEvents(ctx, args[1], limit)
+		if err != nil {
+			return err
+		}
+		if len(events) == 0 {
+			fmt.Println("No service events.")
+			return nil
+		}
+		for _, ev := range events {
+			fmt.Printf("%s %s %s->%s restarts=%d diag=%q\n",
+				ev.OccurredAt.Format(time.RFC3339), ev.EventType, ev.PrevState, ev.NewState, ev.RestartCount, ev.Diagnostic)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: fabric services <list|deploy|inspect|stop|start|events> ...", errUsage)
+	}
 }

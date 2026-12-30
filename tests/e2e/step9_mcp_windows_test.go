@@ -246,7 +246,7 @@ func TestMCPReadOnlyDiscovery(t *testing.T) {
 	defer cancel()
 	list, err := mh.session.ListTools(ctx, &mcp.ListToolsParams{})
 	must(t, err)
-	require(t, len(list.Tools) == 11, fmt.Sprintf("expected 11 MCP tools, got %d", len(list.Tools)))
+	require(t, len(list.Tools) == 12, fmt.Sprintf("expected 12 MCP tools, got %d", len(list.Tools)))
 	toolNames := map[string]bool{}
 	for _, tl := range list.Tools {
 		toolNames[tl.Name] = true

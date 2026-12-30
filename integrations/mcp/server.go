@@ -100,7 +100,8 @@ func (s *Server) buildInstructions() string {
 	b.WriteString("- In mode=auto, run small platform-independent Go tests locally when local Go covers the test target.\n")
 	b.WriteString("- Never upload or submit jobs for mode=local_only, disabled projects, explicit local-only requests, or documentation-only edits.\n")
 	b.WriteString("- Never bypass a denied permission or approval by moving the same restricted work elsewhere.\n")
-	b.WriteString("Remote test workflow: fabric_discover_profiles -> fabric_prepare_snapshot -> fabric_submit_tests -> poll fabric_get_job until terminal -> inspect failures via fabric_get_test_report (and fabric_read_artifact_slice for raw logs). After editing code locally, capture a new snapshot and submit a new job with a new operation_id to verify the fix.")
+	b.WriteString("Remote test workflow: fabric_discover_profiles -> fabric_prepare_snapshot -> fabric_submit_tests -> poll fabric_get_job until terminal -> inspect failures via fabric_get_test_report (and fabric_read_artifact_slice for raw logs). After editing code locally, capture a new snapshot and submit a new job with a new operation_id to verify the fix.\n")
+	b.WriteString("Private services: fabric_discover_services is strictly read-only and lists only explicitly allowlisted owner-approved services; agents cannot deploy, modify, or stop services.")
 	return b.String()
 }
 
@@ -356,6 +357,12 @@ func (s *Server) registerTools() {
 		Description: "Submit a bounded checkpointable batch job or NVIDIA GPU gpu_demo job under delegated permissions, resource ceilings, and an optional durable agent session_id.",
 		InputSchema: schemaSubmitJob,
 	}, s.wrap("fabric_submit_job", s.handleSubmitJob))
+
+	s.mcp.AddTool(&mcp.Tool{
+		Name:        "fabric_discover_services",
+		Description: "Read-only discovery of explicitly allowlisted private services, their live health status, target Worker availability, reserved resources, and safe private loopback access hints. Never exposes tokens, host paths, or unpermitted services.",
+		InputSchema: schemaDiscoverServices,
+	}, s.wrap("fabric_discover_services", s.handleDiscoverServices))
 }
 
 // --- Tool 1: fabric_discover_profiles ---
@@ -2100,4 +2107,69 @@ func truncateUTF8(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut] + "...[truncated]"
+}
+
+// --- Tool 12: fabric_discover_services (read-only) ---
+
+func (s *Server) handleDiscoverServices(ctx context.Context, corrID string, raw json.RawMessage) (any, *ErrorDetail) {
+	var in DiscoverServicesInput
+	if err := decodeStrict(raw, &in); err != nil {
+		return nil, &ErrorDetail{
+			Code:     "INVALID_ARGUMENT",
+			Message:  "Invalid fabric_discover_services arguments: " + err.Error(),
+			Guidance: "repair_inputs",
+		}
+	}
+	if in.Alias != "" && !scheduler.ValidProjectAlias(in.Alias) {
+		return nil, &ErrorDetail{
+			Code:     "INVALID_ARGUMENT",
+			Message:  "Invalid service alias.",
+			Guidance: "repair_inputs",
+		}
+	}
+	if in.State != "" && !scheduler.ValidServiceState(in.State) {
+		return nil, &ErrorDetail{
+			Code:     "INVALID_ARGUMENT",
+			Message:  "Invalid service state filter.",
+			Guidance: "repair_inputs",
+		}
+	}
+	svcs, err := s.agent.ListServices(ctx, in.State)
+	if err != nil {
+		return nil, mapClientError(err)
+	}
+	items := make([]DiscoveredServiceItem, 0, len(svcs))
+	for _, svc := range svcs {
+		if in.Alias != "" && svc.Alias != in.Alias {
+			continue
+		}
+		item := DiscoveredServiceItem{
+			ServiceID:          svc.ServiceID,
+			Alias:              svc.Alias,
+			ProfileID:          svc.ProfileID,
+			ProfileVersion:     svc.ProfileVersion,
+			DesiredState:       svc.DesiredState,
+			State:              svc.State,
+			TargetDeviceID:     svc.TargetDeviceID,
+			TargetAvailability: svc.TargetAvailability,
+			AuthRequired:       svc.Endpoint.AuthRequired,
+			ReservedCPUCores:   svc.CPUCores,
+			ReservedMemoryMiB:  svc.MemoryMiB,
+			AccessHint:         svc.Endpoint.AccessHint,
+		}
+		if svc.Instance != nil {
+			item.RestartCount = svc.Instance.RestartCount
+			item.LastProbeStatus = svc.Instance.LastProbeStatus
+			if svc.Instance.LastHealthAt != nil {
+				item.LastHealthAt = svc.Instance.LastHealthAt.UTC().Format(time.RFC3339)
+			}
+		}
+		items = append(items, item)
+	}
+	out := DiscoverServicesOutput{
+		SchemaVersion: SchemaVersion,
+		CorrelationID: corrID,
+		Services:      items,
+	}
+	return out, nil
 }

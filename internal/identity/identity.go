@@ -41,6 +41,7 @@ const (
 // legacy static callers. Empty allowlists grant zero projects and zero profiles.
 type DelegationPolicy struct {
 	AllowedProjects     []string `json:"allowed_projects"`
+	AllowedServices     []string `json:"allowed_services,omitempty"`
 	PreapprovedProfiles []string `json:"preapproved_profiles,omitempty"`
 	RequestableProfiles []string `json:"requestable_profiles,omitempty"`
 	ProhibitedProfiles  []string `json:"prohibited_profiles,omitempty"`
@@ -98,6 +99,11 @@ func ParseCallers(data []byte) (Callers, error) {
 					return nil, errors.New("invalid delegated project alias")
 				}
 			}
+			for _, svc := range c.Delegation.AllowedServices {
+				if !scheduler.ValidProjectAlias(svc) {
+					return nil, errors.New("invalid delegated service alias")
+				}
+			}
 			if c.Delegation.MaxCPUCores > 64 || c.Delegation.MaxMemoryMiB > scheduler.MaxMemoryMiB || c.Delegation.MaxTimeoutSeconds > 300 {
 				return nil, errors.New("invalid delegated resource ceiling")
 			}
@@ -109,12 +115,13 @@ func ParseCallers(data []byte) (Callers, error) {
 			case "jobs:submit", "jobs:read", "jobs:control", "devices:read",
 				"workspaces:write", "workspaces:read", "artifacts:read", "profiles:run",
 				"approvals:request", "approvals:decide", "audit:read",
-				"sessions:write", "sessions:read", "sessions:admin", "monitoring:read":
+				"sessions:write", "sessions:read", "sessions:admin", "monitoring:read",
+				"services:manage", "services:read":
 			default:
 				return nil, errors.New("invalid caller scope")
 			}
-			if c.Type == CallerTypeDelegated && (scope == "approvals:decide" || scope == "audit:read" || scope == "sessions:admin" || scope == "monitoring:read") {
-				return nil, errors.New("delegated caller cannot hold owner decision, session admin, monitoring, or audit scopes")
+			if c.Type == CallerTypeDelegated && (scope == "approvals:decide" || scope == "audit:read" || scope == "sessions:admin" || scope == "monitoring:read" || scope == "services:manage") {
+				return nil, errors.New("delegated caller cannot hold owner decision, session admin, monitoring, service manage, or audit scopes")
 			}
 		}
 	}
@@ -232,6 +239,30 @@ func (c Caller) CanAdminSessions() bool {
 
 func (c Caller) CanReadMonitoring() bool {
 	return !c.IsDelegated() && (c.Has("monitoring:read") || c.Has("audit:read"))
+}
+
+func (c Caller) CanManageServices() bool {
+	return !c.IsDelegated() && c.Has("services:manage")
+}
+
+func (c Caller) CanReadServices() bool {
+	return c.Has("services:read")
+}
+
+// AllowsService gates read/discovery access to private services. Non-delegated
+// owners with services:read see all services in their owner namespace; delegated
+// agents see only explicitly allowlisted aliases in delegation.allowed_services.
+func (c Caller) AllowsService(alias string) bool {
+	if !c.CanReadServices() || !scheduler.ValidProjectAlias(alias) {
+		return false
+	}
+	if !c.IsDelegated() {
+		return true
+	}
+	if c.Delegation == nil {
+		return false
+	}
+	return containsString(c.Delegation.AllowedServices, alias)
 }
 
 func containsString(list []string, target string) bool {

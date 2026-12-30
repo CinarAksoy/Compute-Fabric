@@ -1449,6 +1449,9 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 			}
 			stats.ClearedSessionStates = cleared
 			stats.PurgedAgentSessions = purged
+			if err := cleanupServiceHealthEvents(ctx, tx, cutoff); err != nil {
+				return err
+			}
 		}
 
 		if reconcileDisk {

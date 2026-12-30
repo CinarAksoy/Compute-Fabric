@@ -401,7 +401,7 @@ func TestStep12SchemaUpgradeFrom1To7(t *testing.T) {
 
 	var ver int
 	must(t, conn.QueryRow(ctx, "SELECT max(version) FROM fabric_schema").Scan(&ver))
-	equal(t, ver, 7)
+	equal(t, ver, 8)
 
 	histJob, err := st.GetJob(ctx, "owner", "hist", 1)
 	must(t, err)
@@ -421,9 +421,9 @@ func TestStep12SchemaUpgradeFrom1To7(t *testing.T) {
 	}
 
 	// A database already at schema 7 from an earlier 007.sql draft (the Oracle
-	// trial) converges on the indexes when the Store reopens it.
+	// trial) converges on the indexes and upgrades to schema 8 when the Store reopens it.
 	st.Close()
-	_, err = conn.Exec(ctx, "DROP INDEX idx_agent_sessions_active_expiry; DROP INDEX idx_audit_events_owner_resource")
+	_, err = conn.Exec(ctx, "DROP TABLE service_controls, service_health_events, service_instances, services; DROP SEQUENCE service_instance_ids, service_ids; DELETE FROM fabric_schema WHERE version = 8; DROP INDEX idx_agent_sessions_active_expiry; DROP INDEX idx_audit_events_owner_resource")
 	must(t, err)
 	st2, err := store.Open(ctx, dsn)
 	must(t, err)

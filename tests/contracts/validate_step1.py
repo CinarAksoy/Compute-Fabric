@@ -106,12 +106,19 @@ def validate_shared_examples(document, pool, examples):
         "AttemptState": "ATTEMPT_STATE_",
         "DeclineReason": "DECLINE_REASON_",
         "PauseReason": "PAUSE_REASON_",
+        "ServicePolicyMode": "SERVICE_POLICY_MODE_",
+        "ServiceState": "SERVICE_STATE_",
+        "ServiceDesiredState": "SERVICE_DESIRED_STATE_",
     }
     for name, prefix in enum_prefixes.items():
         descriptor = pool.FindEnumTypeByName(f"fabric.worker.v1.{name}")
         values = {value.name.removeprefix(prefix) for value in descriptor.values if value.number}
         if values != set(schemas[name]["enum"]):
             raise ValueError(f"HTTP and protobuf {name} values differ")
+    rp_enum = pool.FindEnumTypeByName("fabric.worker.v1.ServiceRestartPolicy")
+    rp_values = {v.name.removeprefix("SERVICE_RESTART_POLICY_").lower().replace("_", "-") for v in rp_enum.values if v.number}
+    if rp_values != set(schemas["ServiceRestartPolicy"]["enum"]):
+        raise ValueError("HTTP and protobuf ServiceRestartPolicy values differ")
     outcome_enum = pool.FindEnumTypeByName("fabric.worker.v1.ResultOutcome")
     outcomes = {value.name.removeprefix("RESULT_OUTCOME_") for value in outcome_enum.values if value.number}
     if outcomes != set(schemas["Result"]["properties"]["outcome"]["enum"]):
@@ -303,6 +310,25 @@ def validate_shared_examples(document, pool, examples):
     ):
         raise ValueError("Worked HTTP and protobuf Step 12 session/monitoring examples disagree")
     print("Agent session, trace correlation, monitoring summary, and Worker timings examples agree")
+
+    s13_svc = paths["/v1/services/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    s13_sync = examples["SyncServicesResponse"][-1].services[0]
+    s13_rep = examples["ReportServiceStatusRequest"][-1]
+    s13_hb = next(r.capabilities.service for r in examples["HeartbeatRequest"] if r.capabilities.HasField("service"))
+    if not (
+        s13_svc["service_id"] == s13_sync.service_id == s13_rep.service_id
+        and s13_svc["alias"] == s13_sync.alias
+        and s13_svc["instance"]["instance_id"] == s13_sync.instance_id == s13_rep.instance_id
+        and s13_svc["instance"]["generation"] == s13_sync.generation == s13_rep.generation
+        and s13_svc["endpoint"]["port"] == s13_sync.host_port == s13_svc["instance"]["host_port"]
+        and s13_svc["profile_revision"] == s13_sync.profile_revision == s13_hb.profiles[0].revision
+        and s13_svc["state"] == "HEALTHY"
+        and s13_rep.state == pool.FindEnumTypeByName("fabric.worker.v1.ServiceState").values_by_name["SERVICE_STATE_HEALTHY"].number
+        and s13_hb.version == 1
+        and s13_svc["trace_id"] == s13_sync.trace_id
+    ):
+        raise ValueError("Worked HTTP and protobuf Step 13 private service examples disagree")
+    print("Private service capability, placement, health status, and loopback endpoint examples agree")
 
 
 def validate_enrollment_example(document):

@@ -32,6 +32,8 @@ const (
 	WorkerService_BeginArtifactUpload_FullMethodName   = "/fabric.worker.v1.WorkerService/BeginArtifactUpload"
 	WorkerService_WriteArtifactChunk_FullMethodName    = "/fabric.worker.v1.WorkerService/WriteArtifactChunk"
 	WorkerService_CommitArtifact_FullMethodName        = "/fabric.worker.v1.WorkerService/CommitArtifact"
+	WorkerService_SyncServices_FullMethodName          = "/fabric.worker.v1.WorkerService/SyncServices"
+	WorkerService_ReportServiceStatus_FullMethodName   = "/fabric.worker.v1.WorkerService/ReportServiceStatus"
 )
 
 // WorkerServiceClient is the client API for WorkerService service.
@@ -55,6 +57,8 @@ type WorkerServiceClient interface {
 	BeginArtifactUpload(ctx context.Context, in *BeginArtifactUploadRequest, opts ...grpc.CallOption) (*BeginArtifactUploadResponse, error)
 	WriteArtifactChunk(ctx context.Context, in *WriteArtifactChunkRequest, opts ...grpc.CallOption) (*WriteArtifactChunkResponse, error)
 	CommitArtifact(ctx context.Context, in *CommitArtifactRequest, opts ...grpc.CallOption) (*CommitArtifactResponse, error)
+	SyncServices(ctx context.Context, in *SyncServicesRequest, opts ...grpc.CallOption) (*SyncServicesResponse, error)
+	ReportServiceStatus(ctx context.Context, in *ReportServiceStatusRequest, opts ...grpc.CallOption) (*ReportServiceStatusResponse, error)
 }
 
 type workerServiceClient struct {
@@ -195,6 +199,26 @@ func (c *workerServiceClient) CommitArtifact(ctx context.Context, in *CommitArti
 	return out, nil
 }
 
+func (c *workerServiceClient) SyncServices(ctx context.Context, in *SyncServicesRequest, opts ...grpc.CallOption) (*SyncServicesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SyncServicesResponse)
+	err := c.cc.Invoke(ctx, WorkerService_SyncServices_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerServiceClient) ReportServiceStatus(ctx context.Context, in *ReportServiceStatusRequest, opts ...grpc.CallOption) (*ReportServiceStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReportServiceStatusResponse)
+	err := c.cc.Invoke(ctx, WorkerService_ReportServiceStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WorkerServiceServer is the server API for WorkerService service.
 // All implementations must embed UnimplementedWorkerServiceServer
 // for forward compatibility.
@@ -216,6 +240,8 @@ type WorkerServiceServer interface {
 	BeginArtifactUpload(context.Context, *BeginArtifactUploadRequest) (*BeginArtifactUploadResponse, error)
 	WriteArtifactChunk(context.Context, *WriteArtifactChunkRequest) (*WriteArtifactChunkResponse, error)
 	CommitArtifact(context.Context, *CommitArtifactRequest) (*CommitArtifactResponse, error)
+	SyncServices(context.Context, *SyncServicesRequest) (*SyncServicesResponse, error)
+	ReportServiceStatus(context.Context, *ReportServiceStatusRequest) (*ReportServiceStatusResponse, error)
 	mustEmbedUnimplementedWorkerServiceServer()
 }
 
@@ -264,6 +290,12 @@ func (UnimplementedWorkerServiceServer) WriteArtifactChunk(context.Context, *Wri
 }
 func (UnimplementedWorkerServiceServer) CommitArtifact(context.Context, *CommitArtifactRequest) (*CommitArtifactResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CommitArtifact not implemented")
+}
+func (UnimplementedWorkerServiceServer) SyncServices(context.Context, *SyncServicesRequest) (*SyncServicesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SyncServices not implemented")
+}
+func (UnimplementedWorkerServiceServer) ReportServiceStatus(context.Context, *ReportServiceStatusRequest) (*ReportServiceStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReportServiceStatus not implemented")
 }
 func (UnimplementedWorkerServiceServer) mustEmbedUnimplementedWorkerServiceServer() {}
 func (UnimplementedWorkerServiceServer) testEmbeddedByValue()                       {}
@@ -520,6 +552,42 @@ func _WorkerService_CommitArtifact_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _WorkerService_SyncServices_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SyncServicesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).SyncServices(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_SyncServices_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).SyncServices(ctx, req.(*SyncServicesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerService_ReportServiceStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReportServiceStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).ReportServiceStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_ReportServiceStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).ReportServiceStatus(ctx, req.(*ReportServiceStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // WorkerService_ServiceDesc is the grpc.ServiceDesc for WorkerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -578,6 +646,14 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CommitArtifact",
 			Handler:    _WorkerService_CommitArtifact_Handler,
+		},
+		{
+			MethodName: "SyncServices",
+			Handler:    _WorkerService_SyncServices_Handler,
+		},
+		{
+			MethodName: "ReportServiceStatus",
+			Handler:    _WorkerService_ReportServiceStatus_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

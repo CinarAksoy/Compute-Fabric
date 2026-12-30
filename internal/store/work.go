@@ -98,6 +98,11 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 		if err = proto.Unmarshal(d.Capabilities, &caps); err != nil {
 			return err
 		}
+		resCPU, resMem, err := activeServiceReservations(ctx, tx, w.ID)
+		if err != nil {
+			return err
+		}
+		effectiveCaps := scheduler.SubtractServiceCapacity(&caps, resCPU, resMem)
 		rows, err := tx.Query(ctx, "SELECT "+jobFields+" FROM jobs WHERE owner=$1 AND (state='QUEUED' OR (state='PAUSED' AND pause_reason='OWNER_ACTIVITY' AND unavailable_reason IS NULL)) ORDER BY id", d.Owner)
 		if err != nil {
 			return err
@@ -124,7 +129,7 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			if err != nil {
 				return err
 			}
-			gpu, imgDigest, eligible := scheduler.SelectAssignment(spec.Proto(), &caps, r.GetGpuVersion(), r.GetCheckpointVersion(), r.GetWorkspaceVersion(), r.GetContainerVersion(), now.Sub(*d.Heartbeat), "")
+			gpu, imgDigest, eligible := scheduler.SelectAssignment(spec.Proto(), effectiveCaps, r.GetGpuVersion(), r.GetCheckpointVersion(), r.GetWorkspaceVersion(), r.GetContainerVersion(), now.Sub(*d.Heartbeat), "")
 			if !eligible {
 				continue
 			}

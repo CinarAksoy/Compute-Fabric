@@ -867,3 +867,98 @@ timings {
   checkpoint_ms: 0
 }
 ```
+
+## 14. Step 13 additive private service registry, health checks, and lifecycle contract
+
+Step 13 ([ADR-010](../adr/0010-private-service-registry-and-health.md)) extends the HTTP API (`1.7.0`) and Worker protocol (`service_version = 1`, `SyncServices`, `ReportServiceStatus`, `Capabilities.service`) additively while preserving all Step 1–12 job, checkpoint, workspace, container, session, monitoring, and legacy Worker contracts:
+
+- **Owner service management (`POST /v1/services`, `POST /v1/services/{id}/stop`, `POST /v1/services/{id}/start`):** Requires non-delegated owner scope `services:manage` and idempotency key (`X-Fabric-Idempotency-Key` or `Idempotency-Key`). Places owner-approved digest-pinned profiles onto eligible `ALWAYS_ON` or `ON_DEMAND` Workers advertising `Capabilities.service` (`version = 1`). `idle-only` Workers reject always-on services locally and at the scheduler.
+- **Scoped read & discovery (`GET /v1/services`, `GET /v1/services/{id}`, `GET /v1/services/{id}/events`):** Requires `services:read`. Delegated agents see only aliases explicitly listed in `delegation.allowed_services` (`404 NOT_FOUND` otherwise) and can never mutate services (`403 FORBIDDEN`, `do_not_retry`).
+- **Capacity accounting & isolation:** Active service reservations (`reserved_cpu_cores`, `reserved_memory_mib`) are subtracted from Worker allocatable CPU/RAM before offering preemptible jobs (`sum`, `batch`, `inventory`, `go-test`, `gpu_demo`). Service containers bind strictly to `127.0.0.1:<port>`, run hardened (`--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--restart=no`, non-root), and carry `com.computefabric.kind=service` so job recovery and unrelated containers remain untouched.
+- **Stale reconciliation & emergency stop:** Missing Worker heartbeats past `Freshness` (15 s) mark live instances `LOST` without claiming confirmed container stop. `worker stop` or device revocation immediately terminates local managed service containers even while disconnected and queues confirmed `STOPPED` reports for reconnect.
+
+```textproto HeartbeatRequest
+capabilities {
+  os: OPERATING_SYSTEM_LINUX
+  architecture: ARCHITECTURE_ARM64
+  logical_cpu_cores: 4
+  memory_mib: 4096
+  supported_commands { command_id: "sum" workspace_id: "demo" }
+  service {
+    version: 1
+    runtime: "DOCKER_LINUX"
+    policy: SERVICE_POLICY_MODE_ALWAYS_ON
+    max_service_cpu: 2
+    max_service_memory_mib: 512
+    port_range_start: 19100
+    port_range_end: 19199
+    profiles {
+      profile_id: "service-demo"
+      version: 1
+      revision: "1111111111111111111111111111111111111111111111111111111111111111"
+      target_os: OPERATING_SYSTEM_LINUX
+      target_arch: ARCHITECTURE_ARM64
+      image_digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+      default_cpu_cores: 1
+      default_memory_mib: 64
+      max_cpu_cores: 2
+      max_memory_mib: 512
+      max_pids: 64
+      tmp_mib: 16
+      health_path: "/healthz"
+      health_interval_s: 2
+      health_timeout_s: 2
+      unhealthy_threshold: 2
+      startup_grace_s: 15
+      default_restart_policy: SERVICE_RESTART_POLICY_ON_FAILURE
+      max_restarts_in_window: 3
+      restart_window_s: 60
+      auth_required: false
+    }
+  }
+}
+availability: AVAILABILITY_READY
+```
+
+```textproto SyncServicesRequest
+service_version: 1
+```
+
+```textproto SyncServicesResponse
+server_time { seconds: 1798624800 }
+services {
+  service_id: "SV1"
+  alias: "demo-api"
+  instance_id: "SI1"
+  generation: 1
+  desired_state: SERVICE_DESIRED_STATE_RUNNING
+  profile_id: "service-demo"
+  profile_version: 1
+  profile_revision: "1111111111111111111111111111111111111111111111111111111111111111"
+  image_digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+  cpu_cores: 1
+  memory_mib: 64
+  host_port: 19100
+  health_path: "/healthz"
+  restart_policy: SERVICE_RESTART_POLICY_ALWAYS
+  trace_id: "tr_abcdef0123456789"
+}
+```
+
+```textproto ReportServiceStatusRequest
+service_id: "SV1"
+instance_id: "SI1"
+generation: 1
+state: SERVICE_STATE_HEALTHY
+restart_count: 0
+consecutive_failures: 0
+last_probe_status: 200
+last_probe_ms: 4
+diagnostic: "health probe passed"
+```
+
+```textproto ReportServiceStatusResponse
+accepted: true
+desired_state: SERVICE_DESIRED_STATE_RUNNING
+replayed: false
+```

@@ -25,13 +25,17 @@ import (
 )
 
 const (
-	labelManaged   = "com.computefabric.managed"
-	labelStateHash = "com.computefabric.worker_state_hash"
-	labelDeviceID  = "com.computefabric.device_id"
-	labelJobID     = "com.computefabric.job_id"
-	labelAttemptID = "com.computefabric.attempt_id"
-	labelProfileID = "com.computefabric.profile_id"
-	labelProfileRv = "com.computefabric.profile_revision"
+	labelManaged           = "com.computefabric.managed"
+	labelKind              = "com.computefabric.kind"
+	labelStateHash         = "com.computefabric.worker_state_hash"
+	labelDeviceID          = "com.computefabric.device_id"
+	labelJobID             = "com.computefabric.job_id"
+	labelAttemptID         = "com.computefabric.attempt_id"
+	labelProfileID         = "com.computefabric.profile_id"
+	labelProfileRv         = "com.computefabric.profile_revision"
+	labelServiceID         = "com.computefabric.service_id"
+	labelServiceInstanceID = "com.computefabric.service_instance_id"
+	labelServiceGeneration = "com.computefabric.service_generation"
 )
 
 var (
@@ -295,9 +299,13 @@ func (c *ContainerRunner) Recover(ctx context.Context) error {
 		if !exists {
 			continue
 		}
-		// Strict ownership check: NEVER touch any container without matching labels.
+		// Strict ownership check: NEVER touch any container without matching labels,
+		// and NEVER touch managed long-running service containers during job recovery.
 		if st.Config.Labels[labelManaged] != "true" || st.Config.Labels[labelStateHash] != hash {
 			slog.Warn("skipping container without matching worker ownership labels", "container", cid)
+			continue
+		}
+		if st.Config.Labels[labelKind] == "service" {
 			continue
 		}
 		if err := c.terminateAndRemove(ctx, cid); err != nil {

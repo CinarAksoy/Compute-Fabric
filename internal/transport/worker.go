@@ -86,3 +86,9 @@ func (w Worker) WriteArtifactChunk(ctx context.Context, r *pb.WriteArtifactChunk
 func (w Worker) CommitArtifact(ctx context.Context, r *pb.CommitArtifactRequest) (*pb.CommitArtifactResponse, error) {
 	return w.Store.CommitArtifact(ctx, worker(ctx), r)
 }
+func (w Worker) SyncServices(ctx context.Context, r *pb.SyncServicesRequest) (*pb.SyncServicesResponse, error) {
+	return w.Store.SyncServices(ctx, worker(ctx), r)
+}
+func (w Worker) ReportServiceStatus(ctx context.Context, r *pb.ReportServiceStatusRequest) (*pb.ReportServiceStatusResponse, error) {
+	return w.Store.ReportServiceStatus(ctx, worker(ctx), r)
+}

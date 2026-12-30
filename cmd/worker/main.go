@@ -174,6 +174,79 @@ func run(args []string) error {
 				Profiles:       []execution.ContainerProfile{prof},
 			}
 		}
+		var serviceSupervisor *runtimeworker.ServiceSupervisor
+		svcPolicy := strings.ToUpper(strings.TrimSpace(os.Getenv("FABRIC_SERVICE_POLICY")))
+		if svcPolicy == "" {
+			svcPolicy = execution.ServicePolicyDisabled
+		}
+		if svcPolicy != execution.ServicePolicyDisabled && svcPolicy != execution.ServicePolicyOnDemand && svcPolicy != execution.ServicePolicyAlwaysOn {
+			return errors.New("FABRIC_SERVICE_POLICY must be DISABLED, ON_DEMAND, or ALWAYS_ON")
+		}
+		if idle != nil && svcPolicy == execution.ServicePolicyAlwaysOn {
+			return errors.New("idle-only Worker (FABRIC_IDLE_ONLY=true) refuses FABRIC_SERVICE_POLICY=ALWAYS_ON")
+		}
+		if svcImg := strings.TrimSpace(os.Getenv("FABRIC_SERVICE_DEMO_IMAGE")); svcImg != "" && svcPolicy != execution.ServicePolicyDisabled {
+			sprof, serr := execution.DefaultServiceDemoProfile(svcImg, "", "")
+			if serr != nil {
+				return fmt.Errorf("invalid FABRIC_SERVICE_DEMO_IMAGE: %w", serr)
+			}
+			parseOptU32 := func(env string, def uint32) (uint32, error) {
+				raw := strings.TrimSpace(os.Getenv(env))
+				if raw == "" {
+					return def, nil
+				}
+				v, err := strconv.ParseUint(raw, 10, 32)
+				if err != nil || v == 0 {
+					return 0, fmt.Errorf("invalid %s", env)
+				}
+				return uint32(v), nil
+			}
+			maxCPU, err := parseOptU32("FABRIC_SERVICE_MAX_CPU", 2)
+			if err != nil {
+				return err
+			}
+			maxMem, err := parseOptU32("FABRIC_SERVICE_MAX_MEMORY_MIB", 512)
+			if err != nil {
+				return err
+			}
+			portStart, err := parseOptU32("FABRIC_SERVICE_PORT_START", 19100)
+			if err != nil {
+				return err
+			}
+			portEnd, err := parseOptU32("FABRIC_SERVICE_PORT_END", 19199)
+			if err != nil {
+				return err
+			}
+			if portStart < 1024 || portEnd < portStart || portEnd > 65535 {
+				return errors.New("FABRIC_SERVICE_PORT_START/END must be valid range in 1024..65535")
+			}
+			tokFile := strings.TrimSpace(os.Getenv("FABRIC_SERVICE_TOKEN_FILE"))
+			if tokFile != "" {
+				if !filepath.IsAbs(tokFile) {
+					return errors.New("FABRIC_SERVICE_TOKEN_FILE must be an absolute path")
+				}
+				sprof.AuthRequired = true
+			}
+			if err := sprof.Validate(); err != nil {
+				return fmt.Errorf("invalid service-demo profile: %w", err)
+			}
+			serviceSupervisor = &runtimeworker.ServiceSupervisor{
+				Runtime: &execution.DockerServiceRuntime{
+					State:        dir,
+					DockerBinary: strings.TrimSpace(os.Getenv("FABRIC_DOCKER_BIN")),
+					Profiles:     []execution.ServiceProfile{sprof},
+				},
+				Profiles:       []execution.ServiceProfile{sprof},
+				StateDir:       dir,
+				Policy:         svcPolicy,
+				IdleOnly:       idle != nil,
+				MaxCPU:         maxCPU,
+				MaxMemoryMiB:   maxMem,
+				PortRangeStart: portStart,
+				PortRangeEnd:   portEnd,
+				TokenFile:      tokFile,
+			}
+		}
 		identity, pair, err := client.LoadIdentity(dir, h.Roots)
 		if err != nil {
 			return err
@@ -197,7 +270,13 @@ func run(args []string) error {
 		if containerRunner != nil {
 			containerRunner.DeviceID = identity.Device
 		}
-		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable, BatchExecutable: batchExecutable, InventoryExecutable: inventoryExecutable, Container: containerRunner}
+		if serviceSupervisor != nil {
+			serviceSupervisor.Device = identity.Device
+			if dr, ok := serviceSupervisor.Runtime.(*execution.DockerServiceRuntime); ok {
+				dr.DeviceID = identity.Device
+			}
+		}
+		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable, BatchExecutable: batchExecutable, InventoryExecutable: inventoryExecutable, Container: containerRunner, Services: serviceSupervisor}
 		return w.Run(ctx)
 	default:
 		return errors.New("unknown Worker command")

@@ -154,6 +154,12 @@ func (h HTTP) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agent-sessions/{id}/usage", h.recordAgentSessionUsage)
 	mux.HandleFunc("GET /v1/monitoring/summary", h.monitoringSummary)
 	mux.HandleFunc("GET /v1/monitoring/jobs/{id}/timeline", h.jobTimeline)
+	mux.HandleFunc("POST /v1/services", h.deployService)
+	mux.HandleFunc("GET /v1/services", h.listServices)
+	mux.HandleFunc("GET /v1/services/{id}", h.getService)
+	mux.HandleFunc("POST /v1/services/{id}/stop", h.stopService)
+	mux.HandleFunc("POST /v1/services/{id}/start", h.startService)
+	mux.HandleFunc("GET /v1/services/{id}/events", h.listServiceEvents)
 	mux.HandleFunc("GET /v1/devices", h.devices)
 	mux.HandleFunc("POST /v1/enrollments", h.enroll)
 	mux.HandleFunc("POST /v1/workspace-uploads", h.beginUpload)
@@ -1975,4 +1981,177 @@ func (h HTTP) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 	}
 	_, _ = io.CopyBuffer(w, io.LimitReader(pf, length), make([]byte, 32*1024))
+}
+
+func (h HTTP) serviceIdempotencyKey(r *http.Request) (string, bool) {
+	vals := r.Header.Values("X-Fabric-Idempotency-Key")
+	if len(vals) == 0 {
+		vals = r.Header.Values("Idempotency-Key")
+	}
+	if len(vals) != 1 || !scheduler.ValidBoundedASCII(vals[0], 128) {
+		return "", false
+	}
+	return vals[0], true
+}
+
+func (h HTTP) deployService(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "services:manage")
+	if !ok {
+		return
+	}
+	if !c.CanManageServices() {
+		handleError(w, scheduler.Denied())
+		return
+	}
+	key, ok := h.serviceIdempotencyKey(r)
+	if !ok {
+		invalid(w)
+		return
+	}
+	r.Body = http.MaxBytesReader(baseWriter(w), r.Body, maxJobBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		if strings.Contains(err.Error(), "too large") {
+			failure(w, 413, "PAYLOAD_TOO_LARGE", "Request body too large.")
+			return
+		}
+		invalid(w)
+		return
+	}
+	var in store.DeployServiceInput
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		invalid(w)
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		invalid(w)
+		return
+	}
+	in.RequestID = requestID(w)
+	in.TraceID = traceID(w)
+	out, err := h.Store.DeployService(r.Context(), c, key, in)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	statusCode := 201
+	if out.Replayed != nil && *out.Replayed {
+		statusCode = 200
+	}
+	writeJSON(w, statusCode, out)
+}
+
+func (h HTTP) listServices(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "services:read")
+	if !ok {
+		return
+	}
+	stateFilter := r.URL.Query().Get("state")
+	out, err := h.Store.ListServices(r.Context(), c, stateFilter)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"services": out})
+}
+
+func (h HTTP) getService(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "services:read")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseServiceID(r.PathValue("id"))
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetService(r.Context(), c, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) stopService(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "services:manage")
+	if !ok {
+		return
+	}
+	if !c.CanManageServices() {
+		handleError(w, scheduler.Denied())
+		return
+	}
+	key, ok := h.serviceIdempotencyKey(r)
+	if !ok {
+		invalid(w)
+		return
+	}
+	id, err := scheduler.ParseServiceID(r.PathValue("id"))
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.StopService(r.Context(), c, id, key, requestID(w), traceID(w))
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) startService(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "services:manage")
+	if !ok {
+		return
+	}
+	if !c.CanManageServices() {
+		handleError(w, scheduler.Denied())
+		return
+	}
+	key, ok := h.serviceIdempotencyKey(r)
+	if !ok {
+		invalid(w)
+		return
+	}
+	id, err := scheduler.ParseServiceID(r.PathValue("id"))
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.StartService(r.Context(), c, id, key, requestID(w), traceID(w))
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) listServiceEvents(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "services:read")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseServiceID(r.PathValue("id"))
+	if err != nil {
+		invalid(w)
+		return
+	}
+	limit := store.DefaultServiceEventsLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > store.MaxServiceEventsLimit {
+			invalid(w)
+			return
+		}
+		limit = v
+	}
+	out, err := h.Store.ListServiceEvents(r.Context(), c, id, limit)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"service_id": r.PathValue("id"), "events": out})
 }
