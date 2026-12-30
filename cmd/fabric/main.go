@@ -126,7 +126,7 @@ func randomKey() (string, error) {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("fabric devices | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | audit [--limit N] [--action A] [--subject S] | job <id>")
+		fmt.Println("fabric devices | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id>")
 		return nil
 	}
 	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
@@ -180,6 +180,8 @@ func run(args []string) error {
 			UnavailableReason   string          `json:"unavailable_reason"`
 			ProjectAlias        string          `json:"project_alias"`
 			ApprovalID          string          `json:"approval_id"`
+			SessionID           string          `json:"session_id"`
+			TraceID             string          `json:"trace_id"`
 			CancelPending       bool            `json:"cancel_pending"`
 			CancellationOutcome string          `json:"cancellation_outcome"`
 			CurrentCheckpoint   *checkpointInfo `json:"current_checkpoint"`
@@ -193,6 +195,12 @@ func run(args []string) error {
 		}
 		if job.ApprovalID != "" {
 			fmt.Println("Approval ID:", job.ApprovalID)
+		}
+		if job.SessionID != "" {
+			fmt.Println("Session ID:", job.SessionID)
+		}
+		if job.TraceID != "" {
+			fmt.Println("Trace ID:", job.TraceID)
 		}
 		if job.CancelPending {
 			fmt.Println("Cancel pending: true")
@@ -368,6 +376,10 @@ func run(args []string) error {
 		return nil
 	case "approvals":
 		return runApprovals(ctx, client.NewAgentClient(h, token), args[1:])
+	case "sessions":
+		return runSessions(ctx, client.NewAgentClient(h, token), args[1:])
+	case "monitor":
+		return runMonitor(ctx, client.NewAgentClient(h, token), args[1:])
 	case "audit":
 		var action, subject string
 		limit := 50
@@ -398,6 +410,12 @@ func run(args []string) error {
 			fmt.Printf("%s [%s/%s] %s %s -> %s", ev.OccurredAt.Format(time.RFC3339), ev.ActorType, ev.Subject, ev.Action, ev.ResourceID, ev.Outcome)
 			if ev.ProjectAlias != "" {
 				fmt.Printf(" project=%s", ev.ProjectAlias)
+			}
+			if ev.SessionID != "" {
+				fmt.Printf(" session=%s", ev.SessionID)
+			}
+			if ev.TraceID != "" {
+				fmt.Printf(" trace=%s", ev.TraceID)
 			}
 			if ev.Detail != "" {
 				fmt.Printf(" (%s)", ev.Detail)
@@ -618,4 +636,199 @@ func runApprovals(ctx context.Context, ac *client.AgentClient, args []string) er
 	default:
 		return fmt.Errorf("%w: fabric approvals <list|inspect|approve|deny|revoke> ...", errUsage)
 	}
+}
+
+func runSessions(ctx context.Context, ac *client.AgentClient, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("%w: fabric sessions <list|inspect|close> ...", errUsage)
+	}
+	switch args[0] {
+	case "list":
+		// The owner CLI lists every session it may see by default; the Controller
+		// narrows "all" to the caller's own subject for non-inspector tokens.
+		subject, state := "all", ""
+		limit := 25
+		for i := 1; i < len(args); i += 2 {
+			if i+1 >= len(args) {
+				return fmt.Errorf("%w: fabric sessions list [--subject <sub|all>] [--state STATE] [--limit N]", errUsage)
+			}
+			switch args[i] {
+			case "--subject":
+				subject = args[i+1]
+			case "--state":
+				state = args[i+1]
+			case "--limit":
+				n, err := strconv.Atoi(args[i+1])
+				if err != nil || n < 1 || n > 100 {
+					return fmt.Errorf("%w: invalid --limit", errUsage)
+				}
+				limit = n
+			default:
+				return fmt.Errorf("%w: fabric sessions list [--subject <sub|all>] [--state STATE] [--limit N]", errUsage)
+			}
+		}
+		items, err := ac.ListAgentSessions(ctx, subject, state, limit)
+		if err != nil {
+			return err
+		}
+		for _, s := range items {
+			fmt.Printf("%s %s subject=%s v=%d", s.SessionID, s.State, s.Subject, s.Version)
+			if s.ProjectAlias != "" {
+				fmt.Printf(" project=%s", s.ProjectAlias)
+			}
+			if s.TraceID != "" {
+				fmt.Printf(" trace=%s", s.TraceID)
+			}
+			fmt.Printf(" updated=%s expires=%s\n", s.UpdatedAt.Format(time.RFC3339), s.ExpiresAt.Format(time.RFC3339))
+		}
+		return nil
+	case "inspect":
+		if len(args) != 2 {
+			return fmt.Errorf("%w: fabric sessions inspect <ASn>", errUsage)
+		}
+		if _, err := scheduler.ParseSessionID(args[1]); err != nil {
+			return err
+		}
+		s, err := ac.GetAgentSession(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Session %s: %s (v%d)\n", s.SessionID, s.State, s.Version)
+		fmt.Printf("  Owner / Subject:   %s / %s\n", s.Owner, s.Subject)
+		if s.ProjectAlias != "" {
+			fmt.Printf("  Project alias:     %s\n", s.ProjectAlias)
+		}
+		if s.TraceID != "" {
+			fmt.Printf("  Trace ID:          %s\n", s.TraceID)
+		}
+		fmt.Printf("  Created / Updated: %s / %s\n", s.CreatedAt.Format(time.RFC3339), s.UpdatedAt.Format(time.RFC3339))
+		fmt.Printf("  Expires:           %s\n", s.ExpiresAt.Format(time.RFC3339))
+		if s.ClosedAt != nil {
+			fmt.Printf("  Closed:            %s (%s)\n", s.ClosedAt.Format(time.RFC3339), s.CloseReason)
+		}
+		fmt.Printf("  State JSON:        %s\n", string(s.StateJSON))
+		fmt.Printf("  Usage (caller-reported=%t): records=%d in=%d out=%d est_cost=$%.4f\n",
+			s.UsageSummary.CallerReported, s.UsageSummary.RecordsCount, s.UsageSummary.InputTokens, s.UsageSummary.OutputTokens, s.UsageSummary.EstimatedCostUSD)
+		fmt.Printf("  Linked jobs (%d):\n", len(s.Jobs))
+		for _, j := range s.Jobs {
+			fmt.Printf("    %s %s cmd=%s attempts=%d", j.JobID, j.State, j.CommandID, j.ExecutionAttemptsUsed)
+			if j.PauseReason != "" {
+				fmt.Printf(" pause=%s", j.PauseReason)
+			}
+			if j.CurrentCheckpoint != nil {
+				fmt.Printf(" checkpoint=%s(%d/%d)", j.CurrentCheckpoint.CheckpointID, j.CurrentCheckpoint.ProcessedRecords, j.CurrentCheckpoint.TotalRecords)
+			}
+			if j.TraceID != "" {
+				fmt.Printf(" trace=%s", j.TraceID)
+			}
+			fmt.Println()
+		}
+		if len(s.Approvals) > 0 {
+			fmt.Printf("  Linked approvals:  %d\n", len(s.Approvals))
+		}
+		if len(s.Artifacts) > 0 {
+			fmt.Printf("  Linked artifacts:  %d\n", len(s.Artifacts))
+		}
+		return nil
+	case "close":
+		if len(args) < 2 {
+			return fmt.Errorf("%w: fabric sessions close <ASn> [--reason <text>]", errUsage)
+		}
+		if _, err := scheduler.ParseSessionID(args[1]); err != nil {
+			return err
+		}
+		var reason string
+		for i := 2; i < len(args); i += 2 {
+			if i+1 >= len(args) || args[i] != "--reason" {
+				return fmt.Errorf("%w: fabric sessions close <ASn> [--reason <text>]", errUsage)
+			}
+			reason = args[i+1]
+		}
+		s, err := ac.CloseAgentSession(ctx, args[1], reason)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s %s (v%d)\n", s.SessionID, s.State, s.Version)
+		return nil
+	default:
+		return fmt.Errorf("%w: fabric sessions <list|inspect|close> ...", errUsage)
+	}
+}
+
+func runMonitor(ctx context.Context, ac *client.AgentClient, args []string) error {
+	if len(args) > 0 && args[0] == "job" {
+		if len(args) != 2 {
+			return fmt.Errorf("%w: fabric monitor job <Jn>", errUsage)
+		}
+		if _, err := scheduler.ParseID(args[1], 'J'); err != nil {
+			return err
+		}
+		tl, err := ac.GetJobTimeline(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Job %s [%s] cmd=%s subject=%s\n", tl.JobID, tl.State, tl.CommandID, tl.Subject)
+		if tl.SessionID != "" {
+			fmt.Printf("  Session:       %s\n", tl.SessionID)
+		}
+		if tl.TraceID != "" {
+			fmt.Printf("  Trace ID:      %s\n", tl.TraceID)
+		}
+		fmt.Printf("  Telemetry:     worker=%s queue=%dms staging=%dms runtime=%dms checkpoint=%dms\n",
+			tl.Telemetry.WorkerID, tl.Telemetry.QueueMS, tl.Telemetry.StagingMS, tl.Telemetry.RuntimeMS, tl.Telemetry.CheckpointMS)
+		fmt.Printf("  Interruptions: owner_activity=%d manual=%d checkpoints=%d retries=%d records=%d/%d\n",
+			tl.Telemetry.OwnerActivityInterruptions, tl.Telemetry.ManualPauseInterruptions, tl.Telemetry.CheckpointsCommitted, tl.Telemetry.Retries, tl.Telemetry.ProcessedRecords, tl.Telemetry.TotalRecords)
+		fmt.Printf("  Attempts (%d):\n", len(tl.Attempts))
+		for _, a := range tl.Attempts {
+			fmt.Printf("    %s %s worker=%s staging=%dms runtime=%dms checkpoint=%dms\n",
+				a.AttemptID, a.State, a.WorkerID, a.StagingMS, a.RuntimeMS, a.CheckpointMS)
+		}
+		if len(tl.AuditEvents) > 0 {
+			fmt.Printf("  Audit events (%d):\n", len(tl.AuditEvents))
+			for _, ev := range tl.AuditEvents {
+				fmt.Printf("    %s [%s/%s] %s %s -> %s trace=%s\n",
+					ev.OccurredAt.Format(time.RFC3339), ev.ActorType, ev.Subject, ev.Action, ev.ResourceID, ev.Outcome, ev.TraceID)
+			}
+		}
+		return nil
+	}
+
+	window := "24h"
+	var subject string
+	for i := 0; i < len(args); i += 2 {
+		if i+1 >= len(args) {
+			return fmt.Errorf("%w: fabric monitor [--window 24h] [--subject <sub|all>]", errUsage)
+		}
+		switch args[i] {
+		case "--window":
+			window = args[i+1]
+		case "--subject":
+			subject = args[i+1]
+		default:
+			return fmt.Errorf("%w: fabric monitor [--window 24h] [--subject <sub|all>]", errUsage)
+		}
+	}
+	sum, err := ac.GetMonitoringSummary(ctx, window, subject)
+	if err != nil {
+		return err
+	}
+	scopeLabel := "all"
+	if sum.Subject != "" {
+		scopeLabel = sum.Subject
+	}
+	fmt.Printf("Compute Fabric Monitor (window=%s, subject=%s, at=%s)\n", sum.Window, scopeLabel, sum.GeneratedAt.Format(time.RFC3339))
+	fmt.Printf("  Devices:       total=%d active=%d fresh=%d ready=%d busy=%d\n",
+		sum.Devices.Total, sum.Devices.Active, sum.Devices.Fresh, sum.Devices.Ready, sum.Devices.Busy)
+	fmt.Printf("  Queue depth:   queued=%d leased=%d running=%d checkpointing=%d paused=%d\n",
+		sum.Queue.Queued, sum.Queue.Leased, sum.Queue.Running, sum.Queue.Checkpointing, sum.Queue.Paused)
+	fmt.Printf("  Jobs:          total=%d succeeded=%d failed=%d lost=%d cancelled=%d active=%d\n",
+		sum.Jobs.Total, sum.Jobs.Succeeded, sum.Jobs.Failed, sum.Jobs.Lost, sum.Jobs.Cancelled, sum.Jobs.Active)
+	fmt.Printf("  Interruptions: owner_activity=%d manual=%d checkpoints=%d records_preserved=%d\n",
+		sum.Interruptions.OwnerActivity, sum.Interruptions.ManualPause, sum.Interruptions.CheckpointsCommitted, sum.Interruptions.CheckpointRecordsPreserved)
+	fmt.Printf("  Latencies(ms): queue p50=%d p95=%d | staging p50=%d p95=%d | runtime p50=%d p95=%d | checkpoint p50=%d p95=%d\n",
+		sum.LatenciesMS.QueueP50, sum.LatenciesMS.QueueP95, sum.LatenciesMS.StagingP50, sum.LatenciesMS.StagingP95,
+		sum.LatenciesMS.RuntimeP50, sum.LatenciesMS.RuntimeP95, sum.LatenciesMS.CheckpointP50, sum.LatenciesMS.CheckpointP95)
+	fmt.Printf("  Usage (caller-reported=%t): records=%d in=%d out=%d est_cost=$%.4f\n",
+		sum.Usage.CallerReported, sum.Usage.RecordsCount, sum.Usage.InputTokens, sum.Usage.OutputTokens, sum.Usage.EstimatedCostUSD)
+	return nil
 }

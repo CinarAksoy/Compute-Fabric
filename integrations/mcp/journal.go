@@ -127,6 +127,28 @@ type CancelJournalEntry struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
+type JobSubmitJournalEntry struct {
+	OperationID    string `json:"operation_id"`
+	SubmissionKey  string `json:"submission_key"`
+	CommandID      string `json:"command_id"`
+	SessionID      string `json:"session_id,omitempty"`
+	Records        uint64 `json:"records,omitempty"`
+	Elements       uint64 `json:"elements,omitempty"`
+	Rounds         uint64 `json:"rounds,omitempty"`
+	MinVRAMMiB     uint32 `json:"min_vram_mib,omitempty"`
+	CPUCores       uint32 `json:"cpu_cores"`
+	MemoryMiB      uint32 `json:"memory_mib"`
+	TimeoutSeconds uint32 `json:"timeout_seconds"`
+	JobID          string `json:"job_id,omitempty"`
+}
+
+type ActiveSessionRecord struct {
+	SessionID    string `json:"session_id"`
+	ProjectAlias string `json:"project_alias,omitempty"`
+	TraceID      string `json:"trace_id,omitempty"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
 // ApprovalStateRecord remembers terminal approval states observed by the MCP
 // server so a denied, expired, or revoked approval is never silently resubmitted.
 type ApprovalStateRecord struct {
@@ -218,6 +240,45 @@ func (j *Journal) LoadCancel(opID string) (*CancelJournalEntry, bool, error) {
 
 func (j *Journal) SaveCancel(e *CancelJournalEntry) error {
 	return j.save("cancel", e.OperationID, e)
+}
+
+func (j *Journal) LoadJobSubmit(opID string) (*JobSubmitJournalEntry, bool, error) {
+	var e JobSubmitJournalEntry
+	ok, err := j.load("jobsubmit", opID, &e)
+	if !ok || err != nil {
+		return nil, ok, err
+	}
+	return &e, true, nil
+}
+
+func (j *Journal) SaveJobSubmit(e *JobSubmitJournalEntry) error {
+	return j.save("jobsubmit", e.OperationID, e)
+}
+
+func (j *Journal) SaveActiveSession(rec *ActiveSessionRecord) error {
+	if rec.UpdatedAt == "" {
+		rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	return j.save("active-session", "current", rec)
+}
+
+func (j *Journal) LoadActiveSession() (*ActiveSessionRecord, bool, error) {
+	var rec ActiveSessionRecord
+	ok, err := j.load("active-session", "current", &rec)
+	if !ok || err != nil {
+		return nil, ok, err
+	}
+	return &rec, true, nil
+}
+
+func (j *Journal) ClearActiveSession() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	err := os.Remove(j.keyPath("active-session", "current"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 
 func (j *Journal) SaveApprovalState(rec *ApprovalStateRecord) error {

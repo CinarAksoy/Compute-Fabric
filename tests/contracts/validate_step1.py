@@ -288,6 +288,22 @@ def validate_shared_examples(document, pool, examples):
         raise ValueError("Worked HTTP and protobuf Step 9 cancellation examples disagree")
     print("Delegated cancellation, approval, and audit examples agree")
 
+    s12_job = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["agentBatchSession"]["value"]
+    s12_sess = paths["/v1/agent-sessions/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    s12_timeline = paths["/v1/monitoring/jobs/{id}/timeline"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    s12_summary = paths["/v1/monitoring/summary"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    s12_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.attempt.job_id == "J7")
+    s12_report = next(r for r in examples["ReportResultRequest"] if r.attempt == s12_offer.attempt)
+    if not (
+        s12_job["job_id"] == s12_offer.attempt.job_id == s12_timeline["job_id"] == s12_sess["jobs"][0]["job_id"]
+        and s12_job["session_id"] == s12_sess["session_id"] == s12_timeline["session_id"]
+        and s12_job["trace_id"] == s12_sess["trace_id"] == s12_timeline["trace_id"] == s12_offer.trace_id
+        and s12_report.timings.runtime_ms == s12_timeline["telemetry"]["runtime_ms"] == s12_summary["latencies_ms"]["runtime_p50"]
+        and s12_summary["usage"]["caller_reported"] is True
+    ):
+        raise ValueError("Worked HTTP and protobuf Step 12 session/monitoring examples disagree")
+    print("Agent session, trace correlation, monitoring summary, and Worker timings examples agree")
+
 
 def validate_enrollment_example(document):
     enrollment = document["paths"]["/v1/enrollments"]["post"]

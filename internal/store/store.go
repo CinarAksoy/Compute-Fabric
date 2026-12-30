@@ -33,6 +33,9 @@ var containerMigration string
 //go:embed 006.sql
 var mcpMigration string
 
+//go:embed 007.sql
+var sessionsMonitoringMigration string
+
 const lockID int64 = 60824101
 
 const (
@@ -188,12 +191,30 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (6)"); err != nil {
 			return err
 		}
+		fallthrough
 	case 6:
+		if _, err = tx.Exec(ctx, sessionsMonitoringMigration); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "INSERT INTO fabric_schema VALUES (7)"); err != nil {
+			return err
+		}
+	case 7:
+		// Databases that applied an earlier draft of 007.sql (the Step 12 Oracle
+		// trial) converge on the indexes that 007.sql now creates.
+		if _, err = tx.Exec(ctx, schema7Indexes); err != nil {
+			return err
+		}
 	default:
 		return errors.New("unsupported schema version")
 	}
 	return tx.Commit(ctx)
 }
+
+const schema7Indexes = `
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_active_expiry ON agent_sessions (expires_at) WHERE state IN ('ACTIVE', 'IDLE');
+CREATE INDEX IF NOT EXISTS idx_audit_events_owner_resource ON audit_events(owner, resource_id, occurred_at DESC, id DESC);
+`
 
 // Every state operation holds the same transaction-scoped database lock.
 // No state is read or mutated before it is acquired. PostgreSQL supplies time

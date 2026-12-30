@@ -252,6 +252,13 @@ message WorkOffer {
   optional string selected_gpu_id = 4; // Immutable for an attempt; absent for CPU.
   CheckpointRef resume_checkpoint = 5; // Present when resuming from a committed checkpoint.
   optional string selected_image_digest = 6; // Immutable sha256 image digest recorded for container profile attempts.
+  optional string trace_id = 7; // Additive correlation trace ID (^tr_[0-9a-f]{16,32}$); absent for legacy jobs.
+}
+
+message AttemptTimings {
+  uint64 staging_ms = 1;
+  uint64 runtime_ms = 2;
+  uint64 checkpoint_ms = 3;
 }
 
 enum NoWorkReason {
@@ -367,6 +374,7 @@ message Result {
 message ReportResultRequest {
   AttemptRef attempt = 1;
   Result result = 2; // Process tree has exited or no process started.
+  AttemptTimings timings = 3; // Optional Worker-measured phase durations (additive Step 12).
 }
 
 message ReportResultResponse {
@@ -404,6 +412,7 @@ message CommitCheckpointRequest {
   optional bool confirmed_process_exited = 3; // Must be explicitly true.
   optional bool confirmed_files_verified = 4; // Must be explicitly true.
   CheckpointManifest manifest = 5;
+  AttemptTimings timings = 6; // Optional Worker-measured phase durations (additive Step 12).
 }
 
 message CommitCheckpointResponse {

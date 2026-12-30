@@ -108,12 +108,13 @@ func ParseCallers(data []byte) (Callers, error) {
 			switch scope {
 			case "jobs:submit", "jobs:read", "jobs:control", "devices:read",
 				"workspaces:write", "workspaces:read", "artifacts:read", "profiles:run",
-				"approvals:request", "approvals:decide", "audit:read":
+				"approvals:request", "approvals:decide", "audit:read",
+				"sessions:write", "sessions:read", "sessions:admin", "monitoring:read":
 			default:
 				return nil, errors.New("invalid caller scope")
 			}
-			if c.Type == CallerTypeDelegated && (scope == "approvals:decide" || scope == "audit:read") {
-				return nil, errors.New("delegated caller cannot hold owner decision or audit scopes")
+			if c.Type == CallerTypeDelegated && (scope == "approvals:decide" || scope == "audit:read" || scope == "sessions:admin" || scope == "monitoring:read") {
+				return nil, errors.New("delegated caller cannot hold owner decision, session admin, monitoring, or audit scopes")
 			}
 		}
 	}
@@ -215,6 +216,22 @@ func (c Caller) CanDecideApprovals() bool {
 
 func (c Caller) CanReadAudit() bool {
 	return !c.IsDelegated() && c.Has("audit:read")
+}
+
+// CanInspectAnySession allows read-only listing and inspection of every
+// subject's sessions under the caller's owner namespace.
+func (c Caller) CanInspectAnySession() bool {
+	return !c.IsDelegated() && (c.Has("sessions:admin") || c.Has("audit:read"))
+}
+
+// CanAdminSessions allows mutating (closing) another subject's session.
+// Read-only audit:read is deliberately insufficient.
+func (c Caller) CanAdminSessions() bool {
+	return !c.IsDelegated() && c.Has("sessions:admin")
+}
+
+func (c Caller) CanReadMonitoring() bool {
+	return !c.IsDelegated() && (c.Has("monitoring:read") || c.Has("audit:read"))
 }
 
 func containsString(list []string, target string) bool {

@@ -1257,12 +1257,16 @@ type CleanupStats struct {
 	SkippedPinnedBlobs  int
 	RemovedOrphanStages int
 	RemovedOrphanBlobs  int
+	// Agent session retention (same window as audit events).
+	ClearedSessionStates int
+	PurgedAgentSessions  int
 }
 
 // CleanupStorage expires abandoned uploads, removes expired unreferenced
 // snapshots and artifacts while protecting snapshots referenced by active or
-// paused jobs and blobs pinned by active readers, and removes unreferenced
-// blob files after committing the PostgreSQL transaction.
+// paused jobs and blobs pinned by active readers, purges audit events and old
+// closed agent session state past the audit retention window, and removes
+// unreferenced blob files after committing the PostgreSQL transaction.
 func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats CleanupStats, err error) {
 	if s.storage.Volume == nil {
 		return stats, nil
@@ -1359,13 +1363,17 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 			stats.DeletedArtifacts++
 		}
 
-		// 4. Delete expired snapshots that are NOT referenced by any active or paused job.
+		// 4. Delete expired snapshots that are NOT referenced by any active/paused job or approval record.
 		rows, err = tx.Query(ctx, `SELECT s.id FROM snapshots s
 			WHERE s.expires_at <= $1
 			  AND NOT EXISTS (
 			      SELECT 1 FROM jobs j
 			      WHERE j.snapshot_id = s.id
 			        AND j.state IN ('QUEUED','LEASED','RUNNING','CHECKPOINTING','PAUSED')
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM approvals ap
+			      WHERE ap.snapshot_id = s.id
 			  )`, now)
 		if err != nil {
 			return err
@@ -1384,7 +1392,7 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 			if _, err := tx.Exec(ctx, "UPDATE upload_sessions SET snapshot_id=NULL WHERE snapshot_id=$1", sid); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, "UPDATE jobs SET snapshot_id=NULL WHERE snapshot_id=$1 AND state IN ('SUCCEEDED','FAILED','LOST')", sid); err != nil {
+			if _, err := tx.Exec(ctx, "UPDATE jobs SET snapshot_id=NULL WHERE snapshot_id=$1 AND state IN ('SUCCEEDED','FAILED','LOST','CANCELLED')", sid); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, "DELETE FROM snapshots WHERE id=$1", sid); err != nil {
@@ -1432,7 +1440,15 @@ func (s *Store) CleanupStorage(ctx context.Context, reconcileDisk bool) (stats C
 
 		if s.storage.AuditRetention > 0 {
 			cutoff := now.Add(-s.storage.AuditRetention)
-			_, _ = tx.Exec(ctx, "DELETE FROM audit_events WHERE occurred_at < $1", cutoff)
+			if _, err := tx.Exec(ctx, "DELETE FROM audit_events WHERE occurred_at < $1", cutoff); err != nil {
+				return err
+			}
+			cleared, purged, err := cleanupAgentSessions(ctx, tx, cutoff)
+			if err != nil {
+				return err
+			}
+			stats.ClearedSessionStates = cleared
+			stats.PurgedAgentSessions = purged
 		}
 
 		if reconcileDisk {

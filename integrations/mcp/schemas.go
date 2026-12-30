@@ -139,6 +139,7 @@ type DiscoverProfilesInput struct {
 	CPUCores                 uint32 `json:"cpu_cores,omitempty"`
 	MemoryMiB                uint32 `json:"memory_mib,omitempty"`
 	TimeoutSeconds           uint32 `json:"timeout_seconds,omitempty"`
+	MinVRAMMiB               uint32 `json:"min_vram_mib,omitempty"`
 }
 
 // ProjectPolicySummary exposes safe owner-managed aliases and preferences without
@@ -188,31 +189,36 @@ type RouteRecommendation struct {
 }
 
 type DiscoveredProfileTarget struct {
-	DeviceID           string `json:"device_id"`
-	DisplayName        string `json:"display_name"`
-	Status             string `json:"status"`
-	RegistrationStatus string `json:"registration_status"`
-	Availability       string `json:"availability"`
-	Fresh              bool   `json:"fresh"`
-	SlotReserved       bool   `json:"slot_reserved"`
-	HostOS             string `json:"host_os,omitempty"`
-	HostArch           string `json:"host_arch,omitempty"`
-	ContainerRuntime   string `json:"container_runtime,omitempty"`
-	ProfileID          string `json:"profile_id,omitempty"`
-	ProfileVersion     uint32 `json:"profile_version,omitempty"`
-	ProfileRevision    string `json:"profile_revision,omitempty"`
-	TargetOS           string `json:"target_os,omitempty"`
-	TargetArch         string `json:"target_arch,omitempty"`
-	ImageDigest        string `json:"image_digest,omitempty"`
-	EffectiveMaxCPU    uint32 `json:"effective_max_cpu_cores,omitempty"`
-	EffectiveMaxMemMiB uint32 `json:"effective_max_memory_mib,omitempty"`
-	EffectiveMaxSec    uint32 `json:"effective_max_timeout_seconds,omitempty"`
-	Reason             string `json:"reason,omitempty"`
+	DeviceID            string `json:"device_id"`
+	DisplayName         string `json:"display_name"`
+	Status              string `json:"status"`
+	RegistrationStatus  string `json:"registration_status"`
+	Availability        string `json:"availability"`
+	Fresh               bool   `json:"fresh"`
+	SlotReserved        bool   `json:"slot_reserved"`
+	HostOS              string `json:"host_os,omitempty"`
+	HostArch            string `json:"host_arch,omitempty"`
+	ContainerRuntime    string `json:"container_runtime,omitempty"`
+	ProfileID           string `json:"profile_id,omitempty"`
+	ProfileVersion      uint32 `json:"profile_version,omitempty"`
+	ProfileRevision     string `json:"profile_revision,omitempty"`
+	TargetOS            string `json:"target_os,omitempty"`
+	TargetArch          string `json:"target_arch,omitempty"`
+	ImageDigest         string `json:"image_digest,omitempty"`
+	EffectiveMaxCPU     uint32 `json:"effective_max_cpu_cores,omitempty"`
+	EffectiveMaxMemMiB  uint32 `json:"effective_max_memory_mib,omitempty"`
+	EffectiveMaxSec     uint32 `json:"effective_max_timeout_seconds,omitempty"`
+	CheckpointSupported bool   `json:"checkpoint_supported,omitempty"`
+	GPURuntime          string `json:"gpu_runtime,omitempty"`
+	GPUAvailableVRAMMiB uint32 `json:"gpu_available_vram_mib,omitempty"`
+	GPUCount            int    `json:"gpu_count,omitempty"`
+	Reason              string `json:"reason,omitempty"`
 }
 
 type DiscoverProfilesOutput struct {
 	SchemaVersion     int                       `json:"schema_version"`
 	CorrelationID     string                    `json:"correlation_id"`
+	TraceID           string                    `json:"trace_id,omitempty"`
 	PermittedProjects []string                  `json:"permitted_projects"`
 	Projects          []ProjectPolicySummary    `json:"projects,omitempty"`
 	EligibleCount     int                       `json:"eligible_count"`
@@ -264,14 +270,17 @@ type SubmitTestsInput struct {
 	MemoryMiB       uint32 `json:"memory_mib,omitempty"`
 	TimeoutSeconds  uint32 `json:"timeout_seconds,omitempty"`
 	ApprovalID      string `json:"approval_id,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
 }
 
 type SubmitTestsOutput struct {
 	SchemaVersion        int    `json:"schema_version"`
 	CorrelationID        string `json:"correlation_id"`
+	TraceID              string `json:"trace_id,omitempty"`
 	OperationID          string `json:"operation_id"`
 	SubmissionKey        string `json:"submission_key"`
 	ProjectAlias         string `json:"project_alias"`
+	SessionID            string `json:"session_id,omitempty"`
 	JobID                string `json:"job_id"`
 	Replayed             bool   `json:"replayed"`
 	ApprovalID           string `json:"approval_id,omitempty"`
@@ -308,12 +317,20 @@ type GetJobAttemptSummary struct {
 type GetJobOutput struct {
 	SchemaVersion         int                      `json:"schema_version"`
 	CorrelationID         string                   `json:"correlation_id"`
+	TraceID               string                   `json:"trace_id,omitempty"`
 	JobID                 string                   `json:"job_id"`
 	State                 string                   `json:"state"`
 	Terminal              bool                     `json:"terminal"`
 	ProjectAlias          string                   `json:"project_alias,omitempty"`
 	ApprovalID            string                   `json:"approval_id,omitempty"`
+	SessionID             string                   `json:"session_id,omitempty"`
 	ExecutionAttemptsUsed int                      `json:"execution_attempts_used"`
+	PauseReason           string                   `json:"pause_reason,omitempty"`
+	PausePending          bool                     `json:"pause_pending,omitempty"`
+	ResumeEligible        *bool                    `json:"resume_eligible,omitempty"`
+	UnavailableReason     string                   `json:"unavailable_reason,omitempty"`
+	CommittedCheckpoint   *client.CheckpointInfo   `json:"committed_checkpoint,omitempty"`
+	NextStep              string                   `json:"next_step,omitempty"`
 	CancelPending         bool                     `json:"cancel_pending,omitempty"`
 	CancellationOutcome   string                   `json:"cancellation_outcome,omitempty"`
 	FailureDetail         string                   `json:"failure_detail,omitempty"`
@@ -475,6 +492,64 @@ type GetApprovalOutput struct {
 	ConsumedJobID  string                `json:"consumed_job_id,omitempty"`
 }
 
+// --- 10. fabric_session (Step 12) ---
+
+type SessionInput struct {
+	Action           string         `json:"action"`
+	SessionID        string         `json:"session_id,omitempty"`
+	OperationID      string         `json:"operation_id,omitempty"`
+	ProjectAlias     string         `json:"project_alias,omitempty"`
+	ExpectedVersion  int            `json:"expected_version,omitempty"`
+	State            string         `json:"state,omitempty"`
+	StateJSON        map[string]any `json:"state_json,omitempty"`
+	ExpiresInSeconds uint32         `json:"expires_in_seconds,omitempty"`
+	Reason           string         `json:"reason,omitempty"`
+	JobID            string         `json:"job_id,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	InputTokens      int64          `json:"input_tokens,omitempty"`
+	OutputTokens     int64          `json:"output_tokens,omitempty"`
+	EstimatedCostUSD float64        `json:"estimated_cost_usd,omitempty"`
+}
+
+type SessionOutput struct {
+	SchemaVersion int                        `json:"schema_version"`
+	CorrelationID string                     `json:"correlation_id"`
+	TraceID       string                     `json:"trace_id,omitempty"`
+	Action        string                     `json:"action"`
+	Recovered     bool                       `json:"recovered,omitempty"`
+	Session       *client.AgentSession       `json:"session,omitempty"`
+	Detail        *client.AgentSessionDetail `json:"detail,omitempty"`
+	Usage         *client.UsageRecord        `json:"usage,omitempty"`
+}
+
+// --- 11. fabric_submit_job (Step 12 multi-workload dispatch) ---
+
+type SubmitJobInput struct {
+	CommandID      string `json:"command_id"`
+	OperationID    string `json:"operation_id"`
+	SessionID      string `json:"session_id,omitempty"`
+	Records        uint64 `json:"records,omitempty"`
+	Elements       uint64 `json:"elements,omitempty"`
+	Rounds         uint64 `json:"rounds,omitempty"`
+	MinVRAMMiB     uint32 `json:"min_vram_mib,omitempty"`
+	CPUCores       uint32 `json:"cpu_cores,omitempty"`
+	MemoryMiB      uint32 `json:"memory_mib,omitempty"`
+	TimeoutSeconds uint32 `json:"timeout_seconds,omitempty"`
+}
+
+type SubmitJobOutput struct {
+	SchemaVersion        int    `json:"schema_version"`
+	CorrelationID        string `json:"correlation_id"`
+	TraceID              string `json:"trace_id,omitempty"`
+	OperationID          string `json:"operation_id"`
+	SubmissionKey        string `json:"submission_key"`
+	CommandID            string `json:"command_id"`
+	SessionID            string `json:"session_id,omitempty"`
+	JobID                string `json:"job_id"`
+	Replayed             bool   `json:"replayed"`
+	SuggestedPollDelayMS int    `json:"suggested_poll_delay_ms"`
+}
+
 // --- JSON Schemas for tools/list ---
 
 var (
@@ -487,7 +562,7 @@ var (
 			"target_arch": {"type": "string", "enum": ["AMD64", "ARM64"]},
 			"include_inactive": {"type": "boolean"},
 			"project_alias": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
-			"workload_kind": {"type": "string", "enum": ["go-test", "docs", "shell", "gpu", "other"]},
+			"workload_kind": {"type": "string", "enum": ["go-test", "batch", "gpu_demo", "docs", "shell", "gpu", "other"]},
 			"required_os": {"type": "string", "enum": ["LINUX", "WINDOWS", "ANY"]},
 			"required_arch": {"type": "string", "enum": ["AMD64", "ARM64", "ANY"]},
 			"local_os": {"type": "string", "enum": ["LINUX", "WINDOWS", "DARWIN", "UNKNOWN"]},
@@ -499,7 +574,8 @@ var (
 			"requires_external_services": {"type": "boolean"},
 			"cpu_cores": {"type": "integer", "minimum": 1, "maximum": 64},
 			"memory_mib": {"type": "integer", "minimum": 256, "maximum": 1048576},
-			"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}
+			"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
+			"min_vram_mib": {"type": "integer", "minimum": 256, "maximum": 1048576}
 		}
 	}`)
 	schemaPrepareSnapshot = json.RawMessage(`{
@@ -533,7 +609,8 @@ var (
 			"cpu_cores": {"type": "integer", "minimum": 1, "maximum": 64},
 			"memory_mib": {"type": "integer", "minimum": 256, "maximum": 1048576},
 			"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
-			"approval_id": {"type": "string", "pattern": "^P[1-9][0-9]{0,17}$"}
+			"approval_id": {"type": "string", "pattern": "^P[1-9][0-9]{0,17}$"},
+			"session_id": {"type": "string", "pattern": "^AS[1-9][0-9]{0,17}$"}
 		}
 	}`)
 	schemaGetJob = json.RawMessage(`{
@@ -607,6 +684,44 @@ var (
 		"required": ["approval_id"],
 		"properties": {
 			"approval_id": {"type": "string", "pattern": "^P[1-9][0-9]{0,17}$"}
+		}
+	}`)
+	schemaSession = json.RawMessage(`{
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["action"],
+		"properties": {
+			"action": {"type": "string", "enum": ["create", "get", "update", "close", "recover", "record_usage"]},
+			"session_id": {"type": "string", "pattern": "^AS[1-9][0-9]{0,17}$"},
+			"operation_id": {"type": "string", "pattern": "^[A-Za-z0-9._~-]{1,96}$"},
+			"project_alias": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+			"expected_version": {"type": "integer", "minimum": 1},
+			"state": {"type": "string", "enum": ["ACTIVE", "IDLE"]},
+			"state_json": {"type": "object"},
+			"expires_in_seconds": {"type": "integer", "minimum": 60, "maximum": 604800},
+			"reason": {"type": "string", "minLength": 1, "maxLength": 256},
+			"job_id": {"type": "string", "pattern": "^J[1-9][0-9]{0,17}$"},
+			"model": {"type": "string", "minLength": 1, "maxLength": 64},
+			"input_tokens": {"type": "integer", "minimum": 0, "maximum": 100000000},
+			"output_tokens": {"type": "integer", "minimum": 0, "maximum": 100000000},
+			"estimated_cost_usd": {"type": "number", "minimum": 0, "maximum": 10000}
+		}
+	}`)
+	schemaSubmitJob = json.RawMessage(`{
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["command_id", "operation_id"],
+		"properties": {
+			"command_id": {"type": "string", "enum": ["batch", "gpu_demo"]},
+			"operation_id": {"type": "string", "pattern": "^[A-Za-z0-9._~-]{1,96}$"},
+			"session_id": {"type": "string", "pattern": "^AS[1-9][0-9]{0,17}$"},
+			"records": {"type": "integer", "minimum": 1, "maximum": 1000000},
+			"elements": {"type": "integer", "minimum": 1, "maximum": 1000000},
+			"rounds": {"type": "integer", "minimum": 1, "maximum": 1000},
+			"min_vram_mib": {"type": "integer", "minimum": 256, "maximum": 1048576},
+			"cpu_cores": {"type": "integer", "minimum": 1, "maximum": 64},
+			"memory_mib": {"type": "integer", "minimum": 64, "maximum": 1048576},
+			"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}
 		}
 	}`)
 )

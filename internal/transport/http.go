@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"mime"
 	"net/http"
@@ -33,15 +34,90 @@ type HTTP struct {
 	Callers      identity.Callers
 	CallerSource identity.CallerSource
 	Authority    *identity.Authority
+	// Logger receives one structured line per request. Nil disables logging.
+	Logger *slog.Logger
 }
 
 const (
 	maxJobBodyBytes      = 16384
+	maxSessionBodyBytes  = 32768
 	maxManifestBodyBytes = 512 << 10
 	maxBlobChunkBytes    = 1 << 20
 )
 
 type requestIDKey struct{}
+type traceIDKey struct{}
+type requestLogKey struct{}
+
+// requestLogInfo collects the authenticated identity for the request log line.
+type requestLogInfo struct {
+	owner, subject string
+}
+
+// statusRecorder captures the response status for request logging.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// baseWriter returns the server's own ResponseWriter so http.MaxBytesReader
+// can still mark oversized requests for connection close.
+func baseWriter(w http.ResponseWriter) http.ResponseWriter {
+	if rec, ok := w.(*statusRecorder); ok {
+		return rec.ResponseWriter
+	}
+	return w
+}
+
+// logRequest emits route templates and identifiers only: never raw paths,
+// query strings, headers, tokens, or bodies.
+func (h HTTP) logRequest(mux *http.ServeMux, rec *statusRecorder, r *http.Request, info *requestLogInfo, start time.Time) {
+	route := r.Pattern
+	if route == "" {
+		_, route = mux.Handler(r)
+	}
+	if route == "" {
+		route = "unmatched"
+	}
+	status := rec.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	level := slog.LevelInfo
+	if status >= 500 {
+		level = slog.LevelWarn
+	}
+	attrs := []slog.Attr{
+		slog.String("method", r.Method),
+		slog.String("route", route),
+		slog.Int("status", status),
+		slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+		slog.String("request_id", rec.Header().Get("X-Request-Id")),
+	}
+	if tid := rec.Header().Get("X-Fabric-Trace-Id"); tid != "" {
+		attrs = append(attrs, slog.String("trace_id", tid))
+	}
+	if info.owner != "" {
+		attrs = append(attrs, slog.String("owner", info.owner), slog.String("subject", info.subject))
+	}
+	h.Logger.LogAttrs(context.Background(), level, "http request", attrs...)
+}
 
 func newRequestID() string {
 	var b [8]byte
@@ -51,6 +127,10 @@ func newRequestID() string {
 
 func requestID(w http.ResponseWriter) string {
 	return w.Header().Get("X-Request-Id")
+}
+
+func traceID(w http.ResponseWriter) string {
+	return w.Header().Get("X-Fabric-Trace-Id")
 }
 
 func (h HTTP) Handler() http.Handler {
@@ -66,6 +146,14 @@ func (h HTTP) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/approvals/{id}/decision", h.decideApproval)
 	mux.HandleFunc("POST /v1/approvals/{id}/revoke", h.revokeApproval)
 	mux.HandleFunc("GET /v1/audit-events", h.listAuditEvents)
+	mux.HandleFunc("POST /v1/agent-sessions", h.createAgentSession)
+	mux.HandleFunc("GET /v1/agent-sessions", h.listAgentSessions)
+	mux.HandleFunc("GET /v1/agent-sessions/{id}", h.getAgentSession)
+	mux.HandleFunc("PATCH /v1/agent-sessions/{id}", h.updateAgentSession)
+	mux.HandleFunc("POST /v1/agent-sessions/{id}/close", h.closeAgentSession)
+	mux.HandleFunc("POST /v1/agent-sessions/{id}/usage", h.recordAgentSessionUsage)
+	mux.HandleFunc("GET /v1/monitoring/summary", h.monitoringSummary)
+	mux.HandleFunc("GET /v1/monitoring/jobs/{id}/timeline", h.jobTimeline)
 	mux.HandleFunc("GET /v1/devices", h.devices)
 	mux.HandleFunc("POST /v1/enrollments", h.enroll)
 	mux.HandleFunc("POST /v1/workspace-uploads", h.beginUpload)
@@ -78,15 +166,42 @@ func (h HTTP) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/jobs/{id}/artifacts/{artifact_id}", h.getArtifact)
 	mux.HandleFunc("GET /v1/jobs/{id}/artifacts/{artifact_id}/content", h.downloadArtifact)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info := &requestLogInfo{}
+		routed := r
+		if h.Logger != nil {
+			start := time.Now()
+			rec := &statusRecorder{ResponseWriter: w}
+			w = rec
+			defer func() { h.logRequest(mux, rec, routed, info, start) }()
+		}
 		rid := newRequestID()
 		w.Header().Set("X-Request-Id", rid)
+		tid := ""
+		if rawTraces := r.Header.Values("X-Fabric-Trace-Id"); len(rawTraces) > 1 {
+			invalid(w)
+			return
+		} else if len(rawTraces) == 1 && rawTraces[0] != "" {
+			if !scheduler.ValidTraceID(rawTraces[0]) {
+				invalid(w)
+				return
+			}
+			tid = rawTraces[0]
+		} else {
+			tid = scheduler.NewTraceID()
+		}
+		w.Header().Set("X-Fabric-Trace-Id", tid)
 		timeout := 5 * time.Second
 		if strings.Contains(r.URL.Path, "/blobs/") || strings.HasSuffix(r.URL.Path, "/content") {
 			timeout = 30 * time.Second
 		}
-		ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), requestIDKey{}, rid), timeout)
+		ctx := context.WithValue(r.Context(), requestIDKey{}, rid)
+		ctx = context.WithValue(ctx, traceIDKey{}, tid)
+		ctx = context.WithValue(ctx, requestLogKey{}, info)
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		mux.ServeHTTP(w, r.WithContext(ctx))
+		// ServeMux records the matched route template on this request.
+		routed = r.WithContext(ctx)
+		mux.ServeHTTP(w, routed)
 	})
 }
 func writeJSON(w http.ResponseWriter, code int, body any) {
@@ -133,6 +248,12 @@ func handleError(w http.ResponseWriter, err error) {
 		return
 	}
 	switch {
+	case errors.Is(err, store.ErrSessionLimit):
+		failureWithGuidance(w, 409, "STATE_CONFLICT", "Active agent session limit reached; close an existing session first.", "do_not_retry")
+		return
+	case errors.Is(err, store.ErrSessionInactive):
+		failureWithGuidance(w, 409, "STATE_CONFLICT", "Agent session is closed or expired; create or recover a session, or submit without one.", "do_not_retry")
+		return
 	case errors.Is(err, store.ErrExpired):
 		failureWithGuidance(w, 410, "EXPIRED", "Resource has expired.", "repair_inputs")
 		return
@@ -182,10 +303,17 @@ func (h HTTP) authenticate(r *http.Request) (identity.Caller, bool) {
 	if token == "" {
 		return identity.Caller{}, false
 	}
+	var c identity.Caller
+	var ok bool
 	if h.CallerSource != nil {
-		return h.CallerSource.Authenticate(token)
+		c, ok = h.CallerSource.Authenticate(token)
+	} else {
+		c, ok = h.Callers.Authenticate(token)
 	}
-	return h.Callers.Authenticate(token)
+	if info, _ := r.Context().Value(requestLogKey{}).(*requestLogInfo); ok && info != nil {
+		info.owner, info.subject = c.Owner, c.Subject
+	}
+	return c, ok
 }
 func (h HTTP) caller(w http.ResponseWriter, r *http.Request, scope string) (identity.Caller, bool) {
 	c, ok := h.authenticate(r)
@@ -198,7 +326,7 @@ func (h HTTP) caller(w http.ResponseWriter, r *http.Request, scope string) (iden
 			h.Store.RecordAudit(r.Context(), store.AuditInput{
 				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
 				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
-				Detail: "missing scope " + scope, RequestID: requestID(w),
+				Detail: "missing scope " + scope, RequestID: requestID(w), TraceID: traceID(w),
 			})
 		}
 		handleError(w, scheduler.Denied())
@@ -268,7 +396,7 @@ func bodyLimit(w http.ResponseWriter, r *http.Request, limit int64) (map[string]
 		failure(w, 415, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json encoded as UTF-8.")
 		return nil, false
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	raw, err := io.ReadAll(http.MaxBytesReader(baseWriter(w), r.Body, limit))
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		failure(w, 413, "PAYLOAD_TOO_LARGE", "Request body too large.")
@@ -558,6 +686,18 @@ func (h HTTP) submit(w http.ResponseWriter, r *http.Request) {
 		}
 		approvalID = &aid
 	}
+	var sessionID *int64
+	if rawSess := r.Header.Values("X-Fabric-Session-Id"); len(rawSess) > 1 {
+		invalid(w)
+		return
+	} else if len(rawSess) == 1 && rawSess[0] != "" {
+		sid, err := scheduler.ParseSessionID(rawSess[0])
+		if err != nil {
+			invalid(w)
+			return
+		}
+		sessionID = &sid
+	}
 	canonical, err := json.Marshal(spec)
 	if err != nil {
 		handleError(w, err)
@@ -565,7 +705,9 @@ func (h HTTP) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	id, replay, err := h.Store.SubmitWithOptions(r.Context(), c, keys[0], canonical, store.SubmitOptions{
 		ApprovalID: approvalID,
+		SessionID:  sessionID,
 		RequestID:  requestID(w),
+		TraceID:    traceID(w),
 	})
 	if err != nil {
 		handleError(w, err)
@@ -736,6 +878,18 @@ func (h HTTP) requestApproval(w http.ResponseWriter, r *http.Request) {
 		invalid(w)
 		return
 	}
+	var sessionID *int64
+	if rawSess := r.Header.Values("X-Fabric-Session-Id"); len(rawSess) > 1 {
+		invalid(w)
+		return
+	} else if len(rawSess) == 1 && rawSess[0] != "" {
+		sid, err := scheduler.ParseSessionID(rawSess[0])
+		if err != nil {
+			invalid(w)
+			return
+		}
+		sessionID = &sid
+	}
 	in := store.CreateApprovalInput{
 		Operation:       op,
 		ProjectAlias:    proj,
@@ -751,6 +905,8 @@ func (h HTTP) requestApproval(w http.ResponseWriter, r *http.Request) {
 		TimeoutSeconds:  timeout,
 		SubmissionKey:   subKey,
 		RequestID:       requestID(w),
+		SessionID:       sessionID,
+		TraceID:         traceID(w),
 	}
 	if raw, has := m["reason"]; has {
 		s, ok := raw.(string)
@@ -977,6 +1133,397 @@ func (h HTTP) listAuditEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"events": events})
 }
+
+func sessionIdempotencyKey(r *http.Request) (string, bool) {
+	fKeys := r.Header.Values("X-Fabric-Idempotency-Key")
+	stdKeys := r.Header.Values("Idempotency-Key")
+	if len(fKeys) > 1 || len(stdKeys) > 1 {
+		return "", false
+	}
+	if len(fKeys) == 1 && len(stdKeys) == 1 && fKeys[0] != stdKeys[0] {
+		return "", false
+	}
+	var key string
+	if len(fKeys) == 1 {
+		key = fKeys[0]
+	} else if len(stdKeys) == 1 {
+		key = stdKeys[0]
+	}
+	if !keyPattern.MatchString(key) {
+		return "", false
+	}
+	return key, true
+}
+
+func floatVal(v any) (float64, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(string(n), 64)
+	if err != nil {
+		return 0, false
+	}
+	return f, true
+}
+
+func (h HTTP) createAgentSession(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "sessions:write")
+	if !ok {
+		return
+	}
+	key, ok := sessionIdempotencyKey(r)
+	if !ok {
+		invalid(w)
+		return
+	}
+	m, ok := bodyLimit(w, r, maxSessionBodyBytes)
+	if !ok {
+		return
+	}
+	if !fields(m, nil, []string{"project_alias", "state_json", "expires_in_seconds"}) {
+		invalid(w)
+		return
+	}
+	in := store.CreateSessionInput{
+		RequestID: requestID(w),
+		TraceID:   traceID(w),
+	}
+	if raw, has := m["project_alias"]; has {
+		s, ok := raw.(string)
+		if !ok || !scheduler.ValidProjectAlias(s) {
+			invalid(w)
+			return
+		}
+		in.ProjectAlias = s
+	}
+	if raw, has := m["state_json"]; has {
+		obj, ok := raw.(map[string]any)
+		if !ok {
+			invalid(w)
+			return
+		}
+		in.StateJSON = obj
+	}
+	if raw, has := m["expires_in_seconds"]; has {
+		sec, ok := integer(raw, 60, 604800)
+		if !ok {
+			invalid(w)
+			return
+		}
+		in.ExpiresInSeconds = sec
+	}
+	out, err := h.Store.CreateAgentSession(r.Context(), c, key, in)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	code := 201
+	if out.Replayed != nil && *out.Replayed {
+		code = 200
+	}
+	w.Header().Set("Location", "/v1/agent-sessions/"+out.SessionID)
+	writeJSON(w, code, out)
+}
+
+func (h HTTP) listAgentSessions(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
+	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("sessions:read") && !c.CanInspectAnySession() {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+			Detail: "missing sessions:read, sessions:admin, or audit:read", RequestID: requestID(w), TraceID: traceID(w),
+		})
+		handleError(w, scheduler.Denied())
+		return
+	}
+	subject := r.URL.Query().Get("subject")
+	if len(subject) > 64 {
+		invalid(w)
+		return
+	}
+	state := r.URL.Query().Get("state")
+	if state != "" {
+		switch state {
+		case "ACTIVE", "IDLE", "CLOSED", "EXPIRED":
+		default:
+			invalid(w)
+			return
+		}
+	}
+	limit := 25
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 100 {
+			invalid(w)
+			return
+		}
+		limit = n
+	}
+	out, err := h.Store.ListAgentSessions(r.Context(), c, subject, state, limit)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"sessions": out})
+}
+
+func (h HTTP) getAgentSession(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
+	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("sessions:read") && !c.CanInspectAnySession() {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+			Detail: "missing sessions:read, sessions:admin, or audit:read", RequestID: requestID(w), TraceID: traceID(w),
+		})
+		handleError(w, scheduler.Denied())
+		return
+	}
+	id, err := scheduler.ParseSessionID(r.PathValue("id"))
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetAgentSession(r.Context(), c, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) updateAgentSession(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "sessions:write")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseSessionID(r.PathValue("id"))
+	if err != nil {
+		invalid(w)
+		return
+	}
+	m, ok := bodyLimit(w, r, maxSessionBodyBytes)
+	if !ok {
+		return
+	}
+	if !fields(m, []string{"expected_version"}, []string{"state", "state_json", "extend_ttl_seconds"}) {
+		invalid(w)
+		return
+	}
+	ver, ok := integer(m["expected_version"], 1, 1000000000)
+	if !ok {
+		invalid(w)
+		return
+	}
+	in := store.UpdateSessionInput{
+		ExpectedVersion: int(ver),
+		RequestID:       requestID(w),
+		TraceID:         traceID(w),
+	}
+	if raw, has := m["state"]; has {
+		s, ok := raw.(string)
+		if !ok || (s != "ACTIVE" && s != "IDLE") {
+			invalid(w)
+			return
+		}
+		in.State = s
+	}
+	if raw, has := m["state_json"]; has {
+		obj, ok := raw.(map[string]any)
+		if !ok {
+			invalid(w)
+			return
+		}
+		in.StateJSON = obj
+		in.HasStateJSON = true
+	}
+	if raw, has := m["extend_ttl_seconds"]; has {
+		sec, ok := integer(raw, 60, 604800)
+		if !ok {
+			invalid(w)
+			return
+		}
+		in.ExtendTTLSeconds = sec
+	}
+	out, err := h.Store.UpdateAgentSession(r.Context(), c, id, in)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) closeAgentSession(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
+	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("sessions:write") && !c.CanAdminSessions() {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+			Detail: "missing sessions:write or sessions:admin", RequestID: requestID(w), TraceID: traceID(w),
+		})
+		handleError(w, scheduler.Denied())
+		return
+	}
+	id, err := scheduler.ParseSessionID(r.PathValue("id"))
+	if err != nil {
+		invalid(w)
+		return
+	}
+	var reason string
+	if r.ContentLength != 0 {
+		m, ok := body(w, r)
+		if !ok {
+			return
+		}
+		if !fields(m, nil, []string{"reason"}) {
+			invalid(w)
+			return
+		}
+		if raw, has := m["reason"]; has {
+			s, ok := raw.(string)
+			if !ok || !scheduler.ValidBoundedASCII(s, 256) {
+				invalid(w)
+				return
+			}
+			reason = s
+		}
+	}
+	out, err := h.Store.CloseAgentSession(r.Context(), c, id, reason, requestID(w), traceID(w))
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) recordAgentSessionUsage(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.caller(w, r, "sessions:write")
+	if !ok {
+		return
+	}
+	id, err := scheduler.ParseSessionID(r.PathValue("id"))
+	if err != nil {
+		invalid(w)
+		return
+	}
+	m, ok := body(w, r)
+	if !ok {
+		return
+	}
+	if !fields(m, []string{"model", "input_tokens", "output_tokens"}, []string{"job_id", "estimated_cost_usd"}) {
+		invalid(w)
+		return
+	}
+	model, ok1 := m["model"].(string)
+	inTok, ok2 := integer64(m["input_tokens"], 0, 100000000)
+	outTok, ok3 := integer64(m["output_tokens"], 0, 100000000)
+	if !ok1 || !ok2 || !ok3 || !scheduler.ValidBoundedASCII(model, 64) {
+		invalid(w)
+		return
+	}
+	in := store.RecordUsageInput{
+		Model:        model,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		RequestID:    requestID(w),
+		TraceID:      traceID(w),
+	}
+	if raw, has := m["job_id"]; has {
+		s, ok := raw.(string)
+		if !ok {
+			invalid(w)
+			return
+		}
+		if _, err := scheduler.ParseID(s, 'J'); err != nil {
+			invalid(w)
+			return
+		}
+		in.JobID = s
+	}
+	if raw, has := m["estimated_cost_usd"]; has {
+		f, ok := floatVal(raw)
+		if !ok || f < 0 || f > 10000 {
+			invalid(w)
+			return
+		}
+		in.EstimatedCostUSD = f
+	}
+	out, err := h.Store.RecordSessionUsage(r.Context(), c, id, in)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 201, out)
+}
+
+func (h HTTP) monitoringSummary(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
+	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.CanReadMonitoring() {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+			Detail: "missing owner monitoring:read or audit:read scope", RequestID: requestID(w), TraceID: traceID(w),
+		})
+		handleError(w, scheduler.Denied())
+		return
+	}
+	window := r.URL.Query().Get("window")
+	subject := r.URL.Query().Get("subject")
+	if len(subject) > 64 {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetMonitoringSummary(r.Context(), c.Owner, window, subject)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (h HTTP) jobTimeline(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
+	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.CanReadMonitoring() {
+		h.Store.RecordAudit(r.Context(), store.AuditInput{
+			ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+			Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+			Detail: "missing owner monitoring:read or audit:read scope", RequestID: requestID(w), TraceID: traceID(w),
+		})
+		handleError(w, scheduler.Denied())
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	out, err := h.Store.GetJobTimeline(r.Context(), c.Owner, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
 func (h HTTP) devices(w http.ResponseWriter, r *http.Request) {
 	c, ok := h.caller(w, r, "devices:read")
 	if !ok {
@@ -1195,7 +1742,7 @@ func (h HTTP) uploadBlobChunk(w http.ResponseWriter, r *http.Request) {
 		invalid(w)
 		return
 	}
-	limited := http.MaxBytesReader(w, r.Body, maxBlobChunkBytes)
+	limited := http.MaxBytesReader(baseWriter(w), r.Body, maxBlobChunkBytes)
 	out, err := h.Store.WriteUploadBlobChunk(r.Context(), c.Owner, c.Subject, id, digest, offset, limited, maxBlobChunkBytes)
 	if err != nil {
 		var tooLarge *http.MaxBytesError

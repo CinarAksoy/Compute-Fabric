@@ -61,14 +61,31 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("Controller HTTP %d %s: %s", e.Status, e.Code, e.Message)
 }
 
+type traceCtxKey struct{}
+
+// WithTraceID attaches a correlation trace ID (tr_<hex>) to ctx so every
+// outgoing AgentClient request carries X-Fabric-Trace-Id.
+func WithTraceID(ctx context.Context, traceID string) context.Context {
+	return context.WithValue(ctx, traceCtxKey{}, traceID)
+}
+
+func traceIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(traceCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 // AgentClient provides typed, context-aware workspace snapshot, job submission,
-// cancellation, approval, and verified artifact retrieval operations for
-// programmatic clients and the local MCP server.
+// cancellation, approval, durable session, monitoring, and verified artifact
+// retrieval operations for programmatic clients and the local MCP server.
 type AgentClient struct {
 	HTTP          *HTTP
 	Token         string
 	TokenProvider func() (string, error)
 	ChunkSize     int
+	TraceID       string
+	SessionID     string
 }
 
 func (c *AgentClient) authToken() (string, error) {
@@ -139,6 +156,13 @@ func (c *AgentClient) doJSONWithHeaders(ctx context.Context, method, path, key s
 	req.Header.Set("Authorization", "Bearer "+tok)
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
+	}
+	tid := traceIDFromContext(ctx)
+	if tid == "" {
+		tid = c.TraceID
+	}
+	if tid != "" {
+		req.Header.Set("X-Fabric-Trace-Id", tid)
 	}
 	for k, v := range headers {
 		if v != "" {
@@ -456,13 +480,43 @@ type WorkspaceCapabilities struct {
 	MaxArtifactBytes uint64 `json:"max_artifact_bytes"`
 }
 
+type CommandWorkspace struct {
+	CommandID   string `json:"command_id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+type GPUDeviceInfo struct {
+	ID                          string `json:"id"`
+	Runtime                     string `json:"runtime"`
+	TotalVRAMMiB                uint32 `json:"total_vram_mib"`
+	FreeVRAMMiB                 uint32 `json:"free_vram_mib"`
+	AvailableVRAMMiB            uint32 `json:"available_vram_mib"`
+	SampleAgeMS                 uint32 `json:"sample_age_ms"`
+	ProcessMemoryQueryAvailable bool   `json:"process_memory_query_available"`
+	CUDADriverVersion           uint32 `json:"cuda_driver_version"`
+}
+
+type GPUCapabilities struct {
+	Version uint32          `json:"version"`
+	Devices []GPUDeviceInfo `json:"devices"`
+}
+
+type CheckpointCapabilities struct {
+	Version        uint32 `json:"version"`
+	FormatVersion  uint32 `json:"format_version"`
+	RuntimeVersion uint32 `json:"runtime_version"`
+}
+
 type DeviceCapabilities struct {
-	OS              string                 `json:"os"`
-	Architecture    string                 `json:"architecture"`
-	LogicalCPUCores uint32                 `json:"logical_cpu_cores"`
-	MemoryMiB       uint32                 `json:"memory_mib"`
-	Workspace       *WorkspaceCapabilities `json:"workspace,omitempty"`
-	Container       *ContainerCapabilities `json:"container,omitempty"`
+	OS                string                  `json:"os"`
+	Architecture      string                  `json:"architecture"`
+	LogicalCPUCores   uint32                  `json:"logical_cpu_cores"`
+	MemoryMiB         uint32                  `json:"memory_mib"`
+	SupportedCommands []CommandWorkspace      `json:"supported_commands,omitempty"`
+	GPU               *GPUCapabilities        `json:"gpu,omitempty"`
+	Checkpoint        *CheckpointCapabilities `json:"checkpoint,omitempty"`
+	Workspace         *WorkspaceCapabilities  `json:"workspace,omitempty"`
+	Container         *ContainerCapabilities  `json:"container,omitempty"`
 }
 
 type DeviceInfo struct {
@@ -529,14 +583,34 @@ type SubmitJobResponse struct {
 	Replayed bool   `json:"replayed"`
 }
 
+type SubmitJobOptions struct {
+	ApprovalID string
+	SessionID  string
+	TraceID    string
+}
+
 func (c *AgentClient) SubmitJob(ctx context.Context, idempotencyKey string, spec scheduler.Spec) (*SubmitJobResponse, error) {
-	return c.SubmitJobWithApproval(ctx, idempotencyKey, spec, "")
+	return c.SubmitJobWithOptions(ctx, idempotencyKey, spec, SubmitJobOptions{})
 }
 
 func (c *AgentClient) SubmitJobWithApproval(ctx context.Context, idempotencyKey string, spec scheduler.Spec, approvalID string) (*SubmitJobResponse, error) {
-	var headers map[string]string
-	if approvalID != "" {
-		headers = map[string]string{"X-Fabric-Approval-Id": approvalID}
+	return c.SubmitJobWithOptions(ctx, idempotencyKey, spec, SubmitJobOptions{ApprovalID: approvalID})
+}
+
+func (c *AgentClient) SubmitJobWithOptions(ctx context.Context, idempotencyKey string, spec scheduler.Spec, opts SubmitJobOptions) (*SubmitJobResponse, error) {
+	headers := map[string]string{}
+	if opts.ApprovalID != "" {
+		headers["X-Fabric-Approval-Id"] = opts.ApprovalID
+	}
+	sid := opts.SessionID
+	if sid == "" {
+		sid = c.SessionID
+	}
+	if sid != "" {
+		headers["X-Fabric-Session-Id"] = sid
+	}
+	if opts.TraceID != "" {
+		headers["X-Fabric-Trace-Id"] = opts.TraceID
 	}
 	var out SubmitJobResponse
 	if err := c.doJSONWithHeaders(ctx, "POST", "/v1/jobs", idempotencyKey, headers, spec, &out); err != nil {
@@ -555,6 +629,8 @@ type GoTestRequest struct {
 	TimeoutSeconds uint32
 	Retry          scheduler.Retry
 	ApprovalID     string
+	SessionID      string
+	TraceID        string
 }
 
 // SubmitGoTest submits a canonical go-test execution profile job bound to an
@@ -600,7 +676,119 @@ func (c *AgentClient) SubmitGoTest(ctx context.Context, idempotencyKey string, r
 			TargetArch: req.Profile.TargetArch,
 		},
 	}
-	return c.SubmitJobWithApproval(ctx, idempotencyKey, spec, req.ApprovalID)
+	return c.SubmitJobWithOptions(ctx, idempotencyKey, spec, SubmitJobOptions{
+		ApprovalID: req.ApprovalID,
+		SessionID:  req.SessionID,
+		TraceID:    req.TraceID,
+	})
+}
+
+type BatchRequest struct {
+	Records        uint64
+	CPUCores       uint32
+	MemoryMiB      uint32
+	TimeoutSeconds uint32
+	Retry          scheduler.Retry
+	SessionID      string
+	TraceID        string
+}
+
+func (c *AgentClient) SubmitBatch(ctx context.Context, idempotencyKey string, req BatchRequest) (*SubmitJobResponse, error) {
+	cpus := req.CPUCores
+	if cpus == 0 {
+		cpus = 1
+	}
+	mem := req.MemoryMiB
+	if mem == 0 {
+		mem = 64
+	}
+	timeout := req.TimeoutSeconds
+	if timeout == 0 {
+		timeout = 300
+	}
+	retry := req.Retry
+	if retry.Max == 0 {
+		retry.Max = 1
+	}
+	spec := scheduler.Spec{
+		Command:   "batch",
+		Arguments: []string{strconv.FormatUint(req.Records, 10)},
+		Workspace: "demo",
+		Requirements: scheduler.Requirements{
+			CPU:    cpus,
+			Memory: mem,
+			OS:     "ANY",
+			Arch:   "ANY",
+		},
+		Timeout: timeout,
+		Retry:   retry,
+		Checkpoint: &scheduler.CheckpointPolicy{
+			Version:        scheduler.CheckpointVersion,
+			FormatVersion:  scheduler.CheckpointFormatVersion,
+			RuntimeVersion: scheduler.CheckpointRuntimeVersion,
+		},
+	}
+	return c.SubmitJobWithOptions(ctx, idempotencyKey, spec, SubmitJobOptions{
+		SessionID: req.SessionID,
+		TraceID:   req.TraceID,
+	})
+}
+
+type GPUDemoRequest struct {
+	Elements       uint64
+	Rounds         uint64
+	MinVRAMMiB     uint32
+	CPUCores       uint32
+	MemoryMiB      uint32
+	TimeoutSeconds uint32
+	Retry          scheduler.Retry
+	SessionID      string
+	TraceID        string
+}
+
+func (c *AgentClient) SubmitGPUDemo(ctx context.Context, idempotencyKey string, req GPUDemoRequest) (*SubmitJobResponse, error) {
+	cpus := req.CPUCores
+	if cpus == 0 {
+		cpus = 1
+	}
+	mem := req.MemoryMiB
+	if mem == 0 {
+		mem = 256
+	}
+	timeout := req.TimeoutSeconds
+	if timeout == 0 {
+		timeout = 60
+	}
+	vram := req.MinVRAMMiB
+	if vram == 0 {
+		vram = scheduler.MinGPUVRAM
+	}
+	retry := req.Retry
+	if retry.Max == 0 {
+		retry.Max = 1
+	}
+	spec := scheduler.Spec{
+		Command:   "gpu_demo",
+		Arguments: []string{strconv.FormatUint(req.Elements, 10), strconv.FormatUint(req.Rounds, 10)},
+		Workspace: "demo",
+		Requirements: scheduler.Requirements{
+			CPU:    cpus,
+			Memory: mem,
+			OS:     "WINDOWS",
+			Arch:   "AMD64",
+			GPU: &scheduler.GPURequirements{
+				Version: scheduler.GPUVersion,
+				Runtime: scheduler.GPURuntime,
+				MinVRAM: vram,
+			},
+		},
+		Timeout: timeout,
+		Retry:   retry,
+	}
+	return c.SubmitJobWithOptions(ctx, idempotencyKey, spec, SubmitJobOptions{
+		SessionID: req.SessionID,
+		TraceID:   req.TraceID,
+	})
 }
 
 type ArtifactSummary struct {
@@ -648,17 +836,38 @@ type SchedulingStatus struct {
 	Message string `json:"message"`
 }
 
+type CheckpointInfo struct {
+	CheckpointID     string `json:"checkpoint_id"`
+	JobID            string `json:"job_id"`
+	SourceAttemptID  string `json:"source_attempt_id"`
+	DeviceID         string `json:"device_id"`
+	FormatVersion    uint32 `json:"format_version"`
+	RuntimeVersion   uint32 `json:"runtime_version"`
+	ProcessedRecords uint64 `json:"processed_records"`
+	TotalRecords     uint64 `json:"total_records"`
+	InputDigest      string `json:"input_digest"`
+	ManifestDigest   string `json:"manifest_digest"`
+	Generation       uint32 `json:"generation"`
+}
+
 type JobDetail struct {
 	JobID                 string            `json:"job_id"`
 	State                 string            `json:"state"`
 	Spec                  scheduler.Spec    `json:"spec"`
 	ExecutionAttemptsUsed int               `json:"execution_attempts_used"`
+	PauseReason           string            `json:"pause_reason,omitempty"`
+	PausePending          bool              `json:"pause_pending,omitempty"`
+	ResumeEligible        *bool             `json:"resume_eligible,omitempty"`
+	UnavailableReason     string            `json:"unavailable_reason,omitempty"`
 	FailureDetail         string            `json:"failure_detail,omitempty"`
 	ProjectAlias          string            `json:"project_alias,omitempty"`
 	ApprovalID            string            `json:"approval_id,omitempty"`
+	SessionID             string            `json:"session_id,omitempty"`
+	TraceID               string            `json:"trace_id,omitempty"`
 	CancelPending         bool              `json:"cancel_pending,omitempty"`
 	CancellationOutcome   string            `json:"cancellation_outcome,omitempty"`
 	SchedulingStatus      *SchedulingStatus `json:"scheduling_status,omitempty"`
+	CurrentCheckpoint     *CheckpointInfo   `json:"current_checkpoint,omitempty"`
 	LatestAttempt         *AttemptDetail    `json:"latest_attempt"`
 }
 
@@ -1146,6 +1355,8 @@ type AuditEvent struct {
 	ProjectAlias string    `json:"project_alias,omitempty"`
 	OperationID  string    `json:"operation_id,omitempty"`
 	RequestID    string    `json:"request_id,omitempty"`
+	SessionID    string    `json:"session_id,omitempty"`
+	TraceID      string    `json:"trace_id,omitempty"`
 }
 
 func (c *AgentClient) ListAuditEvents(ctx context.Context, action, subject string, limit int) ([]AuditEvent, error) {
@@ -1170,4 +1381,357 @@ func (c *AgentClient) ListAuditEvents(ctx context.Context, action, subject strin
 		return nil, err
 	}
 	return out.Events, nil
+}
+
+// --- 7. Pause/Resume, Durable Agent Sessions, and Monitoring (Step 12) ---
+
+type PauseJobResponse struct {
+	JobID        string `json:"job_id"`
+	State        string `json:"state"`
+	PausePending bool   `json:"pause_pending"`
+	Replayed     bool   `json:"replayed"`
+}
+
+func (c *AgentClient) PauseJob(ctx context.Context, jobID, idempotencyKey string) (*PauseJobResponse, error) {
+	var out PauseJobResponse
+	if err := c.doJSON(ctx, "POST", "/v1/jobs/"+jobID+"/pause", idempotencyKey, map[string]string{"mode": "CHECKPOINT"}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+type ResumeJobResponse struct {
+	JobID    string `json:"job_id"`
+	State    string `json:"state"`
+	Replayed bool   `json:"replayed"`
+}
+
+func (c *AgentClient) ResumeJob(ctx context.Context, jobID, idempotencyKey string) (*ResumeJobResponse, error) {
+	var out ResumeJobResponse
+	if err := c.doJSON(ctx, "POST", "/v1/jobs/"+jobID+"/resume", idempotencyKey, map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+type CreateAgentSessionRequest struct {
+	ProjectAlias     string         `json:"project_alias,omitempty"`
+	StateJSON        map[string]any `json:"state_json,omitempty"`
+	ExpiresInSeconds uint32         `json:"expires_in_seconds,omitempty"`
+}
+
+// UpdateAgentSessionRequest leaves state_json unchanged when StateJSON is nil.
+// A non-nil empty map clears it to {}.
+type UpdateAgentSessionRequest struct {
+	ExpectedVersion  int            `json:"expected_version"`
+	State            string         `json:"state,omitempty"`
+	StateJSON        map[string]any `json:"state_json,omitempty"`
+	ExtendTTLSeconds uint32         `json:"extend_ttl_seconds,omitempty"`
+}
+
+func (r UpdateAgentSessionRequest) MarshalJSON() ([]byte, error) {
+	type plain UpdateAgentSessionRequest
+	if r.StateJSON == nil {
+		return json.Marshal(plain(r))
+	}
+	// omitempty drops empty maps, so send a non-nil StateJSON explicitly.
+	return json.Marshal(struct {
+		plain
+		StateJSON map[string]any `json:"state_json"`
+	}{plain(r), r.StateJSON})
+}
+
+type AgentSession struct {
+	SessionID    string          `json:"session_id"`
+	Owner        string          `json:"owner"`
+	Subject      string          `json:"subject"`
+	ProjectAlias string          `json:"project_alias,omitempty"`
+	State        string          `json:"state"`
+	StateJSON    json.RawMessage `json:"state_json"`
+	Version      int             `json:"version"`
+	CloseReason  string          `json:"close_reason,omitempty"`
+	TraceID      string          `json:"trace_id,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+	ExpiresAt    time.Time       `json:"expires_at"`
+	ClosedAt     *time.Time      `json:"closed_at,omitempty"`
+	Replayed     bool            `json:"replayed,omitempty"`
+}
+
+type SessionJobSummary struct {
+	JobID                 string          `json:"job_id"`
+	CommandID             string          `json:"command_id"`
+	State                 string          `json:"state"`
+	PauseReason           string          `json:"pause_reason,omitempty"`
+	TraceID               string          `json:"trace_id,omitempty"`
+	ExecutionAttemptsUsed int             `json:"execution_attempts_used"`
+	CurrentCheckpoint     *CheckpointInfo `json:"current_checkpoint,omitempty"`
+	CreatedAt             time.Time       `json:"created_at"`
+	UpdatedAt             time.Time       `json:"updated_at"`
+}
+
+type UsageSummary struct {
+	CallerReported   bool    `json:"caller_reported"`
+	RecordsCount     int     `json:"records_count"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
+}
+
+type UsageRecord struct {
+	ID               int64     `json:"id"`
+	SessionID        string    `json:"session_id"`
+	JobID            string    `json:"job_id,omitempty"`
+	TraceID          string    `json:"trace_id,omitempty"`
+	Model            string    `json:"model"`
+	InputTokens      int64     `json:"input_tokens"`
+	OutputTokens     int64     `json:"output_tokens"`
+	EstimatedCostUSD float64   `json:"estimated_cost_usd"`
+	CallerReported   bool      `json:"caller_reported"`
+	RecordedAt       time.Time `json:"recorded_at"`
+}
+
+type AgentSessionDetail struct {
+	SessionID    string              `json:"session_id"`
+	Owner        string              `json:"owner"`
+	Subject      string              `json:"subject"`
+	ProjectAlias string              `json:"project_alias,omitempty"`
+	State        string              `json:"state"`
+	StateJSON    json.RawMessage     `json:"state_json"`
+	Version      int                 `json:"version"`
+	CloseReason  string              `json:"close_reason,omitempty"`
+	TraceID      string              `json:"trace_id,omitempty"`
+	CreatedAt    time.Time           `json:"created_at"`
+	UpdatedAt    time.Time           `json:"updated_at"`
+	ExpiresAt    time.Time           `json:"expires_at"`
+	ClosedAt     *time.Time          `json:"closed_at,omitempty"`
+	Jobs         []SessionJobSummary `json:"jobs"`
+	Approvals    []Approval          `json:"approvals"`
+	Artifacts    []ArtifactInfo      `json:"artifacts"`
+	UsageSummary UsageSummary        `json:"usage_summary"`
+}
+
+type RecordUsageRequest struct {
+	JobID            string  `json:"job_id,omitempty"`
+	Model            string  `json:"model"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	EstimatedCostUSD float64 `json:"estimated_cost_usd,omitempty"`
+}
+
+func (c *AgentClient) CreateAgentSession(ctx context.Context, idempotencyKey string, req CreateAgentSessionRequest) (*AgentSession, error) {
+	headers := map[string]string{"X-Fabric-Idempotency-Key": idempotencyKey}
+	var out AgentSession
+	if err := c.doJSONWithHeaders(ctx, "POST", "/v1/agent-sessions", "", headers, req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) ListAgentSessions(ctx context.Context, subject, state string, limit int) ([]AgentSession, error) {
+	params := url.Values{}
+	if subject != "" {
+		params.Set("subject", subject)
+	}
+	if state != "" {
+		params.Set("state", state)
+	}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/v1/agent-sessions"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out struct {
+		Sessions []AgentSession `json:"sessions"`
+	}
+	if err := c.doJSON(ctx, "GET", path, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Sessions, nil
+}
+
+func (c *AgentClient) GetAgentSession(ctx context.Context, sessionID string) (*AgentSessionDetail, error) {
+	var out AgentSessionDetail
+	if err := c.doJSON(ctx, "GET", "/v1/agent-sessions/"+sessionID, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) UpdateAgentSession(ctx context.Context, sessionID string, req UpdateAgentSessionRequest) (*AgentSession, error) {
+	var out AgentSession
+	if err := c.doJSON(ctx, "PATCH", "/v1/agent-sessions/"+sessionID, "", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) CloseAgentSession(ctx context.Context, sessionID, reason string) (*AgentSession, error) {
+	var reqBody any
+	if reason != "" {
+		reqBody = map[string]string{"reason": reason}
+	}
+	var out AgentSession
+	if err := c.doJSON(ctx, "POST", "/v1/agent-sessions/"+sessionID+"/close", "", reqBody, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) RecordSessionUsage(ctx context.Context, sessionID string, req RecordUsageRequest) (*UsageRecord, error) {
+	var out UsageRecord
+	if err := c.doJSON(ctx, "POST", "/v1/agent-sessions/"+sessionID+"/usage", "", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RecoverActiveSession queries the Controller for the most recently updated
+// ACTIVE or IDLE session of the authenticated subject (the Controller scopes an
+// unfiltered list to the caller's own subject, even for owner-wide inspectors),
+// optionally filtered by projectAlias, and returns its full detail including
+// linked jobs and checkpoint state.
+func (c *AgentClient) RecoverActiveSession(ctx context.Context, projectAlias string) (*AgentSessionDetail, error) {
+	var best *AgentSession
+	for _, state := range []string{"ACTIVE", "IDLE"} {
+		sessions, err := c.ListAgentSessions(ctx, "", state, 25)
+		if err != nil {
+			return nil, err
+		}
+		for i := range sessions {
+			s := &sessions[i]
+			if s.State != state || (projectAlias != "" && s.ProjectAlias != projectAlias) {
+				continue
+			}
+			if best == nil || s.UpdatedAt.After(best.UpdatedAt) {
+				best = s
+			}
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	return c.GetAgentSession(ctx, best.SessionID)
+}
+
+type MonitoringSummary struct {
+	Window      string    `json:"window"`
+	Subject     string    `json:"subject,omitempty"`
+	GeneratedAt time.Time `json:"generated_at"`
+	Devices     struct {
+		Total  int `json:"total"`
+		Active int `json:"active"`
+		Fresh  int `json:"fresh"`
+		Ready  int `json:"ready"`
+		Busy   int `json:"busy"`
+	} `json:"devices"`
+	Queue struct {
+		Queued        int `json:"queued"`
+		Leased        int `json:"leased"`
+		Running       int `json:"running"`
+		Checkpointing int `json:"checkpointing"`
+		Paused        int `json:"paused"`
+	} `json:"queue"`
+	Jobs struct {
+		Total     int `json:"total"`
+		Succeeded int `json:"succeeded"`
+		Failed    int `json:"failed"`
+		Lost      int `json:"lost"`
+		Cancelled int `json:"cancelled"`
+		Active    int `json:"active"`
+	} `json:"jobs"`
+	Interruptions struct {
+		OwnerActivity              int   `json:"owner_activity"`
+		ManualPause                int   `json:"manual_pause"`
+		CheckpointsCommitted       int   `json:"checkpoints_committed"`
+		CheckpointRecordsPreserved int64 `json:"checkpoint_records_preserved"`
+	} `json:"interruptions"`
+	LatenciesMS struct {
+		QueueP50      int64 `json:"queue_p50"`
+		QueueP95      int64 `json:"queue_p95"`
+		StagingP50    int64 `json:"staging_p50"`
+		StagingP95    int64 `json:"staging_p95"`
+		RuntimeP50    int64 `json:"runtime_p50"`
+		RuntimeP95    int64 `json:"runtime_p95"`
+		CheckpointP50 int64 `json:"checkpoint_p50"`
+		CheckpointP95 int64 `json:"checkpoint_p95"`
+	} `json:"latencies_ms"`
+	Usage UsageSummary `json:"usage"`
+}
+
+type JobTelemetrySummary struct {
+	WorkerID                   string `json:"worker_id,omitempty"`
+	QueueMS                    int64  `json:"queue_ms"`
+	StagingMS                  int64  `json:"staging_ms"`
+	RuntimeMS                  int64  `json:"runtime_ms"`
+	CheckpointMS               int64  `json:"checkpoint_ms"`
+	OwnerActivityInterruptions int    `json:"owner_activity_interruptions"`
+	ManualPauseInterruptions   int    `json:"manual_pause_interruptions"`
+	CheckpointsCommitted       int    `json:"checkpoints_committed"`
+	Retries                    int    `json:"retries"`
+	ProcessedRecords           int64  `json:"processed_records"`
+	TotalRecords               int64  `json:"total_records"`
+	TerminalState              string `json:"terminal_state,omitempty"`
+	ErrorCode                  string `json:"error_code,omitempty"`
+}
+
+type AttemptTimelineEntry struct {
+	AttemptID     string     `json:"attempt_id"`
+	WorkerID      string     `json:"worker_id"`
+	State         string     `json:"state"`
+	PauseReason   string     `json:"pause_reason,omitempty"`
+	DeclineReason string     `json:"decline_reason,omitempty"`
+	StagingMS     int64      `json:"staging_ms"`
+	RuntimeMS     int64      `json:"runtime_ms"`
+	CheckpointMS  int64      `json:"checkpoint_ms"`
+	CreatedAt     time.Time  `json:"created_at"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	CompletedAt   *time.Time `json:"completed_at,omitempty"`
+}
+
+type JobTimeline struct {
+	JobID       string                 `json:"job_id"`
+	Owner       string                 `json:"owner"`
+	Subject     string                 `json:"subject"`
+	CommandID   string                 `json:"command_id"`
+	State       string                 `json:"state"`
+	SessionID   string                 `json:"session_id,omitempty"`
+	TraceID     string                 `json:"trace_id,omitempty"`
+	CreatedAt   time.Time              `json:"created_at"`
+	UpdatedAt   time.Time              `json:"updated_at"`
+	CompletedAt *time.Time             `json:"completed_at,omitempty"`
+	Telemetry   JobTelemetrySummary    `json:"telemetry"`
+	Attempts    []AttemptTimelineEntry `json:"attempts"`
+	Checkpoints []CheckpointInfo       `json:"checkpoints"`
+	Usage       []UsageRecord          `json:"usage"`
+	AuditEvents []AuditEvent           `json:"audit_events"`
+}
+
+func (c *AgentClient) GetMonitoringSummary(ctx context.Context, window, subject string) (*MonitoringSummary, error) {
+	params := url.Values{}
+	if window != "" {
+		params.Set("window", window)
+	}
+	if subject != "" {
+		params.Set("subject", subject)
+	}
+	path := "/v1/monitoring/summary"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out MonitoringSummary
+	if err := c.doJSON(ctx, "GET", path, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *AgentClient) GetJobTimeline(ctx context.Context, jobID string) (*JobTimeline, error) {
+	var out JobTimeline
+	if err := c.doJSON(ctx, "GET", "/v1/monitoring/jobs/"+jobID+"/timeline", "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }

@@ -1,6 +1,6 @@
 # Client Interfaces (CLI, HTTP API, and MCP)
 
-The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.5.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), and [Agent Client & MCP Guide](agent-client.md).
+The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.6.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), and [Agent Client & MCP Guide](agent-client.md).
 
 ## CLI (`cmd/fabric`)
 
@@ -19,10 +19,15 @@ fabric approvals inspect P1
 fabric approvals approve P1 [--note "approved for calc-demo"] [--key <key>]
 fabric approvals deny P1 [--note "limits too high"] [--key <key>]
 fabric approvals revoke P1 [--note "revoked"] [--key <key>]
+fabric sessions list [--subject <sub|all>] [--state ACTIVE] [--limit N]
+fabric sessions inspect AS1
+fabric sessions close AS1 [--reason "completed"]
+fabric monitor [--window 24h] [--subject <sub|all>]
+fabric monitor job J1
 fabric audit [--limit 25] [--action approval.approve] [--subject codex-agent]
 ```
 
-Owner approval review and decision commands (`fabric approvals ...`) and audit inspection (`fabric audit`) run exclusively under an owner-authenticated human credential outside the coding agent's MCP toolset.
+Owner approval review/decision (`fabric approvals ...`), session administration (`fabric sessions ...`), operational monitoring (`fabric monitor ...`), and audit inspection (`fabric audit`) run under owner-authenticated human credentials outside the coding agent's MCP toolset.
 
 ## Local MCP Server (`cmd/fabric-mcp`)
 
@@ -39,6 +44,8 @@ The local MCP server runs over standard input/output (`stdio`) configured by an 
 | `fabric_cancel_job` | `POST /v1/jobs/{id}/cancel` (`CancelJob`) | `jobs:control` |
 | `fabric_request_approval` | `POST /v1/approvals` (`RequestApproval`) | `approvals:request` |
 | `fabric_get_approval` | `GET /v1/approvals/{id}` (`GetApproval`) | `approvals:request` (caller-scoped) |
+| `fabric_session` | `POST/GET/PATCH /v1/agent-sessions*`, `.../close`, `.../usage` | `sessions:write` / `sessions:read` |
+| `fabric_submit_job` | `POST /v1/jobs` (`SubmitBatch`, `SubmitGPUDemo`, optional `X-Fabric-Session-Id`) | `jobs:submit` + `profiles:run` |
 
 MCP excludes shell execution, arbitrary file reads, profile editing, and human approval decisions. All workload output is bounded and tagged as untrusted data.
 

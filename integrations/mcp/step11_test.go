@@ -610,10 +610,10 @@ func TestMCPProtocolDiscoveryInstructionsAndBoundaries(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(projRoot, "a_test.go"), []byte("package t\nimport \"testing\"\nfunc TestA(t *testing.T){}\n"), 0600)
 
 	cfg, _ := makeTestConfig(t, mockCtrl.URL, caFile, secretToken, map[string]ProjectConfig{
-		"linux-app":     {Root: projRoot, Preference: PreferenceAuto, ExtraExclusions: []string{"*.privkey"}},
-		"pref-app":      {Root: projRoot, Preference: PreferencePreferFabric},
-		"local-app":     {Root: projRoot, Preference: PreferenceLocalOnly},
-		"disabled-app":  {Root: projRoot, Preference: PreferenceAuto, Disabled: true},
+		"linux-app":    {Root: projRoot, Preference: PreferenceAuto, ExtraExclusions: []string{"*.privkey"}},
+		"pref-app":     {Root: projRoot, Preference: PreferencePreferFabric},
+		"local-app":    {Root: projRoot, Preference: PreferenceLocalOnly},
+		"disabled-app": {Root: projRoot, Preference: PreferenceAuto, Disabled: true},
 	})
 	srv, err := NewServer(cfg, nil)
 	if err != nil {
@@ -637,13 +637,13 @@ func TestMCPProtocolDiscoveryInstructionsAndBoundaries(t *testing.T) {
 		}
 	}
 
-	// 2. Strictly 9 tools with discoverable descriptions.
+	// 2. Strictly 11 bounded tools with discoverable descriptions.
 	list, err := sess.ListTools(context.Background(), &mcp.ListToolsParams{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Tools) != 9 {
-		t.Fatalf("expected strictly 9 tools, got %d", len(list.Tools))
+	if len(list.Tools) != 11 {
+		t.Fatalf("expected strictly 11 tools, got %d", len(list.Tools))
 	}
 	descByName := map[string]string{}
 	for _, tool := range list.Tools {
@@ -707,14 +707,14 @@ func TestMCPErrorGuidanceAndRecoveryScenarios(t *testing.T) {
 	digest := strings.Repeat("c", 64)
 
 	var (
-		workerMode          atomic.Int32 // 0=ready revA, 1=busy revA, 2=ready revB
-		dropFirstSubmit     atomic.Bool
-		submitHTTPCount     atomic.Int32
-		submitMode          atomic.Int32 // 0=ok, 1=old-ctrl-forbidden, 2=requestable-approval, 3=unauthenticated
-		committedSnapID     = "S1"
-		uploadBeginCount    atomic.Int32
-		approvalState       atomic.Value
-		seenSubmitIdemKey   atomic.Value
+		workerMode        atomic.Int32 // 0=ready revA, 1=busy revA, 2=ready revB
+		dropFirstSubmit   atomic.Bool
+		submitHTTPCount   atomic.Int32
+		submitMode        atomic.Int32 // 0=ok, 1=old-ctrl-forbidden, 2=requestable-approval, 3=unauthenticated
+		committedSnapID   = "S1"
+		uploadBeginCount  atomic.Int32
+		approvalState     atomic.Value
+		seenSubmitIdemKey atomic.Value
 	)
 	approvalState.Store("DENIED")
 	dropFirstSubmit.Store(true)
@@ -749,7 +749,7 @@ func TestMCPErrorGuidanceAndRecoveryScenarios(t *testing.T) {
 							"profiles": []map[string]any{{
 								"profile_id": "go-test", "version": 1, "revision": rev,
 								"target_os": "LINUX", "target_arch": "AMD64",
-								"image_digest": "sha256:" + strings.Repeat("2", 64),
+								"image_digest":  "sha256:" + strings.Repeat("2", 64),
 								"max_cpu_cores": 2, "max_memory_mib": 1024, "max_timeout_seconds": 120,
 							}},
 						},
@@ -781,18 +781,18 @@ func TestMCPErrorGuidanceAndRecoveryScenarios(t *testing.T) {
 		case r.Method == "GET" && r.URL.Path == "/v1/approvals/P7":
 			st := approvalState.Load().(string)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"approval_id": "P7",
-				"state":       st,
-				"operation":   "SUBMIT_GO_TEST",
-				"project_alias": "demo",
-				"snapshot_id": "S1",
-				"manifest_digest": digest,
-				"profile_id": "go-test",
-				"profile_version": 1,
+				"approval_id":      "P7",
+				"state":            st,
+				"operation":        "SUBMIT_GO_TEST",
+				"project_alias":    "demo",
+				"snapshot_id":      "S1",
+				"manifest_digest":  digest,
+				"profile_id":       "go-test",
+				"profile_version":  1,
 				"profile_revision": revA,
-				"target_os": "LINUX",
-				"target_arch": "AMD64",
-				"cpu_cores": 2, "memory_mib": 1024, "timeout_seconds": 90,
+				"target_os":        "LINUX",
+				"target_arch":      "AMD64",
+				"cpu_cores":        2, "memory_mib": 1024, "timeout_seconds": 90,
 				"submission_key": "k1",
 				"decision_note":  "owner declined",
 				"expires_at":     time.Now().Add(time.Minute).UTC().Format(time.RFC3339),

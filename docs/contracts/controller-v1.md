@@ -826,3 +826,44 @@ result {
   stderr { data: "" truncated: false }
 }
 ```
+
+## 13. Step 12 additive agent sessions, monitoring, and multi-workload dispatch contract
+
+Step 12 ([ADR-009](../adr/0009-agent-sessions-monitoring-and-dispatch.md)) extends the HTTP API (`1.6.0`) and Worker protocol additively while preserving all Step 1–11 canonical `JobSpec` fingerprints, snapshots, artifacts, and legacy Worker compatibility:
+
+- **Durable agent sessions (`POST/GET /v1/agent-sessions`, `GET/PATCH /v1/agent-sessions/{id}`, `POST /v1/agent-sessions/{id}/close`, `POST /v1/agent-sessions/{id}/usage`):** Scoped to `(owner, subject)` with monotonic IDs `AS<n>` and states `ACTIVE`, `IDLE`, `CLOSED`, `EXPIRED`. Creation is idempotent via `X-Fabric-Idempotency-Key` (with `Idempotency-Key` fallback). Updates require `expected_version` (`409 STATE_CONFLICT` on stale writers), bound `state_json` to `16 KiB`, and reject secret-bearing fields (`400 INVALID_ARGUMENT`). Delegated agents require `sessions:write` / `sessions:read` and receive `404` for foreign subjects. Non-delegated owners with `sessions:admin` or `audit:read` may list and inspect any session under their owner namespace; only `sessions:admin` may close another subject's session (`audit:read` alone gets `403 FORBIDDEN`). Listing without `subject` returns the caller's own sessions; inspectors pass `subject=all`. Each subject may hold at most 20 `ACTIVE`/`IDLE` sessions (`409 STATE_CONFLICT` beyond that); old `CLOSED`/`EXPIRED` sessions lose `state_json` and, when unreferenced, are deleted after the audit retention window.
+- **End-to-end correlation (`X-Fabric-Trace-Id`, `X-Fabric-Session-Id`) and lifecycle telemetry:** `trace_id` (`^tr_[0-9a-f]{16,32}$`) propagates across HTTP, PostgreSQL (`agent_sessions`, `jobs`, `approvals`, `job_telemetry`, `audit_events`), `WorkOffer.trace_id`, and one structured JSON Controller log line per HTTP request (route template, status, duration, request and trace IDs, owner/subject; never credentials or bodies). Every job state transition stamps `jobs.updated_at`, and terminal states stamp `completed_at` and the telemetry `terminal_state`/`error_code`. Worker-reported timings are clamped to 24 hours. Workers additively report `AttemptTimings` (`staging_ms`, `runtime_ms`, `checkpoint_ms`) on `ReportResultRequest` and `CommitCheckpointRequest`; legacy Workers omitting `timings` remain fully compatible.
+- **Owner-scoped monitoring (`GET /v1/monitoring/summary`, `GET /v1/monitoring/jobs/{id}/timeline`):** Restricted to non-delegated owners holding `monitoring:read` or `audit:read`. Aggregates active devices, queue depth, completion/failure/interruption counts, p50/p95 durations (over jobs in which each phase happened, including `0 ms` samples), preserved checkpoint progress (each job's highest committed checkpoint), and optional caller-reported usage (`caller_reported: true`). A timeline returns the newest 100 audit events linked to the job, its attempts, approval, and snapshot in chronological order; other jobs sharing a trace or session never appear.
+- **Controlled multi-workload agent dispatch:** Delegated callers may submit bounded `batch` and `gpu_demo` jobs when explicitly allowed by `delegation.preapproved_profiles` (or fail closed with `403 APPROVAL_REQUIRED` when in `requestable_profiles` and `403 FORBIDDEN` when prohibited) within delegation CPU/memory/timeout ceilings.
+
+```textproto ClaimWorkResponse
+offer {
+  attempt { job_id: "J7" attempt_id: "A7" fencing_token: 1 }
+  job {
+    command_id: "batch"
+    arguments: "10000"
+    workspace_id: "demo"
+    requirements { logical_cpu_cores: 1 memory_mib: 64 os: OPERATING_SYSTEM_ANY architecture: ARCHITECTURE_ANY }
+    timeout_seconds: 300
+    retry_policy { max_execution_attempts: 1 retry_on_failure: false retry_on_loss: false }
+    checkpoint_policy { version: 1 format_version: 1 runtime_version: 1 }
+  }
+  offer { expires_at { seconds: 1798624810 } remaining_ms: 10000 }
+  trace_id: "tr_0123456789abcdef"
+}
+```
+
+```textproto ReportResultRequest
+attempt { job_id: "J7" attempt_id: "A7" fencing_token: 1 }
+result {
+  outcome: RESULT_OUTCOME_EXITED
+  exit_code: 0
+  stdout { data: "{\"processed_records\":10000}" truncated: false }
+  stderr { data: "" truncated: false }
+}
+timings {
+  staging_ms: 0
+  runtime_ms: 2500
+  checkpoint_ms: 0
+}
+```

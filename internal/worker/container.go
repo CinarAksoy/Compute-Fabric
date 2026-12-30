@@ -43,9 +43,10 @@ func (w *Worker) handleGoTest(
 		return
 	}
 
+	stageStart := execution.Clock()
 	staged, stageErr := w.stageSnapshot(runCtx, ref, offer.Job.Snapshot, liveUntil, ownerInterrupted)
 	if stageErr != nil {
-		slog.Warn("go-test snapshot staging failed before launch", "attempt", ref.AttemptId, "error", stageErr.Error())
+		slog.Warn("go-test snapshot staging failed before launch", "attempt", ref.AttemptId, "trace_id", offer.GetTraceId(), "error", stageErr.Error())
 		if ownerInterrupted.Load() && w.Idle != nil {
 			w.Idle.Reset(execution.Clock())
 		}
@@ -58,6 +59,7 @@ func (w *Worker) handleGoTest(
 		w.declineWithDetail(ref, declineReason, sanitizeDetail(stageErr))
 		return
 	}
+	stagingMS := uint64(max((execution.Clock() - stageStart).Milliseconds(), 0))
 	defer staged.Cleanup()
 
 	cguard := execution.ContainerGuard{
@@ -143,7 +145,14 @@ func (w *Worker) handleGoTest(
 		outcome.LocalStopReason = nil
 		cancel()
 		<-renewed
-		report := &pb.ReportResultRequest{Attempt: ref, Result: outcome}
+		report := &pb.ReportResultRequest{
+			Attempt: ref,
+			Result:  outcome,
+			Timings: &pb.AttemptTimings{
+				StagingMs: stagingMS,
+				RuntimeMs: uint64(max(cRes.Elapsed.Milliseconds(), 0)),
+			},
+		}
 		data, err := proto.Marshal(report)
 		if err != nil || localstate.Write(w.pendingPath(), data) != nil {
 			w.unsafe.Store(true)
@@ -244,7 +253,14 @@ func (w *Worker) handleGoTest(
 	cancel()
 	<-renewed
 
-	report := &pb.ReportResultRequest{Attempt: ref, Result: outcome}
+	report := &pb.ReportResultRequest{
+		Attempt: ref,
+		Result:  outcome,
+		Timings: &pb.AttemptTimings{
+			StagingMs: stagingMS,
+			RuntimeMs: uint64(max(cRes.Elapsed.Milliseconds(), 0)),
+		},
+	}
 	data, err := proto.Marshal(report)
 	if err != nil || localstate.Write(w.pendingPath(), data) != nil {
 		w.unsafe.Store(true)

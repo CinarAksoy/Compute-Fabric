@@ -37,6 +37,7 @@ func offer(ctx context.Context, tx pgx.Tx, j Job, a Attempt, now time.Time) (*pb
 		SelectedGpuId:       a.GPU,
 		ResumeCheckpoint:    resume,
 		SelectedImageDigest: a.ImageDigest,
+		TraceId:             j.TraceID,
 	}}}, nil
 }
 
@@ -171,10 +172,10 @@ func (s *Store) Claim(ctx context.Context, w identity.Worker, r *pb.ClaimWorkReq
 			return scheduler.Precondition()
 		}
 		a = Attempt{Job: j.ID, Device: w.ID, Fence: j.Fence + 1, State: "OFFERED", Expires: now.Add(scheduler.OfferDuration), GPU: selected, ResumeCheckpoint: j.CurrentCheckpoint, ProfileRevision: selectedRev, ImageDigest: selectedImage}
-		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id,resume_checkpoint,profile_revision,image_digest) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU, a.ResumeCheckpoint, a.ProfileRevision, a.ImageDigest).Scan(&a.ID); err != nil {
+		if err = tx.QueryRow(ctx, "INSERT INTO attempts(job,device,fence,state,expires,selected_gpu_id,resume_checkpoint,profile_revision,image_digest,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id", a.Job, a.Device, a.Fence, a.State, a.Expires, a.GPU, a.ResumeCheckpoint, a.ProfileRevision, a.ImageDigest, now).Scan(&a.ID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET latest=$1,fence=$2,state='LEASED',pause_reason=NULL,unavailable_reason=NULL WHERE id=$3", a.ID, a.Fence, j.ID); err != nil {
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET latest=$1,fence=$2,state='LEASED',pause_reason=NULL,unavailable_reason=NULL,updated_at=$3 WHERE id=$4", a.ID, a.Fence, now, j.ID); err != nil {
 			return err
 		}
 		out, err = offer(ctx, tx, j, a, now)
@@ -258,12 +259,24 @@ func (s *Store) Accept(ctx context.Context, w identity.Worker, r *pb.AcceptAttem
 			return scheduler.Precondition()
 		}
 		a.Expires = now.Add(scheduler.LeaseDuration)
-		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='RUNNING',expires=$1 WHERE id=$2", a.Expires, a.ID); err != nil {
+		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='RUNNING',expires=$1,started_at=$2 WHERE id=$3", a.Expires, now, a.ID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET state='RUNNING',used=used+1 WHERE id=$1", j.ID); err != nil {
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET state='RUNNING',used=used+1,updated_at=$1 WHERE id=$2", now, j.ID); err != nil {
 			return err
 		}
+		if err = updateTelemetryOnAccept(ctx, tx, now, j, w.ID); err != nil {
+			return err
+		}
+		traceStr := ""
+		if j.TraceID != nil {
+			traceStr = *j.TraceID
+		}
+		recordAuditEvent(ctx, tx, now, AuditInput{
+			ActorType: "worker", Owner: j.Owner, Subject: j.Subject,
+			Action: "attempt.accept", ResourceID: ID("J", j.ID), Outcome: "RUNNING",
+			Detail: ID("A", a.ID) + " on " + ID("W", w.ID), SessionID: j.SessionID, TraceID: traceStr,
+		})
 		out = &pb.AcceptAttemptResponse{Grant: scheduler.Grant(a.Expires, now, scheduler.LeaseDuration), PauseRequested: j.PauseRequested}
 		return nil
 	})
@@ -314,8 +327,10 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 		var unavailable *string
 		stagingFailures := j.StagingFailures
 		var failureDetail *string
+		var transition jobTransition
 		if r.Reason == pb.DeclineReason_DECLINE_REASON_JOB_CANCELLED || j.CancelRequested {
 			nextJobState = "CANCELLED"
+			transition.ErrorCode = "CANCELLED_BEFORE_LAUNCH"
 		} else if r.Reason == pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE {
 			nextJobState = "PAUSED"
 			reason := "MANUAL"
@@ -334,13 +349,21 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 			if stagingFailures >= scheduler.MaxStagingFailures {
 				nextJobState = "FAILED"
 				failureDetail = &detail
+				transition.ErrorCode = r.Reason.String()[len("DECLINE_REASON_"):]
 			}
 		} else if j.PauseRequested {
 			nextJobState = "PAUSED"
 			reason := "MANUAL"
 			pauseReason = &reason
+			// The attempt never launched, so no checkpoint commit counts this pause.
+			transition.Interruption = "MANUAL"
+		} else if r.Reason == pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY {
+			// LOCAL_POLICY is the Worker's owner-priority decline (owner activity,
+			// emergency stop, or another local policy), so this approximates
+			// owner-activity interruptions.
+			transition.Interruption = "OWNER_ACTIVITY"
 		}
-		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='DECLINED',decline=$1,decline_detail=$2,ack_job=$3 WHERE id=$4", int32(r.Reason), r.Detail, nextJobState, a.ID); err != nil {
+		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='DECLINED',decline=$1,decline_detail=$2,ack_job=$3,completed_at=$4 WHERE id=$5", int32(r.Reason), r.Detail, nextJobState, now, a.ID); err != nil {
 			return err
 		}
 		if nextJobState == "CANCELLED" {
@@ -353,6 +376,9 @@ func (s *Store) Reject(ctx context.Context, w identity.Worker, r *pb.RejectAttem
 			_, err = tx.Exec(ctx, "UPDATE jobs SET state='QUEUED',used=$1,staging_failures=$2 WHERE id=$3", j.Used, stagingFailures, j.ID)
 		}
 		if err != nil {
+			return err
+		}
+		if err = touchJobTransition(ctx, tx, now, j, nextJobState, transition); err != nil {
 			return err
 		}
 		out = &pb.RejectAttemptResponse{JobState: scheduler.JobState(nextJobState), AttemptState: scheduler.AttemptState("DECLINED")}
@@ -413,7 +439,7 @@ func (s *Store) BeginCheckpoint(ctx context.Context, w identity.Worker, r *pb.Be
 				if _, err = tx.Exec(ctx, "UPDATE attempts SET pause_reason='MANUAL' WHERE id=$1", a.ID); err != nil {
 					return err
 				}
-				if _, err = tx.Exec(ctx, "UPDATE jobs SET pause_reason='MANUAL' WHERE id=$1", j.ID); err != nil {
+				if _, err = tx.Exec(ctx, "UPDATE jobs SET pause_reason='MANUAL', updated_at=$1 WHERE id=$2", now, j.ID); err != nil {
 					return err
 				}
 			}
@@ -432,6 +458,9 @@ func (s *Store) BeginCheckpoint(ctx context.Context, w identity.Worker, r *pb.Be
 			return err
 		}
 		if _, err = tx.Exec(ctx, "UPDATE jobs SET state='CHECKPOINTING', pause_reason=$1 WHERE id=$2", reason, j.ID); err != nil {
+			return err
+		}
+		if err = touchJobTransition(ctx, tx, now, j, "CHECKPOINTING", jobTransition{}); err != nil {
 			return err
 		}
 		out = &pb.BeginCheckpointResponse{
@@ -472,6 +501,7 @@ func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.C
 		canonical.ProtoReflect().SetUnknown(nil)
 		canonical.Attempt.ProtoReflect().SetUnknown(nil)
 		canonical.Manifest.ProtoReflect().SetUnknown(nil)
+		canonical.Timings = nil
 		if a.State == "CHECKPOINTED" {
 			var saved pb.CommitCheckpointRequest
 			if err = proto.Unmarshal(a.CheckpointPayload, &saved); err != nil {
@@ -557,19 +587,33 @@ func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.C
 		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='CHECKPOINTED', committed_checkpoint=$1, pause_reason=$2, checkpoint_payload=$3, ack_job='PAUSED' WHERE id=$4",
-			cp.ID, effectiveReason, payload, a.ID); err != nil {
+		stageMS, runMS, cpMS := attemptTimings(r.Timings)
+		if _, err = tx.Exec(ctx, "UPDATE attempts SET state='CHECKPOINTED', committed_checkpoint=$1, pause_reason=$2, checkpoint_payload=$3, ack_job='PAUSED', completed_at=$4, staging_ms=$5, runtime_ms=$6, checkpoint_ms=$7 WHERE id=$8",
+			cp.ID, effectiveReason, payload, now, stageMS, runMS, cpMS, a.ID); err != nil {
 			return err
 		}
 		// Atomically update checkpoint pointer, refund current execution charge once,
 		// clear pending pause flag, and release live slot indexes.
 		if _, err = tx.Exec(ctx, `UPDATE jobs SET state='PAUSED', used=used-1, current_checkpoint=$1,
 			pause_reason=$2, pause_requested=false, pause_requested_attempt=NULL,
-			pause_count=pause_count+1, zero_progress_pauses=$3, unavailable_reason=NULL
-			WHERE id=$4`,
-			cp.ID, effectiveReason, zeroProgress, j.ID); err != nil {
+			pause_count=pause_count+1, zero_progress_pauses=$3, unavailable_reason=NULL, updated_at=$4
+			WHERE id=$5`,
+			cp.ID, effectiveReason, zeroProgress, now, j.ID); err != nil {
 			return err
 		}
+		if err = updateTelemetryOnCheckpoint(ctx, tx, now, j, w.ID, effectiveReason, cp.ProcessedRecords, cp.TotalRecords, r.Timings); err != nil {
+			return err
+		}
+		traceStr := ""
+		if j.TraceID != nil {
+			traceStr = *j.TraceID
+		}
+		recordAuditEvent(ctx, tx, now, AuditInput{
+			ActorType: "worker", Owner: j.Owner, Subject: j.Subject,
+			Action: "checkpoint.commit", ResourceID: ID("J", j.ID), Outcome: effectiveReason,
+			Detail: ID("C", cp.ID), SessionID: j.SessionID, TraceID: traceStr,
+			Metadata: map[string]any{"processed_records": cp.ProcessedRecords, "total_records": cp.TotalRecords, "generation": cp.Generation},
+		})
 		out = &pb.CommitCheckpointResponse{
 			Replayed:     false,
 			JobState:     pb.JobState_JOB_STATE_PAUSED,
@@ -688,25 +732,49 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE attempts SET state=$1,result=$2,ack_job=$3 WHERE id=$4", attemptState, payload, jobState, a.ID); err != nil {
+		stageMS, runMS, cpMS := attemptTimings(r.Timings)
+		if r.Timings == nil && a.StartedAt != nil {
+			runMS = max(now.Sub(*a.StartedAt).Milliseconds(), 0)
+		}
+		if _, err = tx.Exec(ctx, "UPDATE attempts SET state=$1,result=$2,ack_job=$3,completed_at=$4,staging_ms=$5,runtime_ms=$6,checkpoint_ms=$7 WHERE id=$8", attemptState, payload, jobState, now, stageMS, runMS, cpMS, a.ID); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL,failure_detail=$2,cancellation_outcome=COALESCE($3, cancellation_outcome) WHERE id=$4", jobState, result.FailureDetail, cancelOutcome, j.ID); err != nil {
+		var completedAt *time.Time
+		if jobState == "SUCCEEDED" || jobState == "FAILED" || jobState == "LOST" || jobState == "CANCELLED" {
+			completedAt = &now
+		}
+		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL,failure_detail=$2,cancellation_outcome=COALESCE($3, cancellation_outcome),updated_at=$4,completed_at=COALESCE($5, completed_at) WHERE id=$6", jobState, result.FailureDetail, cancelOutcome, now, completedAt, j.ID); err != nil {
 			return err
 		}
+		if err = updateTelemetryOnReport(ctx, tx, now, j, a, jobState, r.Result.Outcome, r.Timings); err != nil {
+			return err
+		}
+		traceStr := ""
+		if j.TraceID != nil {
+			traceStr = *j.TraceID
+		}
+		pa := ""
+		if j.ProjectAlias != nil {
+			pa = *j.ProjectAlias
+		}
+		recordAuditEvent(ctx, tx, now, AuditInput{
+			ActorType: "worker", Owner: j.Owner, Subject: j.Subject,
+			Action: "attempt.report", ResourceID: ID("J", j.ID), Outcome: jobState,
+			Detail: ID("A", a.ID) + " " + attemptState, ProjectAlias: pa, SessionID: j.SessionID, TraceID: traceStr,
+		})
 		if cancelOutcome != nil {
-			pa := ""
-			if j.ProjectAlias != nil {
-				pa = *j.ProjectAlias
-			}
 			recordAuditEvent(ctx, tx, now, AuditInput{
 				ActorType: "worker", Owner: j.Owner, Subject: j.Subject,
 				Action: "job.cancel_resolved", ResourceID: ID("J", j.ID), Outcome: *cancelOutcome,
-				Detail: ID("A", a.ID), ProjectAlias: pa,
+				Detail: ID("A", a.ID), ProjectAlias: pa, SessionID: j.SessionID, TraceID: traceStr,
 			})
 		}
 		if len(committedArtifactIDs) > 0 {
-			recordAudit(ctx, tx, now, "worker", j.Owner, j.Subject, "artifacts.commit_with_result", ID("A", a.ID), attemptState, "")
+			recordAuditEvent(ctx, tx, now, AuditInput{
+				ActorType: "worker", Owner: j.Owner, Subject: j.Subject,
+				Action: "artifacts.commit_with_result", ResourceID: ID("A", a.ID), Outcome: attemptState,
+				ProjectAlias: pa, SessionID: j.SessionID, TraceID: traceStr,
+			})
 		}
 		out = &pb.ReportResultResponse{JobState: scheduler.JobState(jobState), AttemptState: scheduler.AttemptState(attemptState)}
 		return nil

@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/client"
+	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/gotest"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/workspace"
@@ -68,7 +69,7 @@ func NewServer(cfg *Config, logger *slog.Logger) (*Server, error) {
 	srv.mcp = mcp.NewServer(&mcp.Implementation{
 		Name:    "compute-fabric-mcp",
 		Title:   "Compute Fabric Delegated MCP Server",
-		Version: "0.11.0",
+		Version: "0.12.0",
 	}, &mcp.ServerOptions{
 		Logger:       logger,
 		Instructions: srv.buildInstructions(),
@@ -123,6 +124,9 @@ func deriveKey(prefix, opID string) string {
 func (s *Server) wrap(name string, fn func(ctx context.Context, corrID string, raw json.RawMessage) (any, *ErrorDetail)) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		corrID := newCorrelationID()
+		// Every tool call gets its own trace so jobs submitted in one long
+		// session never share a trace; session_id links them instead.
+		traceID := scheduler.NewTraceID()
 		select {
 		case s.sem <- struct{}{}:
 			defer func() { <-s.sem }()
@@ -144,7 +148,7 @@ func (s *Server) wrap(name string, fn func(ctx context.Context, corrID string, r
 		}
 
 		timeout := time.Duration(s.cfg.Limits.DefaultRequestTimeoutSecond) * time.Second
-		callCtx, cancel := context.WithTimeout(ctx, timeout)
+		callCtx, cancel := context.WithTimeout(client.WithTraceID(ctx, traceID), timeout)
 		defer cancel()
 
 		var rawArgs json.RawMessage
@@ -157,10 +161,10 @@ func (s *Server) wrap(name string, fn func(ctx context.Context, corrID string, r
 		if errDetail != nil {
 			tok, _ := s.cfg.ReadToken()
 			errDetail.Message = RedactMessage(errDetail.Message, tok)
-			s.logger.Info("mcp tool denied or failed", "tool", name, "correlation_id", corrID, "code", errDetail.Code, "elapsed_ms", elapsed.Milliseconds())
+			s.logger.Info("mcp tool denied or failed", "tool", name, "correlation_id", corrID, "trace_id", traceID, "code", errDetail.Code, "elapsed_ms", elapsed.Milliseconds())
 			return s.errorResult(corrID, errDetail), nil
 		}
-		s.logger.Info("mcp tool completed", "tool", name, "correlation_id", corrID, "elapsed_ms", elapsed.Milliseconds())
+		s.logger.Info("mcp tool completed", "tool", name, "correlation_id", corrID, "trace_id", traceID, "elapsed_ms", elapsed.Milliseconds())
 		return s.okResult(corrID, payload), nil
 	}
 }
@@ -286,10 +290,10 @@ func mapClientError(err error) *ErrorDetail {
 }
 
 func (s *Server) registerTools() {
-	// Strictly 9 bounded tools. No shell, arbitrary file-read, profile-editing, or approval-decision tool.
+	// Strictly 11 bounded tools. No shell, arbitrary file-read, profile-editing, or approval-decision tool.
 	s.mcp.AddTool(&mcp.Tool{
 		Name:        "fabric_discover_profiles",
-		Description: "Read-only discovery and route recommendation for running isolated Linux Go tests (go-test profile) on Compute Fabric. Returns safe project aliases and selection modes, permitted Workers, profile revisions, effective limits, availability, and whether to run locally or via Fabric without uploading files or creating jobs.",
+		Description: "Read-only discovery and route recommendation for running isolated Linux Go tests (go-test profile), checkpointable batch jobs, or NVIDIA GPU jobs (gpu_demo) on Compute Fabric. Returns safe project aliases and selection modes, permitted Workers, profile revisions, effective limits, availability, and whether to run locally or via Fabric without uploading files or creating jobs.",
 		InputSchema: schemaDiscoverProfiles,
 	}, s.wrap("fabric_discover_profiles", s.handleDiscoverProfiles))
 
@@ -340,6 +344,18 @@ func (s *Server) registerTools() {
 		Description: "Check the caller-scoped status of an approval request (PENDING, APPROVED, DENIED, EXPIRED, CONSUMED, or REVOKED). Never bypass a DENIED or EXPIRED decision.",
 		InputSchema: schemaGetApproval,
 	}, s.wrap("fabric_get_approval", s.handleGetApproval))
+
+	s.mcp.AddTool(&mcp.Tool{
+		Name:        "fabric_session",
+		Description: "Create, inspect, update (with optimistic locking), close, recover across restarts, or record caller-reported model usage on a Controller-backed durable agent session (AS<n>).",
+		InputSchema: schemaSession,
+	}, s.wrap("fabric_session", s.handleSession))
+
+	s.mcp.AddTool(&mcp.Tool{
+		Name:        "fabric_submit_job",
+		Description: "Submit a bounded checkpointable batch job or NVIDIA GPU gpu_demo job under delegated permissions, resource ceilings, and an optional durable agent session_id.",
+		InputSchema: schemaSubmitJob,
+	}, s.wrap("fabric_submit_job", s.handleSubmitJob))
 }
 
 // --- Tool 1: fabric_discover_profiles ---
@@ -370,8 +386,8 @@ func (s *Server) handleDiscoverProfiles(ctx context.Context, corrID string, raw 
 	if in.LocalArch != "" && in.LocalArch != "AMD64" && in.LocalArch != "ARM64" && in.LocalArch != "UNKNOWN" {
 		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "local_arch must be AMD64, ARM64, or UNKNOWN", Guidance: "repair_inputs"}
 	}
-	if in.WorkloadKind != "" && in.WorkloadKind != "go-test" && in.WorkloadKind != "docs" && in.WorkloadKind != "shell" && in.WorkloadKind != "gpu" && in.WorkloadKind != "other" {
-		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "workload_kind must be go-test, docs, shell, gpu, or other", Guidance: "repair_inputs"}
+	if in.WorkloadKind != "" && in.WorkloadKind != "go-test" && in.WorkloadKind != "batch" && in.WorkloadKind != "gpu_demo" && in.WorkloadKind != "docs" && in.WorkloadKind != "shell" && in.WorkloadKind != "gpu" && in.WorkloadKind != "other" {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "workload_kind must be go-test, batch, gpu_demo, docs, shell, gpu, or other", Guidance: "repair_inputs"}
 	}
 
 	discStart := time.Now()
@@ -439,7 +455,16 @@ func (s *Server) handleDiscoverProfiles(ctx context.Context, corrID string, raw 
 			})
 			continue
 		}
-		if d.Capabilities == nil || d.Capabilities.Container == nil || len(d.Capabilities.Container.Profiles) == 0 {
+		hasContainer := d.Capabilities != nil && d.Capabilities.Container != nil && len(d.Capabilities.Container.Profiles) > 0
+		hasBatch := d.Capabilities != nil && d.Capabilities.Checkpoint != nil && d.Capabilities.Checkpoint.Version == scheduler.CheckpointVersion && deviceSupportsCommand(d.Capabilities, "batch")
+		hasGPU := d.Capabilities != nil && d.Capabilities.GPU != nil && d.Capabilities.GPU.Version == scheduler.GPUVersion && len(d.Capabilities.GPU.Devices) > 0 && deviceSupportsCommand(d.Capabilities, "gpu_demo")
+
+		wantWorkload := in.ProfileID
+		if wantWorkload == "" && (in.WorkloadKind == "batch" || in.WorkloadKind == "gpu_demo") {
+			wantWorkload = in.WorkloadKind
+		}
+
+		if !hasContainer && !hasBatch && !hasGPU {
 			targets = append(targets, DiscoveredProfileTarget{
 				DeviceID:           d.DeviceID,
 				DisplayName:        d.DisplayName,
@@ -450,66 +475,170 @@ func (s *Server) handleDiscoverProfiles(ctx context.Context, corrID string, raw 
 				SlotReserved:       d.SlotReserved,
 				HostOS:             hostOS,
 				HostArch:           hostArch,
-				Reason:             "device does not advertise verified container profiles",
+				Reason:             "device does not advertise verified container, batch, or GPU capabilities",
 			})
 			continue
 		}
 		matchedAny := false
-		for _, p := range d.Capabilities.Container.Profiles {
-			if in.ProfileID != "" && p.ProfileID != in.ProfileID {
-				continue
+		if hasContainer {
+			for _, p := range d.Capabilities.Container.Profiles {
+				if wantWorkload != "" && p.ProfileID != wantWorkload {
+					continue
+				}
+				if in.TargetOS != "" && p.TargetOS != in.TargetOS {
+					continue
+				}
+				if in.TargetArch != "" && p.TargetArch != in.TargetArch {
+					continue
+				}
+				matchedAny = true
+				st := "READY"
+				reason := ""
+				if d.Availability == "BUSY" || d.SlotReserved {
+					st = "BUSY"
+					reason = "worker slot is currently occupied"
+				} else if d.Availability != "READY" {
+					st = "BUSY"
+					reason = "worker availability is " + d.Availability
+				} else {
+					eligibleCount++
+				}
+				effCPU := min(p.MaxCPUCores, s.cfg.Limits.MaxCPUCores)
+				if d.Capabilities.LogicalCPUCores > 0 && d.Capabilities.LogicalCPUCores < effCPU {
+					effCPU = d.Capabilities.LogicalCPUCores
+				}
+				effMem := min(p.MaxMemoryMiB, s.cfg.Limits.MaxMemoryMiB)
+				if d.Capabilities.MemoryMiB > 0 && d.Capabilities.MemoryMiB < effMem {
+					effMem = d.Capabilities.MemoryMiB
+				}
+				effTimeout := min(p.MaxTimeoutSeconds, s.cfg.Limits.MaxTimeoutSeconds)
+				targets = append(targets, DiscoveredProfileTarget{
+					DeviceID:           d.DeviceID,
+					DisplayName:        d.DisplayName,
+					Status:             st,
+					RegistrationStatus: d.RegistrationStatus,
+					Availability:       d.Availability,
+					Fresh:              true,
+					SlotReserved:       d.SlotReserved,
+					HostOS:             hostOS,
+					HostArch:           hostArch,
+					ContainerRuntime:   d.Capabilities.Container.Runtime,
+					ProfileID:          p.ProfileID,
+					ProfileVersion:     p.Version,
+					ProfileRevision:    p.Revision,
+					TargetOS:           p.TargetOS,
+					TargetArch:         p.TargetArch,
+					ImageDigest:        p.ImageDigest,
+					EffectiveMaxCPU:    effCPU,
+					EffectiveMaxMemMiB: effMem,
+					EffectiveMaxSec:    effTimeout,
+					Reason:             reason,
+				})
 			}
-			if in.TargetOS != "" && p.TargetOS != in.TargetOS {
-				continue
+		}
+		if hasBatch && (wantWorkload == "" || wantWorkload == "batch") {
+			if (in.TargetOS == "" || hostOS == in.TargetOS) && (in.TargetArch == "" || hostArch == in.TargetArch) {
+				matchedAny = true
+				st := "READY"
+				reason := ""
+				if d.Availability == "BUSY" || d.SlotReserved {
+					st = "BUSY"
+					reason = "worker slot is currently occupied"
+				} else if d.Availability != "READY" {
+					st = "BUSY"
+					reason = "worker availability is " + d.Availability
+				} else {
+					eligibleCount++
+				}
+				effCPU := s.cfg.Limits.MaxCPUCores
+				if d.Capabilities.LogicalCPUCores > 0 && d.Capabilities.LogicalCPUCores < effCPU {
+					effCPU = d.Capabilities.LogicalCPUCores
+				}
+				effMem := s.cfg.Limits.MaxMemoryMiB
+				if d.Capabilities.MemoryMiB > 0 && d.Capabilities.MemoryMiB < effMem {
+					effMem = d.Capabilities.MemoryMiB
+				}
+				targets = append(targets, DiscoveredProfileTarget{
+					DeviceID:            d.DeviceID,
+					DisplayName:         d.DisplayName,
+					Status:              st,
+					RegistrationStatus:  d.RegistrationStatus,
+					Availability:        d.Availability,
+					Fresh:               true,
+					SlotReserved:        d.SlotReserved,
+					HostOS:              hostOS,
+					HostArch:            hostArch,
+					ProfileID:           "batch",
+					ProfileVersion:      scheduler.CheckpointVersion,
+					TargetOS:            hostOS,
+					TargetArch:          hostArch,
+					EffectiveMaxCPU:     effCPU,
+					EffectiveMaxMemMiB:  effMem,
+					EffectiveMaxSec:     min(uint32(300), s.cfg.Limits.MaxTimeoutSeconds),
+					CheckpointSupported: true,
+					Reason:              reason,
+				})
 			}
-			if in.TargetArch != "" && p.TargetArch != in.TargetArch {
-				continue
+		}
+		if hasGPU && (wantWorkload == "" || wantWorkload == "gpu_demo") {
+			if (in.TargetOS == "" || hostOS == in.TargetOS) && (in.TargetArch == "" || hostArch == in.TargetArch) {
+				var bestVRAM uint32
+				runtimeName := ""
+				for _, g := range d.Capabilities.GPU.Devices {
+					if g.AvailableVRAMMiB > bestVRAM {
+						bestVRAM = g.AvailableVRAMMiB
+						runtimeName = g.Runtime
+					}
+				}
+				matchedAny = true
+				st := "READY"
+				reason := ""
+				if d.Availability == "BUSY" || d.SlotReserved {
+					st = "BUSY"
+					reason = "worker slot is currently occupied"
+				} else if d.Availability != "READY" {
+					st = "BUSY"
+					reason = "worker availability is " + d.Availability
+				} else {
+					eligibleCount++
+				}
+				effCPU := s.cfg.Limits.MaxCPUCores
+				if d.Capabilities.LogicalCPUCores > 0 && d.Capabilities.LogicalCPUCores < effCPU {
+					effCPU = d.Capabilities.LogicalCPUCores
+				}
+				effMem := s.cfg.Limits.MaxMemoryMiB
+				if d.Capabilities.MemoryMiB > 0 && d.Capabilities.MemoryMiB < effMem {
+					effMem = d.Capabilities.MemoryMiB
+				}
+				targets = append(targets, DiscoveredProfileTarget{
+					DeviceID:            d.DeviceID,
+					DisplayName:         d.DisplayName,
+					Status:              st,
+					RegistrationStatus:  d.RegistrationStatus,
+					Availability:        d.Availability,
+					Fresh:               true,
+					SlotReserved:        d.SlotReserved,
+					HostOS:              hostOS,
+					HostArch:            hostArch,
+					ProfileID:           "gpu_demo",
+					ProfileVersion:      scheduler.GPUVersion,
+					TargetOS:            hostOS,
+					TargetArch:          hostArch,
+					EffectiveMaxCPU:     effCPU,
+					EffectiveMaxMemMiB:  effMem,
+					EffectiveMaxSec:     min(uint32(300), s.cfg.Limits.MaxTimeoutSeconds),
+					GPURuntime:          runtimeName,
+					GPUAvailableVRAMMiB: bestVRAM,
+					GPUCount:            len(d.Capabilities.GPU.Devices),
+					Reason:              reason,
+				})
 			}
-			matchedAny = true
-			st := "READY"
-			reason := ""
-			if d.Availability == "BUSY" || d.SlotReserved {
-				st = "BUSY"
-				reason = "worker slot is currently occupied"
-			} else if d.Availability != "READY" {
-				st = "BUSY"
-				reason = "worker availability is " + d.Availability
-			} else {
-				eligibleCount++
-			}
-			effCPU := min(p.MaxCPUCores, s.cfg.Limits.MaxCPUCores)
-			if d.Capabilities.LogicalCPUCores > 0 && d.Capabilities.LogicalCPUCores < effCPU {
-				effCPU = d.Capabilities.LogicalCPUCores
-			}
-			effMem := min(p.MaxMemoryMiB, s.cfg.Limits.MaxMemoryMiB)
-			if d.Capabilities.MemoryMiB > 0 && d.Capabilities.MemoryMiB < effMem {
-				effMem = d.Capabilities.MemoryMiB
-			}
-			effTimeout := min(p.MaxTimeoutSeconds, s.cfg.Limits.MaxTimeoutSeconds)
-			targets = append(targets, DiscoveredProfileTarget{
-				DeviceID:           d.DeviceID,
-				DisplayName:        d.DisplayName,
-				Status:             st,
-				RegistrationStatus: d.RegistrationStatus,
-				Availability:       d.Availability,
-				Fresh:              true,
-				SlotReserved:       d.SlotReserved,
-				HostOS:             hostOS,
-				HostArch:           hostArch,
-				ContainerRuntime:   d.Capabilities.Container.Runtime,
-				ProfileID:          p.ProfileID,
-				ProfileVersion:     p.Version,
-				ProfileRevision:    p.Revision,
-				TargetOS:           p.TargetOS,
-				TargetArch:         p.TargetArch,
-				ImageDigest:        p.ImageDigest,
-				EffectiveMaxCPU:    effCPU,
-				EffectiveMaxMemMiB: effMem,
-				EffectiveMaxSec:    effTimeout,
-				Reason:             reason,
-			})
 		}
 		if !matchedAny {
+			containerRT := ""
+			if d.Capabilities != nil && d.Capabilities.Container != nil {
+				containerRT = d.Capabilities.Container.Runtime
+			}
 			targets = append(targets, DiscoveredProfileTarget{
 				DeviceID:           d.DeviceID,
 				DisplayName:        d.DisplayName,
@@ -520,8 +649,8 @@ func (s *Server) handleDiscoverProfiles(ctx context.Context, corrID string, raw 
 				SlotReserved:       d.SlotReserved,
 				HostOS:             hostOS,
 				HostArch:           hostArch,
-				ContainerRuntime:   d.Capabilities.Container.Runtime,
-				Reason:             "no matching container profile or target platform",
+				ContainerRuntime:   containerRT,
+				Reason:             "no matching execution profile or workload capability",
 			})
 		}
 	}
@@ -860,6 +989,11 @@ func (s *Server) handleSubmitTests(ctx context.Context, corrID string, raw json.
 			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid approval_id.", Guidance: "repair_inputs"}
 		}
 	}
+	if in.SessionID != "" {
+		if _, err := scheduler.ParseSessionID(in.SessionID); err != nil {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid session_id.", Guidance: "repair_inputs"}
+		}
+	}
 
 	cpus := in.CPUCores
 	if cpus == 0 {
@@ -936,6 +1070,9 @@ func (s *Server) handleSubmitTests(ctx context.Context, corrID string, raw json.
 		}
 	}
 
+	// Step 11 go-test submissions bind a session only when the agent names one,
+	// so a closed or expired saved session can never block them.
+	sessionID := in.SessionID
 	sub, err := s.agent.SubmitGoTest(ctx, entry.SubmissionKey, client.GoTestRequest{
 		SnapshotID:     entry.SnapshotID,
 		ManifestDigest: entry.ManifestDigest,
@@ -950,9 +1087,10 @@ func (s *Server) handleSubmitTests(ctx context.Context, corrID string, raw json.
 		MemoryMiB:      entry.MemoryMiB,
 		TimeoutSeconds: entry.TimeoutSeconds,
 		ApprovalID:     entry.ApprovalID,
+		SessionID:      sessionID,
 	})
 	if err != nil {
-		return nil, mapClientError(err)
+		return nil, s.sessionSubmitError(ctx, err, sessionID, true, false)
 	}
 	entry.JobID = sub.JobID
 	_ = s.journal.SaveSubmit(entry)
@@ -1015,15 +1153,37 @@ func (s *Server) handleGetJob(ctx context.Context, corrID string, raw json.RawMe
 		return nil, mapClientError(err)
 	}
 	terminal, delay := suggestedPollDelay(j)
+	nextStep := "poll_job"
+	if terminal {
+		nextStep = "none"
+	} else if j.State == "PAUSED" {
+		if j.ResumeEligible != nil && !*j.ResumeEligible {
+			nextStep = "check_alternate_worker"
+		} else if j.PauseReason == "OWNER_ACTIVITY" {
+			nextStep = "wait_for_owner_idle"
+		} else {
+			nextStep = "resume_job"
+		}
+	} else if j.State == "CHECKPOINTING" {
+		nextStep = "wait_for_owner_idle"
+	}
 	out := GetJobOutput{
 		SchemaVersion:         SchemaVersion,
 		CorrelationID:         corrID,
+		TraceID:               j.TraceID,
 		JobID:                 j.JobID,
 		State:                 j.State,
 		Terminal:              terminal,
 		ProjectAlias:          j.ProjectAlias,
 		ApprovalID:            j.ApprovalID,
+		SessionID:             j.SessionID,
 		ExecutionAttemptsUsed: j.ExecutionAttemptsUsed,
+		PauseReason:           j.PauseReason,
+		PausePending:          j.PausePending,
+		ResumeEligible:        j.ResumeEligible,
+		UnavailableReason:     j.UnavailableReason,
+		CommittedCheckpoint:   j.CurrentCheckpoint,
+		NextStep:              nextStep,
 		CancelPending:         j.CancelPending,
 		CancellationOutcome:   j.CancellationOutcome,
 		FailureDetail:         j.FailureDetail,
@@ -1516,7 +1676,404 @@ func (s *Server) handleGetApproval(ctx context.Context, corrID string, raw json.
 	return out, nil
 }
 
+// --- Tool 10: fabric_session (Step 12) ---
+
+func (s *Server) handleSession(ctx context.Context, corrID string, raw json.RawMessage) (any, *ErrorDetail) {
+	var in SessionInput
+	if err := decodeStrict(raw, &in); err != nil {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid session arguments: " + err.Error(), Guidance: "repair_inputs"}
+	}
+	switch in.Action {
+	case "create":
+		if in.ProjectAlias != "" {
+			if _, _, authErr := s.cfg.AuthorizeRemoteProject(in.ProjectAlias); authErr != nil {
+				return nil, authErr
+			}
+		}
+		opID := in.OperationID
+		if opID == "" {
+			opID = corrID
+		}
+		if !opIDPattern.MatchString(opID) {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid operation_id.", Guidance: "repair_inputs"}
+		}
+		sess, err := s.agent.CreateAgentSession(ctx, deriveKey("mcp-sess", opID), client.CreateAgentSessionRequest{
+			ProjectAlias:     in.ProjectAlias,
+			StateJSON:        in.StateJSON,
+			ExpiresInSeconds: in.ExpiresInSeconds,
+		})
+		if err != nil {
+			return nil, mapClientError(err)
+		}
+		_ = s.journal.SaveActiveSession(&ActiveSessionRecord{
+			SessionID:    sess.SessionID,
+			ProjectAlias: sess.ProjectAlias,
+			TraceID:      sess.TraceID,
+		})
+		return SessionOutput{
+			SchemaVersion: SchemaVersion,
+			CorrelationID: corrID,
+			TraceID:       sess.TraceID,
+			Action:        "create",
+			Session:       sess,
+		}, nil
+
+	case "recover":
+		// Recover active session directly from Controller even if local ephemeral memory/journal is cleared.
+		detail, err := s.agent.RecoverActiveSession(ctx, in.ProjectAlias)
+		if err != nil {
+			return nil, mapClientError(err)
+		}
+		if detail == nil {
+			// Nothing ACTIVE or IDLE remains on the Controller; forget any saved session.
+			_ = s.journal.ClearActiveSession()
+			return SessionOutput{
+				SchemaVersion: SchemaVersion,
+				CorrelationID: corrID,
+				Action:        "recover",
+				Recovered:     false,
+			}, nil
+		}
+		_ = s.journal.SaveActiveSession(&ActiveSessionRecord{
+			SessionID:    detail.SessionID,
+			ProjectAlias: detail.ProjectAlias,
+			TraceID:      detail.TraceID,
+		})
+		return SessionOutput{
+			SchemaVersion: SchemaVersion,
+			CorrelationID: corrID,
+			TraceID:       detail.TraceID,
+			Action:        "recover",
+			Recovered:     true,
+			Detail:        detail,
+		}, nil
+
+	case "get":
+		sid := in.SessionID
+		if sid == "" {
+			if rec, ok, _ := s.journal.LoadActiveSession(); ok {
+				sid = rec.SessionID
+			}
+		}
+		if _, err := scheduler.ParseSessionID(sid); err != nil {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Valid session_id is required.", Guidance: "repair_inputs"}
+		}
+		detail, err := s.agent.GetAgentSession(ctx, sid)
+		if err != nil {
+			var apiErr *client.APIError
+			if errors.As(err, &apiErr) && apiErr.Code == "NOT_FOUND" {
+				s.forgetActiveSession(sid)
+			}
+			return nil, mapClientError(err)
+		}
+		if detail.State == "CLOSED" || detail.State == "EXPIRED" {
+			s.forgetActiveSession(sid)
+		}
+		return SessionOutput{
+			SchemaVersion: SchemaVersion,
+			CorrelationID: corrID,
+			TraceID:       detail.TraceID,
+			Action:        "get",
+			Detail:        detail,
+		}, nil
+
+	case "update":
+		sid := in.SessionID
+		if sid == "" {
+			if rec, ok, _ := s.journal.LoadActiveSession(); ok {
+				sid = rec.SessionID
+			}
+		}
+		if _, err := scheduler.ParseSessionID(sid); err != nil || in.ExpectedVersion < 1 {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Valid session_id and expected_version >= 1 are required.", Guidance: "repair_inputs"}
+		}
+		sess, err := s.agent.UpdateAgentSession(ctx, sid, client.UpdateAgentSessionRequest{
+			ExpectedVersion:  in.ExpectedVersion,
+			State:            in.State,
+			StateJSON:        in.StateJSON,
+			ExtendTTLSeconds: in.ExpiresInSeconds,
+		})
+		if err != nil {
+			return nil, mapClientError(err)
+		}
+		return SessionOutput{
+			SchemaVersion: SchemaVersion,
+			CorrelationID: corrID,
+			TraceID:       sess.TraceID,
+			Action:        "update",
+			Session:       sess,
+		}, nil
+
+	case "close":
+		sid := in.SessionID
+		if sid == "" {
+			if rec, ok, _ := s.journal.LoadActiveSession(); ok {
+				sid = rec.SessionID
+			}
+		}
+		if _, err := scheduler.ParseSessionID(sid); err != nil {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Valid session_id is required.", Guidance: "repair_inputs"}
+		}
+		sess, err := s.agent.CloseAgentSession(ctx, sid, in.Reason)
+		if err != nil {
+			return nil, mapClientError(err)
+		}
+		_ = s.journal.ClearActiveSession()
+		return SessionOutput{
+			SchemaVersion: SchemaVersion,
+			CorrelationID: corrID,
+			TraceID:       sess.TraceID,
+			Action:        "close",
+			Session:       sess,
+		}, nil
+
+	case "record_usage":
+		sid := in.SessionID
+		if sid == "" {
+			if rec, ok, _ := s.journal.LoadActiveSession(); ok {
+				sid = rec.SessionID
+			}
+		}
+		if _, err := scheduler.ParseSessionID(sid); err != nil || in.Model == "" {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Valid session_id and model are required.", Guidance: "repair_inputs"}
+		}
+		usage, err := s.agent.RecordSessionUsage(ctx, sid, client.RecordUsageRequest{
+			JobID:            in.JobID,
+			Model:            in.Model,
+			InputTokens:      in.InputTokens,
+			OutputTokens:     in.OutputTokens,
+			EstimatedCostUSD: in.EstimatedCostUSD,
+		})
+		if err != nil {
+			return nil, mapClientError(err)
+		}
+		return SessionOutput{
+			SchemaVersion: SchemaVersion,
+			CorrelationID: corrID,
+			TraceID:       usage.TraceID,
+			Action:        "record_usage",
+			Usage:         usage,
+		}, nil
+
+	default:
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Unsupported session action.", Guidance: "repair_inputs"}
+	}
+}
+
+// --- Tool 11: fabric_submit_job (Step 12 multi-workload dispatch) ---
+
+func (s *Server) handleSubmitJob(ctx context.Context, corrID string, raw json.RawMessage) (any, *ErrorDetail) {
+	var in SubmitJobInput
+	if err := decodeStrict(raw, &in); err != nil {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid submit_job arguments: " + err.Error(), Guidance: "repair_inputs"}
+	}
+	if !opIDPattern.MatchString(in.OperationID) {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid operation_id.", Guidance: "repair_inputs"}
+	}
+	if in.CommandID != "batch" && in.CommandID != "gpu_demo" {
+		return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "command_id must be batch or gpu_demo.", Guidance: "repair_inputs"}
+	}
+	if in.SessionID != "" {
+		if _, err := scheduler.ParseSessionID(in.SessionID); err != nil {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "Invalid session_id.", Guidance: "repair_inputs"}
+		}
+	}
+
+	cpus := in.CPUCores
+	if cpus == 0 {
+		cpus = 1
+	}
+	mem := in.MemoryMiB
+	timeout := in.TimeoutSeconds
+	switch in.CommandID {
+	case "batch":
+		if in.Records < 1 || in.Records > 1000000 {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "batch requires records in 1..1000000.", Guidance: "repair_inputs"}
+		}
+		if _, err := demo.BatchArguments([]string{fmt.Sprintf("%d", in.Records)}); err != nil {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: err.Error(), Guidance: "repair_inputs"}
+		}
+		if mem == 0 {
+			mem = 64
+		}
+		if timeout == 0 {
+			timeout = min(uint32(300), s.cfg.Limits.MaxTimeoutSeconds)
+		}
+	case "gpu_demo":
+		if in.Elements < 1 || in.Elements > 1000000 || in.Rounds < 1 || in.Rounds > 1000 {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: "gpu_demo requires elements in 1..1000000 and rounds in 1..1000.", Guidance: "repair_inputs"}
+		}
+		if _, _, err := demo.GPUArguments([]string{fmt.Sprintf("%d", in.Elements), fmt.Sprintf("%d", in.Rounds)}); err != nil {
+			return nil, &ErrorDetail{Code: "INVALID_ARGUMENT", Message: err.Error(), Guidance: "repair_inputs"}
+		}
+		if mem == 0 {
+			mem = 256
+		}
+		if timeout == 0 {
+			timeout = min(uint32(60), s.cfg.Limits.MaxTimeoutSeconds)
+		}
+		if in.MinVRAMMiB == 0 {
+			in.MinVRAMMiB = scheduler.MinGPUVRAM
+		}
+	}
+	if cpus > s.cfg.Limits.MaxCPUCores || mem > s.cfg.Limits.MaxMemoryMiB || timeout > s.cfg.Limits.MaxTimeoutSeconds {
+		return nil, &ErrorDetail{
+			Code:     "FORBIDDEN",
+			Message:  fmt.Sprintf("Requested limits (%d CPU, %d MiB, %ds) exceed owner-configured maximums (%d CPU, %d MiB, %ds).", cpus, mem, timeout, s.cfg.Limits.MaxCPUCores, s.cfg.Limits.MaxMemoryMiB, s.cfg.Limits.MaxTimeoutSeconds),
+			Guidance: "repair_inputs",
+		}
+	}
+
+	explicitSession := in.SessionID != ""
+	sessionID := in.SessionID
+	if !explicitSession {
+		if rec, ok, _ := s.journal.LoadActiveSession(); ok && rec.SessionID != "" {
+			sessionID = rec.SessionID
+		}
+	}
+
+	entry, found, jerr := s.journal.LoadJobSubmit(in.OperationID)
+	if jerr != nil {
+		return nil, &ErrorDetail{Code: "INTERNAL_ERROR", Message: jerr.Error(), Guidance: "do_not_retry"}
+	}
+	if found {
+		if entry.CommandID != in.CommandID || entry.Records != in.Records || entry.Elements != in.Elements || entry.Rounds != in.Rounds ||
+			entry.MinVRAMMiB != in.MinVRAMMiB || entry.CPUCores != cpus || entry.MemoryMiB != mem || entry.TimeoutSeconds != timeout {
+			return nil, &ErrorDetail{Code: "IDEMPOTENCY_CONFLICT", Message: "operation_id is already bound to different job submission inputs.", Guidance: "repair_inputs"}
+		}
+		if entry.JobID != "" {
+			return SubmitJobOutput{
+				SchemaVersion:        SchemaVersion,
+				CorrelationID:        corrID,
+				OperationID:          entry.OperationID,
+				SubmissionKey:        entry.SubmissionKey,
+				CommandID:            entry.CommandID,
+				SessionID:            entry.SessionID,
+				JobID:                entry.JobID,
+				Replayed:             true,
+				SuggestedPollDelayMS: 1000,
+			}, nil
+		}
+		// No job exists yet, so bind the retry to the session in effect now
+		// (a dead saved session has been cleared by then).
+		if entry.SessionID != sessionID {
+			entry.SessionID = sessionID
+			_ = s.journal.SaveJobSubmit(entry)
+		}
+	} else {
+		entry = &JobSubmitJournalEntry{
+			OperationID:    in.OperationID,
+			SubmissionKey:  deriveKey("mcp-job", in.OperationID),
+			CommandID:      in.CommandID,
+			SessionID:      sessionID,
+			Records:        in.Records,
+			Elements:       in.Elements,
+			Rounds:         in.Rounds,
+			MinVRAMMiB:     in.MinVRAMMiB,
+			CPUCores:       cpus,
+			MemoryMiB:      mem,
+			TimeoutSeconds: timeout,
+		}
+		if err := s.journal.SaveJobSubmit(entry); err != nil {
+			return nil, &ErrorDetail{Code: "INTERNAL_ERROR", Message: "Cannot persist local job submission journal.", Guidance: "do_not_retry"}
+		}
+	}
+
+	var (
+		sub *client.SubmitJobResponse
+		err error
+	)
+	if in.CommandID == "batch" {
+		sub, err = s.agent.SubmitBatch(ctx, entry.SubmissionKey, client.BatchRequest{
+			Records:        entry.Records,
+			CPUCores:       entry.CPUCores,
+			MemoryMiB:      entry.MemoryMiB,
+			TimeoutSeconds: entry.TimeoutSeconds,
+			SessionID:      entry.SessionID,
+		})
+	} else {
+		sub, err = s.agent.SubmitGPUDemo(ctx, entry.SubmissionKey, client.GPUDemoRequest{
+			Elements:       entry.Elements,
+			Rounds:         entry.Rounds,
+			MinVRAMMiB:     entry.MinVRAMMiB,
+			CPUCores:       entry.CPUCores,
+			MemoryMiB:      entry.MemoryMiB,
+			TimeoutSeconds: entry.TimeoutSeconds,
+			SessionID:      entry.SessionID,
+		})
+	}
+	if err != nil {
+		// batch and gpu_demo have no approval-consume path, so a session-bound
+		// STATE_CONFLICT can only come from session validation.
+		return nil, s.sessionSubmitError(ctx, err, entry.SessionID, explicitSession, true)
+	}
+	entry.JobID = sub.JobID
+	_ = s.journal.SaveJobSubmit(entry)
+
+	return SubmitJobOutput{
+		SchemaVersion:        SchemaVersion,
+		CorrelationID:        corrID,
+		OperationID:          entry.OperationID,
+		SubmissionKey:        entry.SubmissionKey,
+		CommandID:            entry.CommandID,
+		SessionID:            entry.SessionID,
+		JobID:                sub.JobID,
+		Replayed:             sub.Replayed,
+		SuggestedPollDelayMS: 1000,
+	}, nil
+}
+
 // --- Helpers ---
+
+// forgetActiveSession clears the saved active session if it is sid.
+func (s *Server) forgetActiveSession(sid string) {
+	if rec, ok, _ := s.journal.LoadActiveSession(); ok && rec.SessionID == sid {
+		_ = s.journal.ClearActiveSession()
+	}
+}
+
+// sessionSubmitError maps a failed session-bound submission. A STATE_CONFLICT
+// may come from a CLOSED or EXPIRED session; confirm with the Controller,
+// forget the dead session locally, and say how to proceed. When only session
+// validation can produce the conflict, a token without sessions:read (403 on
+// the confirmation) still counts as a dead session so it cannot stick.
+func (s *Server) sessionSubmitError(ctx context.Context, err error, sessionID string, explicit, sessionOnlyConflict bool) *ErrorDetail {
+	detail := mapClientError(err)
+	if sessionID == "" || detail.Code != "STATE_CONFLICT" {
+		return detail
+	}
+	dead := false
+	if sess, gerr := s.agent.GetAgentSession(ctx, sessionID); gerr == nil {
+		dead = sess.State == "CLOSED" || sess.State == "EXPIRED"
+	} else {
+		var apiErr *client.APIError
+		dead = errors.As(gerr, &apiErr) && (apiErr.Code == "NOT_FOUND" || (sessionOnlyConflict && apiErr.Code == "FORBIDDEN"))
+	}
+	if !dead {
+		return detail
+	}
+	s.forgetActiveSession(sessionID)
+	if explicit {
+		detail.Message = fmt.Sprintf("Agent session %s is closed or expired; omit session_id or pass an active session.", sessionID)
+		detail.Guidance = "repair_inputs"
+	} else {
+		detail.Message = fmt.Sprintf("Saved agent session %s is closed or expired and was cleared locally; retry the same operation_id to submit without a session, or create or recover a session first.", sessionID)
+		detail.Guidance = "retry_same_operation"
+	}
+	return detail
+}
+
+func deviceSupportsCommand(caps *client.DeviceCapabilities, cmd string) bool {
+	if caps == nil {
+		return false
+	}
+	for _, sc := range caps.SupportedCommands {
+		if sc.CommandID == cmd && sc.WorkspaceID == "demo" {
+			return true
+		}
+	}
+	return false
+}
 
 func equalStringSlices(a, b []string) bool {
 	if len(a) != len(b) {

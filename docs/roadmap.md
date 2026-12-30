@@ -36,6 +36,13 @@ The owner asks a coding agent to run tests and explain failures. The agent selec
 | [10 · Coding-agent integration](plans/controller-step-10.md) | Real Claude Code and Codex workflows | Both clients completed guided remote runs. Both selected local Go in the unguided baseline. |
 | [11 · Automatic compute selection](plans/controller-step-11.md) | Discovery, project preferences, workload matching, and reusable host setup | Completed: both agents achieved `3/3` independent Linux-required runs from MCP server instructions alone, kept native tests local with zero uploads, and completed local + Oracle representative workflows |
 
+### Completing Phase 4 (Agents and services)
+
+| Step | Deliverable | Acceptance |
+| --- | --- | --- |
+| [12 · Agent sessions, monitoring, and remote dispatch](plans/controller-step-12.md) | Durable agent sessions, correlated monitoring/usage telemetry, multi-workload dispatch (`batch`/`gpu_demo`), and Oracle Controller upgrade | Implementation complete; release record pending (2026-12-30): Oracle ARM64 Controller upgraded to `:step12` (schema `7`); Oracle-side agent opened `AS1`, dispatched 10,000-record `batch` `J31` to home Windows Worker `W24`, survived a mid-run manual pause (`C2` `3600/10000`) and full agent restart, was manually resumed to `SUCCEEDED`, and exposed correlated monitoring (`tr_d52105d175a8425d`). Review fixes pass local PostgreSQL acceptance; rebuilding from a recorded revision, repeating the isolated rehearsal, and redeploying to Oracle remain |
+| [13 · Private service registry and health checks](plans/controller-step-13.md) | Owner-approved private service profiles, Controller registry, Worker health probes & bounded restarts, strict capacity separation from preemptible jobs, and read-only MCP discovery | Planned: an always-on private service reaches `HEALTHY`, reserves capacity from preemptible jobs, recovers from a forced crash, stops immediately on `worker stop`, and is discoverable via CLI and read-only MCP |
+
 Steps 7–8 use a programmatic test client before MCP integration. The working sequence prioritizes the agent workflow ahead of standalone SDKs. Keep the Step 5–6 physical GPU, input, and sleep/resume trials visible in their verification records.
 
 Track OS and GPU capabilities by platform, beginning with Windows RTX and Linux. Validate outbound connectivity, sleep and recovery behavior, and controller backup. Consider Wake-on-LAN only on compatible networks and hardware. Keep unverified platform assumptions visible in test results.

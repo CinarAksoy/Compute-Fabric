@@ -107,9 +107,17 @@ func TestGPUStorageUpgradePreservesCPUHistory(t *testing.T) {
 	w.accept(t, a)
 	w.report(t, result(a, 0, "5050"))
 	before := h.job(id)
+	delete(before, "trace_id")
 	h.stop()
 	// Restore the exact v1 attempt layout while preserving old rows and bytes.
 	h.exec(`
+		DROP TABLE IF EXISTS agent_session_usage, job_telemetry;
+		ALTER TABLE audit_events DROP COLUMN IF EXISTS session_id, DROP COLUMN IF EXISTS trace_id;
+		ALTER TABLE approvals DROP COLUMN IF EXISTS session_id, DROP COLUMN IF EXISTS trace_id;
+		ALTER TABLE attempts DROP COLUMN IF EXISTS created_at, DROP COLUMN IF EXISTS started_at, DROP COLUMN IF EXISTS completed_at, DROP COLUMN IF EXISTS staging_ms, DROP COLUMN IF EXISTS runtime_ms, DROP COLUMN IF EXISTS checkpoint_ms;
+		ALTER TABLE jobs DROP COLUMN IF EXISTS session_id, DROP COLUMN IF EXISTS trace_id, DROP COLUMN IF EXISTS created_at, DROP COLUMN IF EXISTS updated_at, DROP COLUMN IF EXISTS completed_at;
+		DROP TABLE IF EXISTS agent_sessions;
+		DROP SEQUENCE IF EXISTS agent_session_ids;
 		DROP INDEX IF EXISTS idx_jobs_approval_id;
 		ALTER TABLE jobs DROP COLUMN IF EXISTS approval_id, DROP COLUMN IF EXISTS project_alias, DROP COLUMN IF EXISTS cancellation_outcome, DROP COLUMN IF EXISTS cancel_reason, DROP COLUMN IF EXISTS cancel_requested_at, DROP COLUMN IF EXISTS cancel_requested;
 		DROP TABLE IF EXISTS approvals;
@@ -134,7 +142,7 @@ func TestGPUStorageUpgradePreservesCPUHistory(t *testing.T) {
 		DELETE FROM fabric_schema WHERE version >= 2;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 6)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 7)
 	equal(t, h.job(id), before)
 	code, out, _ := h.request(http.MethodPost, "/v1/jobs", token, "before-upgrade", sum)
 	equal(t, code, 200)

@@ -790,7 +790,8 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	}
 	var liveUntil atomic.Int64
 	liveUntil.Store(int64(deadline))
-	slog.Info("lease accepted", "attempt", ref.AttemptId, "safe_ms", (deadline - execution.Clock()).Milliseconds())
+	traceID := offer.GetTraceId()
+	slog.Info("lease accepted", "attempt", ref.AttemptId, "job", ref.JobId, "trace_id", traceID, "safe_ms", (deadline - execution.Clock()).Milliseconds())
 	runCtx, cancel := context.WithCancel(ctx)
 	renewed := make(chan struct{})
 	isBatch := offer.Job.GetCommandId() == "batch"
@@ -816,6 +817,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	var args []string
 	var layout checkpoint.Layout
 	var staged attemptWorkspace
+	var stagingMS uint64
 	if isBatch {
 		var layoutErr error
 		layout, layoutErr = checkpoint.PrepareLayout(w.Runner.Workspace, ref.JobId, ref.AttemptId)
@@ -847,6 +849,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 			args = append(args, w.BatchExtraArgs...)
 		}
 	} else if isInventory {
+		stageStart := execution.Clock()
 		var stageErr error
 		staged, stageErr = w.stageSnapshot(runCtx, ref, offer.Job.Snapshot, &liveUntil, &ownerInterrupted)
 		if stageErr != nil {
@@ -863,6 +866,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 			w.declineWithDetail(ref, declineReason, sanitizeDetail(stageErr))
 			return
 		}
+		stagingMS = uint64(max((execution.Clock() - stageStart).Milliseconds(), 0))
 		runner = w.inventoryRunner()
 		runner.Workspace = staged.Scratch
 		args = []string{
@@ -924,6 +928,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		},
 	}
 
+	var checkpointSignalAt atomic.Int64
 	if isBatch {
 		ownerGrace := w.CheckpointGrace
 		if ownerGrace <= 0 {
@@ -947,6 +952,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 			return "", 0, false
 		}
 		guard.OnCheckpointSignal = func(reason string) {
+			checkpointSignalAt.CompareAndSwap(0, int64(execution.Clock()))
 			pr := pb.PauseReason_PAUSE_REASON_OWNER_ACTIVITY
 			if reason == "MANUAL" {
 				pr = pb.PauseReason_PAUSE_REASON_MANUAL
@@ -955,14 +961,21 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 			defer stopCall()
 			_, err := w.Client.BeginCheckpoint(call, &pb.BeginCheckpointRequest{Attempt: ref, Reason: pr})
 			if err != nil {
-				slog.Warn("begin checkpoint RPC failed; continuing local save", "attempt", ref.AttemptId, "code", status.Code(err).String())
+				slog.Warn("begin checkpoint RPC failed; continuing local save", "attempt", ref.AttemptId, "trace_id", traceID, "code", status.Code(err).String())
 			} else {
-				slog.Info("checkpoint acknowledged by controller", "attempt", ref.AttemptId, "reason", reason)
+				slog.Info("checkpoint acknowledged by controller", "attempt", ref.AttemptId, "trace_id", traceID, "reason", reason)
 			}
 		}
 	}
 
+	runStart := execution.Clock()
 	outcome, err := runner.Run(runCtx, args, ref.AttemptId, time.Duration(offer.Job.TimeoutSeconds)*time.Second, guard)
+	runEnd := execution.Clock()
+	runtimeMS := uint64(max((runEnd - runStart).Milliseconds(), 0))
+	var checkpointMS uint64
+	if sigAt := checkpointSignalAt.Load(); sigAt > 0 && runEnd > time.Duration(sigAt) {
+		checkpointMS = uint64(max((runEnd - time.Duration(sigAt)).Milliseconds(), 0))
+	}
 	if ownerInterrupted.Load() && w.Idle != nil {
 		w.Idle.Reset(execution.Clock())
 	}
@@ -1028,7 +1041,11 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 
 	// Cooperative checkpoint path for batch jobs.
 	if isBatch && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == int32(checkpoint.ExitCodeCheckpointed) {
-		w.handleCheckpointExit(ctx, ref, offer.Job, layout, resumeManifest, outcome, pauseCause.Load().(string))
+		w.handleCheckpointExit(ctx, ref, offer.Job, layout, resumeManifest, outcome, pauseCause.Load().(string), &pb.AttemptTimings{
+			StagingMs:    stagingMS,
+			RuntimeMs:    runtimeMS,
+			CheckpointMs: checkpointMS,
+		})
 		return
 	}
 
@@ -1068,7 +1085,15 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	} else if ownerInterrupted.Load() && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP {
 		outcome.LocalStopReason = proto.String("OWNER_ACTIVITY")
 	}
-	report := &pb.ReportResultRequest{Attempt: ref, Result: outcome}
+	report := &pb.ReportResultRequest{
+		Attempt: ref,
+		Result:  outcome,
+		Timings: &pb.AttemptTimings{
+			StagingMs:    stagingMS,
+			RuntimeMs:    runtimeMS,
+			CheckpointMs: checkpointMS,
+		},
+	}
 	data, err := proto.Marshal(report)
 	if err != nil || localstate.Write(w.pendingPath(), data) != nil {
 		w.unsafe.Store(true)
@@ -1081,7 +1106,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	}
 }
 
-func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, job *pb.JobSpec, layout checkpoint.Layout, prevManifest string, outcome *pb.Result, cause string) {
+func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, job *pb.JobSpec, layout checkpoint.Layout, prevManifest string, outcome *pb.Result, cause string, timings *pb.AttemptTimings) {
 	var summary checkpoint.Summary
 	if err := json.Unmarshal(outcome.Stdout.Data, &summary); err != nil || summary.Status != "CHECKPOINTED" || summary.ManifestFile == "" {
 		slog.Error("invalid checkpoint summary from batch process", "attempt", ref.AttemptId)
@@ -1135,6 +1160,7 @@ func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, j
 			SegmentCount:     uint32(len(manifest.Segments)),
 			TotalBytes:       uint64(totalBytes),
 		},
+		Timings: timings,
 	}
 	rawReq, err := proto.Marshal(req)
 	if err != nil {

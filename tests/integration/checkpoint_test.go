@@ -345,10 +345,19 @@ func TestCheckpointUpgradeFromSchema2(t *testing.T) {
 	w.report(t, result(a, 0, "5050"))
 	beforeCPU := h.job(cpuID)
 	beforeGPU := h.job(gpuID)
+	delete(beforeCPU, "trace_id")
+	delete(beforeGPU, "trace_id")
 
 	h.stop()
 	// Revert schema 6, 5, 4 and schema 3 objects to simulate a populated schema-2 database.
 	h.exec(`
+		DROP TABLE IF EXISTS agent_session_usage, job_telemetry;
+		ALTER TABLE audit_events DROP COLUMN IF EXISTS session_id, DROP COLUMN IF EXISTS trace_id;
+		ALTER TABLE approvals DROP COLUMN IF EXISTS session_id, DROP COLUMN IF EXISTS trace_id;
+		ALTER TABLE attempts DROP COLUMN IF EXISTS created_at, DROP COLUMN IF EXISTS started_at, DROP COLUMN IF EXISTS completed_at, DROP COLUMN IF EXISTS staging_ms, DROP COLUMN IF EXISTS runtime_ms, DROP COLUMN IF EXISTS checkpoint_ms;
+		ALTER TABLE jobs DROP COLUMN IF EXISTS session_id, DROP COLUMN IF EXISTS trace_id, DROP COLUMN IF EXISTS created_at, DROP COLUMN IF EXISTS updated_at, DROP COLUMN IF EXISTS completed_at;
+		DROP TABLE IF EXISTS agent_sessions;
+		DROP SEQUENCE IF EXISTS agent_session_ids;
 		DROP INDEX IF EXISTS idx_jobs_approval_id;
 		ALTER TABLE jobs DROP COLUMN IF EXISTS approval_id, DROP COLUMN IF EXISTS project_alias, DROP COLUMN IF EXISTS cancellation_outcome, DROP COLUMN IF EXISTS cancel_reason, DROP COLUMN IF EXISTS cancel_requested_at, DROP COLUMN IF EXISTS cancel_requested;
 		DROP TABLE IF EXISTS approvals;
@@ -373,7 +382,7 @@ func TestCheckpointUpgradeFromSchema2(t *testing.T) {
 		DELETE FROM fabric_schema WHERE version >= 3;
 	`)
 	h.start()
-	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 6)
+	equal(t, h.count("SELECT max(version) FROM fabric_schema"), 7)
 	equal(t, h.job(cpuID), beforeCPU)
 	equal(t, h.job(gpuID), beforeGPU)
 	// Submission replay preserves original IDs.

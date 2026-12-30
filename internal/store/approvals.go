@@ -107,6 +107,8 @@ type CreateApprovalInput struct {
 	Reason           string
 	ExpiresInSeconds uint32
 	RequestID        string
+	SessionID        *int64
+	TraceID          string
 }
 
 type AuditInput struct {
@@ -120,6 +122,8 @@ type AuditInput struct {
 	ProjectAlias string
 	OperationID  string
 	RequestID    string
+	SessionID    *int64
+	TraceID      string
 	Metadata     map[string]any
 }
 
@@ -136,10 +140,41 @@ type AuditEvent struct {
 	ProjectAlias string    `json:"project_alias,omitempty"`
 	OperationID  string    `json:"operation_id,omitempty"`
 	RequestID    string    `json:"request_id,omitempty"`
+	SessionID    string    `json:"session_id,omitempty"`
+	TraceID      string    `json:"trace_id,omitempty"`
+}
+
+func scanAuditEvent(row pgx.Row) (AuditEvent, error) {
+	var ev AuditEvent
+	var detail, pa, opID, reqID, traceID *string
+	var sessionID *int64
+	if err := row.Scan(&ev.ID, &ev.OccurredAt, &ev.ActorType, &ev.Owner, &ev.Subject, &ev.Action, &ev.ResourceID, &ev.Outcome, &detail, &pa, &opID, &reqID, &sessionID, &traceID); err != nil {
+		return ev, err
+	}
+	ev.OccurredAt = ev.OccurredAt.UTC()
+	if detail != nil {
+		ev.Detail = *detail
+	}
+	if pa != nil {
+		ev.ProjectAlias = *pa
+	}
+	if opID != nil {
+		ev.OperationID = *opID
+	}
+	if reqID != nil {
+		ev.RequestID = *reqID
+	}
+	if sessionID != nil {
+		ev.SessionID = ID("AS", *sessionID)
+	}
+	if traceID != nil {
+		ev.TraceID = *traceID
+	}
+	return ev, nil
 }
 
 func recordAuditEvent(ctx context.Context, tx pgx.Tx, now time.Time, in AuditInput) {
-	var d, pa, opID, reqID *string
+	var d, pa, opID, reqID, traceID *string
 	if in.Detail != "" {
 		s := in.Detail
 		if len(s) > 256 {
@@ -165,6 +200,10 @@ func recordAuditEvent(ctx context.Context, tx pgx.Tx, now time.Time, in AuditInp
 		}
 		reqID = &s
 	}
+	if in.TraceID != "" && scheduler.ValidTraceID(in.TraceID) {
+		t := in.TraceID
+		traceID = &t
+	}
 	var meta []byte
 	if len(in.Metadata) > 0 {
 		if raw, err := json.Marshal(in.Metadata); err == nil && len(raw) <= 2048 {
@@ -172,9 +211,9 @@ func recordAuditEvent(ctx context.Context, tx pgx.Tx, now time.Time, in AuditInp
 		}
 	}
 	_, _ = tx.Exec(ctx, `INSERT INTO audit_events(
-		occurred_at,actor_type,owner,subject,action,resource_id,outcome,detail,project_alias,operation_id,request_id,metadata_json
-	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-		now, in.ActorType, in.Owner, in.Subject, in.Action, in.ResourceID, in.Outcome, d, pa, opID, reqID, meta)
+		occurred_at,actor_type,owner,subject,action,resource_id,outcome,detail,project_alias,operation_id,request_id,metadata_json,session_id,trace_id
+	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		now, in.ActorType, in.Owner, in.Subject, in.Action, in.ResourceID, in.Outcome, d, pa, opID, reqID, meta, in.SessionID, traceID)
 }
 
 // RecordAudit writes a standalone durable audit record (for denied HTTP requests
@@ -195,7 +234,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, owner, action, subject stri
 	}
 	out = []AuditEvent{}
 	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
-		query := `SELECT id, occurred_at, actor_type, owner, subject, action, resource_id, outcome, detail, project_alias, operation_id, request_id
+		query := `SELECT id, occurred_at, actor_type, owner, subject, action, resource_id, outcome, detail, project_alias, operation_id, request_id, session_id, trace_id
 			FROM audit_events WHERE owner=$1`
 		args := []any{owner}
 		idx := 2
@@ -217,23 +256,9 @@ func (s *Store) ListAuditEvents(ctx context.Context, owner, action, subject stri
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var ev AuditEvent
-			var detail, pa, opID, reqID *string
-			if err := rows.Scan(&ev.ID, &ev.OccurredAt, &ev.ActorType, &ev.Owner, &ev.Subject, &ev.Action, &ev.ResourceID, &ev.Outcome, &detail, &pa, &opID, &reqID); err != nil {
+			ev, err := scanAuditEvent(rows)
+			if err != nil {
 				return err
-			}
-			ev.OccurredAt = ev.OccurredAt.UTC()
-			if detail != nil {
-				ev.Detail = *detail
-			}
-			if pa != nil {
-				ev.ProjectAlias = *pa
-			}
-			if opID != nil {
-				ev.OperationID = *opID
-			}
-			if reqID != nil {
-				ev.RequestID = *reqID
 			}
 			out = append(out, ev)
 		}
@@ -504,22 +529,31 @@ func (s *Store) CreateApproval(ctx context.Context, caller identity.Caller, idem
 			return err
 		}
 
-		var reasonPtr *string
+		var reasonPtr, tracePtr *string
 		if in.Reason != "" {
 			r := in.Reason
 			reasonPtr = &r
+		}
+		if in.SessionID != nil {
+			if _, serr := validateActiveSession(ctx, tx, now, caller.Owner, caller.Subject, *in.SessionID); serr != nil {
+				return serr
+			}
+		}
+		if in.TraceID != "" && scheduler.ValidTraceID(in.TraceID) {
+			t := in.TraceID
+			tracePtr = &t
 		}
 		expiresAt := now.Add(ttl)
 		var row approvalRow
 		row, err = scanApproval(tx.QueryRow(ctx, `INSERT INTO approvals(
 			owner,requester_subject,idempotency_key,operation,project_alias,snapshot_id,manifest_digest,
 			profile_id,profile_version,profile_revision,target_os,target_arch,cpu_cores,memory_mib,timeout_seconds,
-			submission_key,spec_fingerprint,summary_json,state,reason,created_at,expires_at
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'PENDING',$19,$20,$21)
+			submission_key,spec_fingerprint,summary_json,state,reason,created_at,expires_at,session_id,trace_id
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'PENDING',$19,$20,$21,$22,$23)
 		RETURNING `+approvalFields,
 			caller.Owner, caller.Subject, idempotencyKey, in.Operation, in.ProjectAlias, snapID, in.ManifestDigest,
 			in.ProfileID, in.ProfileVersion, in.ProfileRevision, in.TargetOS, in.TargetArch, in.CPUCores, in.MemoryMiB, in.TimeoutSeconds,
-			in.SubmissionKey, fingerprint, summaryBytes, reasonPtr, now, expiresAt,
+			in.SubmissionKey, fingerprint, summaryBytes, reasonPtr, now, expiresAt, in.SessionID, tracePtr,
 		))
 		if err != nil {
 			return err
@@ -528,6 +562,7 @@ func (s *Store) CreateApproval(ctx context.Context, caller identity.Caller, idem
 			ActorType: "caller", Owner: caller.Owner, Subject: caller.Subject,
 			Action: "approval.request", ResourceID: ID("P", row.ID), Outcome: "PENDING",
 			Detail: in.ProfileID, ProjectAlias: in.ProjectAlias, OperationID: in.SubmissionKey, RequestID: in.RequestID,
+			SessionID: in.SessionID, TraceID: in.TraceID,
 			Metadata: map[string]any{
 				"snapshot_id":      in.SnapshotID,
 				"profile_revision": in.ProfileRevision,

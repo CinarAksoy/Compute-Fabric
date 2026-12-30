@@ -163,6 +163,28 @@ func TestParseCallersRejectsInvalidDelegations(t *testing.T) {
 			},
 		},
 		{
+			name: "delegated with sessions:admin",
+			caller: Caller{
+				Owner:      "alice",
+				Subject:    "bad-agent-sa",
+				Type:       CallerTypeDelegated,
+				Scopes:     []string{"sessions:admin"},
+				Delegation: &DelegationPolicy{AllowedProjects: []string{"calc-demo"}},
+				Digest:     digest("tsa"),
+			},
+		},
+		{
+			name: "delegated with monitoring:read",
+			caller: Caller{
+				Owner:      "alice",
+				Subject:    "bad-agent-mon",
+				Type:       CallerTypeDelegated,
+				Scopes:     []string{"monitoring:read"},
+				Delegation: &DelegationPolicy{AllowedProjects: []string{"calc-demo"}},
+				Digest:     digest("tmon"),
+			},
+		},
+		{
 			name: "delegated missing delegation block",
 			caller: Caller{
 				Owner:   "alice",
@@ -267,5 +289,27 @@ func TestReloadableCallersRotationAndRevocation(t *testing.T) {
 	}
 	if _, ok := rc.Authenticate("tok-v2"); !ok {
 		t.Fatal("v2 token must remain valid")
+	}
+}
+
+func TestSessionInspectionIsSeparateFromSessionAdmin(t *testing.T) {
+	cases := []struct {
+		name                string
+		caller              Caller
+		inspect, administer bool
+	}{
+		{"audit read only", Caller{Type: CallerTypeStatic, Scopes: []string{"audit:read"}}, true, false},
+		{"sessions admin", Caller{Type: CallerTypeStatic, Scopes: []string{"sessions:admin"}}, true, true},
+		{"legacy static with sessions admin", Caller{Scopes: []string{"sessions:admin"}}, true, true},
+		{"sessions read only", Caller{Type: CallerTypeStatic, Scopes: []string{"sessions:read", "sessions:write"}}, false, false},
+		{"delegated never admin", Caller{Type: CallerTypeDelegated, Scopes: []string{"sessions:admin", "audit:read"}}, false, false},
+	}
+	for _, tc := range cases {
+		if got := tc.caller.CanInspectAnySession(); got != tc.inspect {
+			t.Errorf("%s: CanInspectAnySession=%v want %v", tc.name, got, tc.inspect)
+		}
+		if got := tc.caller.CanAdminSessions(); got != tc.administer {
+			t.Errorf("%s: CanAdminSessions=%v want %v", tc.name, got, tc.administer)
+		}
 	}
 }

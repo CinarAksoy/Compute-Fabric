@@ -214,12 +214,19 @@ func EvaluateRoute(cfg *Config, in DiscoverProfilesInput, targets []DiscoveredPr
 		}
 	}
 
-	// 4. First release supports only the offline isolated go-test profile.
+	// 4. Route bounded multi-workload requests (batch, gpu_demo) when explicitly requested,
+	// while keeping Step 11 go-test routing and arbitrary unsupported workload rejections unchanged.
+	if in.WorkloadKind == "batch" || in.ProfileID == "batch" {
+		return evaluateBatchRoute(in, targets, localCap)
+	}
+	if in.WorkloadKind == "gpu_demo" || in.ProfileID == "gpu_demo" {
+		return evaluateGPUDemoRoute(in, targets, localCap)
+	}
 	if in.WorkloadKind != "" && in.WorkloadKind != scheduler.ProfileIDGoTest {
 		return RouteRecommendation{
 			Route:               RouteUnsupported,
 			ReasonCode:          "UNSUPPORTED_WORKLOAD",
-			Reason:              fmt.Sprintf("Workload kind %q is unsupported; this release supports only the isolated offline go-test profile.", in.WorkloadKind),
+			Reason:              fmt.Sprintf("Workload kind %q is unsupported; supported bounded workloads are go-test, batch, and gpu_demo.", in.WorkloadKind),
 			LocalCapacityStatus: localCap,
 			SuggestedNextAction: ActionReportUnsupported,
 		}
@@ -228,7 +235,7 @@ func EvaluateRoute(cfg *Config, in DiscoverProfilesInput, targets []DiscoveredPr
 		return RouteRecommendation{
 			Route:               RouteUnsupported,
 			ReasonCode:          "UNSUPPORTED_PROFILE",
-			Reason:              fmt.Sprintf("Profile %q is unsupported; only go-test is implemented in this release.", in.ProfileID),
+			Reason:              fmt.Sprintf("Profile %q is unsupported; supported profiles/workloads are go-test, batch, and gpu_demo.", in.ProfileID),
 			LocalCapacityStatus: localCap,
 			SuggestedNextAction: ActionReportUnsupported,
 		}
@@ -482,6 +489,126 @@ func EvaluateRoute(cfg *Config, in DiscoverProfilesInput, targets []DiscoveredPr
 		ReasonCode:          "NO_COMPATIBLE_WORKER",
 		Reason:              "No fresh compatible Compute Fabric Worker is available and local capacity is unknown.",
 		LocalCapacityStatus: LocalCapacityUnknown,
+		SuggestedNextAction: ActionReportBlocker,
+	}
+}
+
+func evaluateBatchRoute(in DiscoverProfilesInput, targets []DiscoveredProfileTarget, localCap string) RouteRecommendation {
+	var readyTarget, busyTarget *DiscoveredProfileTarget
+	limitsMismatch := false
+	for i := range targets {
+		t := targets[i]
+		if !t.Fresh || t.ProfileID != "batch" {
+			continue
+		}
+		if !targetFitsRequestedLimits(t, in) {
+			limitsMismatch = true
+			continue
+		}
+		if t.Status == "READY" && readyTarget == nil {
+			cp := t
+			readyTarget = &cp
+		} else if t.Status == "BUSY" && busyTarget == nil {
+			cp := t
+			busyTarget = &cp
+		}
+	}
+	if readyTarget != nil {
+		return RouteRecommendation{
+			Route:               RouteFabric,
+			ReasonCode:          "BATCH_WORKER_READY",
+			Reason:              fmt.Sprintf("Checkpoint-capable Fabric Worker %s is ready for cooperative batch execution.", readyTarget.DeviceID),
+			LocalCapacityStatus: localCap,
+			SuggestedNextAction: "submit_job",
+			MatchingTarget:      toRecommendedTarget(*readyTarget),
+		}
+	}
+	if busyTarget != nil {
+		return RouteRecommendation{
+			Route:               RouteWait,
+			ReasonCode:          "WORKER_BUSY",
+			Reason:              fmt.Sprintf("Checkpoint-capable Fabric Worker %s is currently busy or paused by owner activity; wait and refresh discovery.", busyTarget.DeviceID),
+			LocalCapacityStatus: localCap,
+			SuggestedNextAction: ActionWaitAndRefresh,
+			MatchingTarget:      toRecommendedTarget(*busyTarget),
+		}
+	}
+	if limitsMismatch {
+		return RouteRecommendation{
+			Route:               RouteBlocked,
+			ReasonCode:          "LIMITS_EXCEED_PROFILE",
+			Reason:              "Requested batch limits exceed available checkpoint-capable Worker limits.",
+			LocalCapacityStatus: localCap,
+			SuggestedNextAction: ActionReportBlocker,
+		}
+	}
+	return RouteRecommendation{
+		Route:               RouteBlocked,
+		ReasonCode:          "NO_COMPATIBLE_WORKER",
+		Reason:              "No fresh checkpoint-capable Compute Fabric Worker is available for batch execution.",
+		LocalCapacityStatus: localCap,
+		SuggestedNextAction: ActionReportBlocker,
+	}
+}
+
+func evaluateGPUDemoRoute(in DiscoverProfilesInput, targets []DiscoveredProfileTarget, localCap string) RouteRecommendation {
+	minVRAM := in.MinVRAMMiB
+	if minVRAM == 0 {
+		minVRAM = scheduler.MinGPUVRAM
+	}
+	var readyTarget, busyTarget *DiscoveredProfileTarget
+	limitsMismatch := false
+	for i := range targets {
+		t := targets[i]
+		if !t.Fresh || t.ProfileID != "gpu_demo" || t.GPURuntime != scheduler.GPURuntime {
+			continue
+		}
+		if t.GPUAvailableVRAMMiB < minVRAM || !targetFitsRequestedLimits(t, in) {
+			limitsMismatch = true
+			continue
+		}
+		if t.Status == "READY" && readyTarget == nil {
+			cp := t
+			readyTarget = &cp
+		} else if t.Status == "BUSY" && busyTarget == nil {
+			cp := t
+			busyTarget = &cp
+		}
+	}
+	if readyTarget != nil {
+		return RouteRecommendation{
+			Route:               RouteFabric,
+			ReasonCode:          "GPU_WORKER_READY",
+			Reason:              fmt.Sprintf("NVIDIA GPU Worker %s (%s, %d MiB VRAM available) is ready for gpu_demo.", readyTarget.DeviceID, readyTarget.GPURuntime, readyTarget.GPUAvailableVRAMMiB),
+			LocalCapacityStatus: localCap,
+			SuggestedNextAction: "submit_job",
+			MatchingTarget:      toRecommendedTarget(*readyTarget),
+		}
+	}
+	if busyTarget != nil {
+		return RouteRecommendation{
+			Route:               RouteWait,
+			ReasonCode:          "WORKER_BUSY",
+			Reason:              fmt.Sprintf("NVIDIA GPU Worker %s is currently busy or paused by owner activity; wait and refresh discovery.", busyTarget.DeviceID),
+			LocalCapacityStatus: localCap,
+			SuggestedNextAction: ActionWaitAndRefresh,
+			MatchingTarget:      toRecommendedTarget(*busyTarget),
+		}
+	}
+	if limitsMismatch {
+		return RouteRecommendation{
+			Route:               RouteBlocked,
+			ReasonCode:          "LIMITS_EXCEED_PROFILE",
+			Reason:              "Requested VRAM or compute limits exceed available NVIDIA GPU Worker capacity.",
+			LocalCapacityStatus: localCap,
+			SuggestedNextAction: ActionReportBlocker,
+		}
+	}
+	return RouteRecommendation{
+		Route:               RouteBlocked,
+		ReasonCode:          "NO_COMPATIBLE_WORKER",
+		Reason:              "No fresh NVIDIA GPU Compute Fabric Worker satisfies the CUDA runtime and VRAM requirements.",
+		LocalCapacityStatus: localCap,
 		SuggestedNextAction: ActionReportBlocker,
 	}
 }

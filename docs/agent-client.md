@@ -19,6 +19,10 @@ Permissions are separated from job submission and checked on every request, incl
 | `approvals:request` | `RequestApproval`, `GetApproval` (caller-scoped to `(owner, requester_subject)`) |
 | `approvals:decide` | **Human owner only (non-delegated):** `ListApprovals`, `GetApproval` (owner-scoped), `DecideApproval`, `RevokeApproval` (`fabric approvals ...`) |
 | `audit:read` | **Human owner only (non-delegated):** `ListAuditEvents` (`fabric audit ...`) |
+| `sessions:write` | `CreateAgentSession`, `UpdateAgentSession`, `CloseAgentSession`, `RecordSessionUsage` (own `(owner, subject)` sessions; rejects secrets and >16 KiB state) |
+| `sessions:read` | `ListAgentSessions`, `GetAgentSession`, `RecoverActiveSession` (own `(owner, subject)` sessions; foreign subjects receive `404`) |
+| `sessions:admin` | **Human owner only (non-delegated):** `fabric sessions list` (defaults to `--subject all`), `inspect`, and `close` for any agent session under the owner. `audit:read` grants the read-only part (`list`, `inspect`) but never `close` |
+| `monitoring:read` | **Human owner only (non-delegated; also granted via `audit:read`):** `GetMonitoringSummary`, `GetJobTimeline` (`fabric monitor ...`) |
 
 Foreign subjects receive `404 NOT_FOUND` on unknown or inaccessible sessions, snapshots, jobs, and artifacts. Blob deduplication is strictly partitioned by `(owner, subject)` using random opaque on-disk storage keys, so one subject can never infer whether another subject uploaded a file.
 
@@ -266,6 +270,8 @@ Every MCP tool maps 1-to-1 onto typed `AgentClient` operations and HTTP v1.5.0 s
 | `fabric_cancel_job` | `CancelJob` | `jobs:control` | Idempotent `POST /v1/jobs/{id}/cancel` returning `CANCELLED`, `CANCEL_REQUESTED`, `ALREADY_CANCELLED`, or `ALREADY_TERMINAL`; distinct from MCP request cancellation. |
 | `fabric_request_approval` | `RequestApproval` | `approvals:request` | Journals `operation_id` and creates a bounded single-use `PENDING` request within delegation ceilings. |
 | `fabric_get_approval` | `GetApproval` | `approvals:request` | Caller-scoped lookup returning `PENDING`, `APPROVED`, `DENIED`, `EXPIRED`, `CONSUMED`, or `REVOKED`. |
+| `fabric_session` | `CreateAgentSession`, `GetAgentSession`, `UpdateAgentSession`, `CloseAgentSession`, `RecoverActiveSession`, `RecordSessionUsage` | `sessions:write` / `sessions:read` | Durable Controller-backed sessions (`AS<n>`) with optimistic locking (`409 STATE_CONFLICT`), secret rejection, restart recovery from Controller even when local state is wiped, and caller-reported usage (`caller_reported: true`). |
+| `fabric_submit_job` | `SubmitBatch`, `SubmitGPUDemo` | `jobs:submit` + `profiles:run` (`batch`/`gpu_demo` in `preapproved_profiles`) | Bounded non-`go-test` workloads (`batch` 1..1,000,000 records, `gpu_demo` CUDA capability-matched); prohibited/requestable workloads fail closed (`FORBIDDEN`/`APPROVAL_REQUIRED`); never assigns GPU work to CPU-only Workers. |
 
 ### Step 10 Handoff · Local Launch Configuration and Known Limitations
 
@@ -548,3 +554,13 @@ Copy-Item "$env:LOCALAPPDATA\ComputeFabric\backups\codex-config.toml.bak" "$code
 - **Revoked or expired credentials:** Calls return `UNAUTHENTICATED` (`do_not_retry`) with zero token material leaked to stdout/stderr.
 - **Missing SSH tunnel or unavailable Controller:** `fabric_discover_profiles` returns `UNAVAILABLE` cleanly; local-only test execution continues working with Fabric offline.
 - **Explicitly disabled project:** Set `"disabled": true` (or `"preference": "local_only"`) in the project entry of `config.json`. Remote snapshot, submission, and approval tools immediately refuse that alias with `FORBIDDEN` (`do_not_retry`) while local tools and unrelated projects keep working.
+
+## Durable Sessions, End-to-End Monitoring, and Multi-Workload Dispatch (Step 12)
+
+Step 12 ([ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), [controller-step-12.md](plans/controller-step-12.md)) extends `AgentClient` and `fabric-mcp` (now 11 strictly bounded tools; zero shell, file-read, profile-edit, or approval-decision tools):
+
+- **Restart recovery from Controller state:** Call `fabric_session({"action":"create",...})` (or `ac.CreateAgentSession`) to open an `AS<n>` session. Jobs submitted with `session_id` (via `X-Fabric-Session-Id`) remain linked in PostgreSQL. After an agent process restarts with empty in-memory state or cleared local journal, `fabric_session({"action":"recover"})` (or `ac.RecoverActiveSession`) recovers the caller's most recently updated `ACTIVE` or `IDLE` session, `state_json`, linked jobs, and paused checkpoint progress directly from the Controller. Each subject may hold at most 20 `ACTIVE`/`IDLE` sessions. To reset `state_json`, update it with an empty object (`{}`).
+- **Saved session handling:** `fabric_submit_job` attaches the saved session automatically; `fabric_submit_tests` attaches one only when you pass `session_id`, so Step 11 `go-test` runs never depend on session state. If the owner closes the session or it expires, the next session-bound submit returns `STATE_CONFLICT`, `fabric-mcp` forgets the saved session, and retrying the same `operation_id` submits without it (`retry_same_operation`). `recover` with nothing to recover and `get` on a `CLOSED`/`EXPIRED` session also forget it.
+- **Correlation:** Every tool call sends a fresh `X-Fabric-Trace-Id`, so each job has its own trace; use `session_id` to group a session's jobs. Controller request logs, job timelines, and audit events carry the same `trace_id`.
+- **Checkpoint visibility:** `fabric_get_job` surfaces `CHECKPOINTING` and `PAUSED` states with `pause_reason` (`OWNER_ACTIVITY`, `MANUAL`), `committed_checkpoint` (`processed_records` / `total_records`), `resume_eligible`, and `next_step` (`wait_for_owner_idle`, `resume_job`, `check_alternate_worker`).
+- **Owner monitoring & usage telemetry:** Owners inspect cluster health, queue depth, p50/p95 queue/staging/runtime/checkpoint durations, interruptions, preserved checkpoint progress, and optional caller-reported model usage via `fabric monitor [--window 24h] [--subject <sub|all>]` and `fabric monitor job <Jn>`, and manage agent sessions via `fabric sessions list|inspect|close`.

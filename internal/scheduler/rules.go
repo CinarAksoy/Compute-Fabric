@@ -1,6 +1,8 @@
 package scheduler
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -65,12 +67,20 @@ var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var imageDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var runtimeNamePattern = regexp.MustCompile(`^[A-Z0-9_]{2,32}$`)
 var projectAliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+var traceIDPattern = regexp.MustCompile(`^tr_[0-9a-f]{16,32}$`)
 
 func ValidGPUId(id string) bool       { return gpuIDPattern.MatchString(id) }
 func ValidSHA256(id string) bool      { return sha256Pattern.MatchString(id) }
 func ValidImageDigest(id string) bool { return imageDigestPattern.MatchString(id) }
 func ValidRuntimeName(s string) bool  { return runtimeNamePattern.MatchString(s) }
 func ValidProjectAlias(s string) bool { return projectAliasPattern.MatchString(s) }
+func ValidTraceID(s string) bool      { return traceIDPattern.MatchString(s) }
+
+func NewTraceID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "tr_" + hex.EncodeToString(b[:])
+}
 
 type CheckpointPolicy struct {
 	Version        uint32 `json:"version"`
@@ -288,6 +298,30 @@ func ParseID(value string, prefix byte) (int64, error) {
 		return 0, Invalid()
 	}
 	return id, nil
+}
+
+func ParsePrefixedID(value, prefix string) (int64, error) {
+	if prefix == "" || !strings.HasPrefix(value, prefix) {
+		return 0, Invalid()
+	}
+	rest := value[len(prefix):]
+	if len(rest) < 1 || len(rest) > 18 || rest[0] < '1' || rest[0] > '9' {
+		return 0, Invalid()
+	}
+	for _, c := range rest {
+		if c < '0' || c > '9' {
+			return 0, Invalid()
+		}
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id > MaxID {
+		return 0, Invalid()
+	}
+	return id, nil
+}
+
+func ParseSessionID(value string) (int64, error) {
+	return ParsePrefixedID(value, "AS")
 }
 func Invalid() error { return status.Error(codes.InvalidArgument, "Invalid request fields") }
 func Precondition() error {
