@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/client"
 	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
+	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
 	"github.com/CinarAksoy/Compute-Fabric/internal/policy"
 	"github.com/CinarAksoy/Compute-Fabric/internal/telemetry"
@@ -38,15 +41,36 @@ func main() {
 }
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("worker enroll [--replace] | start | stop")
+		fmt.Println("worker enroll [--replace] | start | stop | status [--json] | pause [--no-checkpoint] [--reason <text>] | resume | policy <show|set|reset>")
 		return nil
 	}
 	dir, err := localstate.Directory("FABRIC_WORKER_STATE", "worker")
 	if err != nil {
 		return err
 	}
-	if args[0] == "stop" && len(args) == 1 {
+	// Offline owner-control subcommands work strictly against FABRIC_WORKER_STATE
+	// without acquiring the Worker state lock or contacting the Controller.
+	switch args[0] {
+	case "stop":
+		if len(args) != 1 {
+			return errors.New("usage: worker stop")
+		}
 		return ownerStop(context.Background(), dir, serviceSweepRuntime(dir), os.Stdout)
+	case "status":
+		return runStatus(dir, args[1:], os.Stdout)
+	case "pause":
+		return runPause(dir, args[1:], os.Stdout)
+	case "resume":
+		if len(args) != 1 {
+			return errors.New("usage: worker resume")
+		}
+		if err := localcontrol.ClearPaused(dir); err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stdout, "local admission pause cleared")
+		return nil
+	case "policy":
+		return runPolicy(dir, args[1:], os.Stdout)
 	}
 	unlock, err := localstate.Lock(dir)
 	if err != nil {
@@ -285,7 +309,27 @@ func run(args []string) error {
 				dr.DeviceID = identity.Device
 			}
 		}
-		w := runtimeworker.Worker{Client: pb.NewWorkerServiceClient(conn), Runner: runner, Expires: identity.Expires, Device: identity.Device, Idle: idle, GPU: gpu, GPUExecutable: gpuExecutable, BatchExecutable: batchExecutable, InventoryExecutable: inventoryExecutable, Container: containerRunner, Services: serviceSupervisor}
+		w := runtimeworker.Worker{
+			Client:          pb.NewWorkerServiceClient(conn),
+			Runner:          runner,
+			Expires:         identity.Expires,
+			Device:          identity.Device,
+			Idle:            idle,
+			DefaultIdleOnly: idle != nil,
+			DefaultIdleThreshold: func() time.Duration {
+				if idle != nil {
+					return idle.Threshold
+				}
+				return 5 * time.Minute
+			}(),
+			DefaultCooldown:     policy.ActivityCooldown,
+			GPU:                 gpu,
+			GPUExecutable:       gpuExecutable,
+			BatchExecutable:     batchExecutable,
+			InventoryExecutable: inventoryExecutable,
+			Container:           containerRunner,
+			Services:            serviceSupervisor,
+		}
 		return w.Run(ctx)
 	default:
 		return errors.New("unknown Worker command")
@@ -296,17 +340,222 @@ func serviceSweepRuntime(dir string) *execution.DockerServiceRuntime {
 	return &execution.DockerServiceRuntime{State: dir, DockerBinary: strings.TrimSpace(os.Getenv("FABRIC_DOCKER_BIN"))}
 }
 
+func runStatus(dir string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: worker status [--json]")
+	}
+	view, readErr := localcontrol.ReadStatus(dir, time.Now().UTC())
+	pol, hasPol, polErr := localcontrol.ReadPolicy(dir)
+	if polErr != nil {
+		view.PolicyError = true
+	}
+	if *asJSON {
+		payload := map[string]any{
+			"status":        view,
+			"policy_exists": hasPol,
+		}
+		if hasPol && polErr == nil {
+			payload["policy"] = pol
+		}
+		if polErr != nil {
+			payload["policy_error"] = localcontrol.SanitizeText(polErr.Error(), localcontrol.MaxErrorBytes)
+		}
+		if readErr != nil {
+			payload["status_error"] = localcontrol.SanitizeText(readErr.Error(), localcontrol.MaxErrorBytes)
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(payload)
+	}
+	fmt.Fprintf(out, "State: %s (live=%v, connectivity=%s)\n", view.AdmissionState, view.Live, view.Connectivity)
+	if view.DeviceID != "" {
+		fmt.Fprintf(out, "Device: %s (pid=%d)\n", view.DeviceID, view.WorkerPID)
+	}
+	fmt.Fprintf(out, "Paused: %v | Emergency stop marker: %v\n", view.Paused, view.StopMarker)
+	if view.ActiveJob != nil {
+		cp := ""
+		if view.ActiveJob.CheckpointProgress != "" {
+			cp = " checkpoint=" + view.ActiveJob.CheckpointProgress
+		}
+		fmt.Fprintf(out, "Active job: %s (%s, %s)%s\n", view.ActiveJob.JobID, view.ActiveJob.AttemptID, view.ActiveJob.CommandID, cp)
+	}
+	if len(view.ActiveServices) > 0 {
+		fmt.Fprintf(out, "Active services: %d\n", len(view.ActiveServices))
+	}
+	if view.EffectivePolicy.Source != "" {
+		fmt.Fprintf(out, "Policy: source=%s idle_only=%v threshold=%ds cooldown=%ds quiet_windows=%d blocked_apps=%d\n",
+			view.EffectivePolicy.Source,
+			view.EffectivePolicy.IdleOnly,
+			view.EffectivePolicy.IdleThresholdSeconds,
+			view.EffectivePolicy.CooldownSeconds,
+			view.EffectivePolicy.QuietHoursCount,
+			view.EffectivePolicy.BlockedExecutablesCount,
+		)
+	}
+	if polErr != nil {
+		fmt.Fprintf(out, "Policy error (fail-closed): %s\n", localcontrol.SanitizeText(polErr.Error(), localcontrol.MaxErrorBytes))
+	} else if view.LastError != "" {
+		fmt.Fprintf(out, "Error [%s]: %s\n", view.LastErrorCode, view.LastError)
+	}
+	return nil
+}
+
+func runPause(dir string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("pause", flag.ContinueOnError)
+	noCheckpoint := fs.Bool("no-checkpoint", false, "block new work without checkpointing/stopping an active job")
+	reason := fs.String("reason", "CLI_LOCAL_PAUSE", "local pause reason")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: worker pause [--no-checkpoint] [--reason <text>]")
+	}
+	if err := localcontrol.SetPaused(dir, *reason, !*noCheckpoint); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "local admission pause recorded (checkpoint_running=%v)\n", !*noCheckpoint)
+	return nil
+}
+
+func runPolicy(dir string, args []string, out io.Writer) error {
+	if len(args) == 0 || args[0] == "show" {
+		if len(args) > 1 {
+			return errors.New("usage: worker policy show")
+		}
+		pol, exists, err := localcontrol.ReadPolicy(dir)
+		if err != nil {
+			return fmt.Errorf("policy.json invalid (fail-closed): %w", err)
+		}
+		if !exists {
+			fmt.Fprintln(out, "no local policy.json override (using startup environment policy)")
+			return nil
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(pol)
+	}
+	switch args[0] {
+	case "reset":
+		if len(args) != 1 {
+			return errors.New("usage: worker policy reset")
+		}
+		if err := os.Remove(filepath.Join(dir, localcontrol.PolicyFile)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		fmt.Fprintln(out, "local policy.json removed (Worker will revert to startup environment policy)")
+		return nil
+	case "set":
+		fs := flag.NewFlagSet("policy set", flag.ContinueOnError)
+		idleOnlyStr := fs.String("idle-only", "", "true or false")
+		idleThresholdStr := fs.String("idle-threshold", "", "duration between 1s and 24h (e.g. 5m)")
+		cooldownStr := fs.String("cooldown", "", "duration between 0s and 1h (e.g. 2s)")
+		quietStr := fs.String("quiet-hours", "", "comma-separated HH:MM-HH:MM windows (empty clears)")
+		blockExeStr := fs.String("block-exe", "", "comma-separated lowercase .exe basenames (empty clears)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: worker policy set [--idle-only true|false] [--idle-threshold 5m] [--cooldown 2s] [--quiet-hours HH:MM-HH:MM,...] [--block-exe app.exe,...]")
+		}
+		seen := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+		if len(seen) == 0 {
+			return errors.New("specify at least one policy flag")
+		}
+		pol, exists, err := localcontrol.ReadPolicy(dir)
+		if err != nil {
+			return fmt.Errorf("existing policy.json is invalid; fix it or run worker policy reset first: %w", err)
+		}
+		if !exists {
+			pol = localcontrol.DefaultLocalPolicy(false, localcontrol.DefaultThresholdSec, localcontrol.DefaultCooldownSec)
+		}
+		if seen["idle-only"] {
+			switch strings.ToLower(strings.TrimSpace(*idleOnlyStr)) {
+			case "true":
+				pol.IdleOnly = true
+			case "false":
+				pol.IdleOnly = false
+			default:
+				return errors.New("--idle-only must be true or false")
+			}
+		}
+		if seen["idle-threshold"] {
+			d, derr := time.ParseDuration(strings.TrimSpace(*idleThresholdStr))
+			if derr != nil || d < time.Second || d > 24*time.Hour || d%time.Second != 0 {
+				return errors.New("--idle-threshold must be a whole-second duration between 1s and 24h")
+			}
+			pol.IdleThresholdSeconds = int(d / time.Second)
+		}
+		if seen["cooldown"] {
+			d, derr := time.ParseDuration(strings.TrimSpace(*cooldownStr))
+			if derr != nil || d < 0 || d > time.Hour || d%time.Second != 0 {
+				return errors.New("--cooldown must be a whole-second duration between 0s and 1h")
+			}
+			cd := int(d / time.Second)
+			pol.CooldownSeconds = &cd
+		}
+		if seen["quiet-hours"] {
+			raw := strings.TrimSpace(*quietStr)
+			if raw == "" {
+				pol.QuietHours = nil
+			} else {
+				var windows []localcontrol.QuietHourWindow
+				for _, part := range strings.Split(raw, ",") {
+					start, end, ok := strings.Cut(strings.TrimSpace(part), "-")
+					if !ok {
+						return fmt.Errorf("invalid quiet window %q (expected HH:MM-HH:MM)", part)
+					}
+					windows = append(windows, localcontrol.QuietHourWindow{Start: strings.TrimSpace(start), End: strings.TrimSpace(end)})
+				}
+				pol.QuietHours = windows
+			}
+		}
+		if seen["block-exe"] {
+			raw := strings.TrimSpace(*blockExeStr)
+			if raw == "" {
+				pol.BlockedExecutables = nil
+			} else {
+				var exes []string
+				for _, part := range strings.Split(raw, ",") {
+					norm, nerr := localcontrol.NormalizeExecutableName(part)
+					if nerr != nil {
+						return nerr
+					}
+					exes = append(exes, norm)
+				}
+				pol.BlockedExecutables = exes
+			}
+		}
+		if err := localcontrol.WritePolicy(dir, pol); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "local policy.json updated")
+		return nil
+	default:
+		return errors.New("usage: worker policy <show|set|reset>")
+	}
+}
+
 // ownerStop records the stop marker first, so a running Worker stops even if
 // the sweep fails, then force-removes this Worker's labeled service containers
 // whether or not the Worker or its service supervisor is running. It runs
 // without the state lock and never writes the service journal.
 func ownerStop(ctx context.Context, dir string, rt execution.ServiceRuntime, out io.Writer) error {
-	if err := localstate.Write(filepath.Join(dir, "stop"), []byte("owner stop")); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	removed, err := execution.SweepOwnedServices(ctx, rt)
+	removed, err := localcontrol.TriggerEmergencyStop(ctx, dir, func(sctx context.Context) ([]string, error) {
+		items, serr := execution.SweepOwnedServices(sctx, rt)
+		ids := make([]string, 0, len(items))
+		for _, it := range items {
+			ids = append(ids, it.ID)
+		}
+		return ids, serr
+	})
 	switch {
 	case err == nil:
 		fmt.Fprintf(out, "owner stop recorded; removed %d managed service containers\n", len(removed))

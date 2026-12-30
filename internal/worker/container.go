@@ -47,8 +47,8 @@ func (w *Worker) handleGoTest(
 	staged, stageErr := w.stageSnapshot(runCtx, ref, offer.Job.Snapshot, liveUntil, ownerInterrupted)
 	if stageErr != nil {
 		slog.Warn("go-test snapshot staging failed before launch", "attempt", ref.AttemptId, "trace_id", offer.GetTraceId(), "error", stageErr.Error())
-		if ownerInterrupted.Load() && w.Idle != nil {
-			w.Idle.Reset(execution.Clock())
+		if ownerInterrupted.Load() && w.currentIdle() != nil {
+			w.currentIdle().Reset(execution.Clock())
 		}
 		cancel()
 		<-renewed
@@ -83,10 +83,10 @@ func (w *Worker) handleGoTest(
 				cancelRequested.Store(true)
 				return false
 			}
-			if !w.idleAllowed() {
+			if !w.idleAllowed() || w.localInterruptsRunning() {
 				ownerInterrupted.Store(true)
 			}
-			return !w.blocked(ctx) && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
+			return !w.hardBlocked(ctx) && w.idleAllowed() && !w.localInterruptsRunning() && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
 		},
 		LeaseDeadlineUnixMs: func() int64 {
 			rem := time.Duration(liveUntil.Load()) - execution.Clock() - cleanupMargin
@@ -108,8 +108,8 @@ func (w *Worker) handleGoTest(
 		Timeout:    time.Duration(offer.Job.TimeoutSeconds) * time.Second,
 	}, cguard)
 
-	if ownerInterrupted.Load() && w.Idle != nil {
-		w.Idle.Reset(execution.Clock())
+	if ownerInterrupted.Load() && w.currentIdle() != nil {
+		w.currentIdle().Reset(execution.Clock())
 	}
 
 	if runErr != nil {

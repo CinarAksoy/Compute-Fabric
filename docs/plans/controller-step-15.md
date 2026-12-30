@@ -1,8 +1,8 @@
 # Step 15 · Desktop Tray and Local Owner Controls
 
-**Status — Planned.** Depends on [Step 14](controller-step-14.md) (Owner Web Dashboard) and the owner-priority Worker foundations from [Step 5](controller-step-5.md), [Step 6](controller-step-6.md), and [Step 13](controller-step-13.md). This is the second of three plans delivering **Phase 5 (Beta)** in the [roadmap](../roadmap.md); [Step 16](controller-step-16.md) completes the guided installer, onboarding, benchmarks, and beta release gate.
+**Status — Completed (2026-12-30; interactive desktop tray UI walkthrough, live interactive `notepad.exe` focus test, and Docker Desktop container-sweep check remain open below).** Depends on [Step 14](controller-step-14.md) (Owner Web Dashboard) and the owner-priority Worker foundations from [Step 5](controller-step-5.md), [Step 6](controller-step-6.md), and [Step 13](controller-step-13.md). This is the second of three plans delivering **Phase 5 (Beta)** in the [roadmap](../roadmap.md); [Step 16](controller-step-16.md) completes the guided installer, onboarding, benchmarks, and beta release gate.
 
-**Toolchain decision (verified on Windows AMD64 host).** `cargo`/`rustc` and `gcc` are **not installed** on this host, while `go 1.27.5 windows/amd64` and `golang.org/x/sys v0.41.0` are already in `go.mod`. Rather than blocking Phase 5 on a Rust/Tauri/WebView2 toolchain, Step 15 implements a **zero-CGO, pure-Go native Windows system tray application** (`cmd/fabric-tray` + `apps/tray/`) using Win32 `Shell_NotifyIconW` (`shell32.dll`, `user32.dll`, `gdi32.dll`, `kernel32.dll`), compiling cleanly with `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` into a tiny standalone binary (~4–8 MiB RSS) with zero external runtime dependencies. The local Worker control protocol (`internal/localcontrol/`) is file/IPC-based and shell-agnostic, so a future Tauri or macOS MenuBar shell can adopt the exact same local contract without Worker changes.
+**Toolchain decision (verified on Windows AMD64 host).** `cargo`/`rustc` and `gcc` are **not installed** on this host, while `go 1.27.5 windows/amd64` and `golang.org/x/sys v0.41.0` are already in `go.mod`. Rather than blocking Phase 5 on a Rust/Tauri/WebView2 toolchain, Step 15 implements a **zero-CGO, pure-Go native Windows system tray application** (`cmd/fabric-tray` + `apps/tray/`) using Win32 `Shell_NotifyIconW` (`shell32.dll`, `user32.dll`, `gdi32.dll`, `kernel32.dll`), compiling cleanly with `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` into a standalone zero-dependency binary (`17,303,040` bytes on disk because `internal/execution` transitively links `grpc`/`protobuf`; measured idle `WorkingSet` RSS **`16.2 MiB`**, `Private` **`46.48 MiB`**, CPU `0.047 s`). The local Worker control protocol (`internal/localcontrol/`) is file/IPC-based and shell-agnostic, so a future Tauri or macOS MenuBar shell can adopt the exact same local contract without Worker changes.
 
 **Scope guardrails (per [product.md](../product.md), [architecture.md](../architecture.md), and [CLAUDE.md](../../CLAUDE.md)).**
 - **100% offline owner authority:** local status inspection, local admission pause/resume, activity policy edits, and immediate emergency stop (`worker stop` parity) MUST work locally even when the Controller is unreachable, crashed, or network-partitioned.
@@ -16,89 +16,83 @@
 
 ## 15.1 Define local Worker status, control, and policy contract (`ADR-012`)
 
-- [ ] Draft `ADR-012` (`docs/adr/0012-desktop-tray-and-local-owner-control.md`) covering:
-  - Rationale for pure-Go Win32 `Shell_NotifyIconW` (`CGO_ENABLED=0`) over Tauri/WebView2 on the current Windows toolchain, while keeping the local control contract shell-agnostic for future macOS/Linux/Tauri frontends.
-  - Owner-ACL-protected state files under `FABRIC_WORKER_STATE`:
-    - `status.json` (Worker-written, atomic snapshot refreshed on state transitions and every `1s`): schema version, Worker PID, start timestamp, device ID, Controller connectivity (`CONNECTED` | `DISCONNECTED`), admission state (`READY` | `BUSY` | `PAUSED_LOCAL` | `BLOCKED_ACTIVITY` | `BLOCKED_QUIET_HOURS` | `BLOCKED_APP` | `STOPPED_EMERGENCY` | `REVOKED` | `UNSAFE`), effective policy summary, active job metadata (`job_id`, `attempt_id`, `command_id`, `checkpoint_progress`, `started_at` — zero stdout/payloads/secrets), active service summaries (`service_id`, `alias`, `state`, `host_port`), last error code, and `updated_at`.
-    - `pause` (Tray/CLI-written atomic marker): local admission pause (`reason`, `requested_at`, `checkpoint_running: bool`); distinct from `stop` so pausing does not require a full Worker restart.
-    - `stop` (existing Step 3/13 emergency stop marker): immediately terminates active job trees AND local managed service containers, persisting until explicit `worker start`.
-    - `policy.json` (Tray/CLI-written atomic local owner policy override): `idle_only` (`bool`), `idle_threshold_seconds` (`1..86400`), `quiet_hours` (optional local-time daily windows `HH:MM–HH:MM`), `blocked_executables` (bounded allow-validated list of `<= 32` lowercase `.exe` basenames, e.g. games/creative apps, matched strictly by executable basename without paths or regexes), and `updated_at`.
-  - Explicit privacy invariant: zero keyboard hooks (`SetWindowsHookEx`), zero `GetWindowTextW` title reads, zero screen capture APIs, zero telemetry exfiltration of foreground app names to the Controller (Controller receives only generic `AVAILABILITY_BLOCKED` / `OWNER_ACTIVITY`, never which app or game the owner is running!).
+- [x] Draft `ADR-012` (`docs/adr/0012-desktop-tray-and-local-owner-control.md`) covering pure-Go Win32 `Shell_NotifyIconW`, owner-ACL-protected state files (`status.json`, `pause`, `stop`, `policy.json` with `cooldown_seconds`), stale-PID/freshness checks, fail-closed `policy.json` hot-reload, strict zero-content-capture privacy boundary, and optional Dashboard loopback integration.
 
-**Exit check.** `ADR-012` reviewed against [architecture.md](../architecture.md) and [CLAUDE.md](../../CLAUDE.md); `tests/contracts/validate_step1.py` passes with 0 broken links.
+**Exit check.** Passed: `ADR-012` added and `tests/contracts/validate_step1.py` passed (`342` local Markdown links valid; zero `proto/`, `api/v1/openapi.yaml`, or schema `8` changes).
 
 ## 15.2 Implement `internal/localcontrol/` and Worker live status/policy loop
 
-- [ ] Create `internal/localcontrol/` providing atomic read/write/validation helpers built on `internal/localstate/`:
-  - `StatusSnapshot` writer/reader with stale-PID liveness check (Windows `OpenProcess` `SYNCHRONIZE` / `GetExitCodeProcess` + `updated_at` staleness window `> 5s` -> Tray displays `WORKER OFFLINE` rather than stale `READY`).
-  - `LocalPolicy` validator & atomic persistence (`policy.json`): validates bounds (`idle_threshold_seconds`, `quiet_hours` syntax, `blocked_executables` strict `[a-z0-9._-]+\.exe` basename regex, max file size `8 KiB`).
-  - `PauseMarker` (`SetPaused` / `ClearPaused` / `IsPaused`) and unified `TriggerEmergencyStop` invoking the exact same `stop` marker + immediate local Job Object / managed service container sweep path as `worker stop`.
-- [ ] Extend `internal/policy/` with:
-  - Quiet-hours evaluator (local wall clock, handles overnight windows like `22:00–07:00`).
-  - Foreground-executable matcher (`internal/telemetry/foreground_windows.go`, stubbed on non-Windows) using ONLY `GetForegroundWindow` -> `GetWindowThreadProcessId` -> `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` -> `QueryFullProcessImageNameW` -> `filepath.Base` (lowercased). Explicitly never calls `GetWindowTextW` or any input/screen hook.
-- [ ] Integrate `internal/localcontrol/` into `internal/worker/worker.go` and `cmd/worker/main.go`:
-  - Publish `status.json` atomically on startup, every state transition, job start/checkpoint/end, service state change, and `1s` tick; remove/mark `STOPPED` cleanly on graceful exit.
-  - Watch `pause` and `policy.json` on the existing fast local monitor loop (`<= 500ms` reaction time, completely independent of Controller RPCs):
-    - When `pause` appears: immediately flip `announcedReady` false, block new claims (`AVAILABILITY_BLOCKED`), and if a checkpointable `batch` job is running, trigger cooperative local checkpoint + `PAUSED` (`OWNER_ACTIVITY`) before releasing the slot.
-    - When `policy.json` changes: atomically validate and hot-reload `IdleGate`, quiet hours, and `blocked_executables`. If `policy.json` is malformed or tampered, fail closed to `BLOCKED` and record a local policy error in `status.json` (never silently fall back to unrestricted admission!).
-    - Never leak foreground executable names or local quiet-hours config in Controller heartbeats or logs (report only `AVAILABILITY_BLOCKED` / `OWNER_ACTIVITY`).
-  - Add CLI parity commands: `worker status`, `worker pause`, `worker resume` (all working 100% offline against `FABRIC_WORKER_STATE`).
+- [x] Created `internal/localcontrol/` (`control.go`, `proc_windows.go`, `proc_other.go`, `control_test.go`) with:
+  - Atomic bounded `StatusSnapshot` writer/reader (`status.json`), `FILE_SHARE_DELETE` shared reads on Windows (eliminating `MoveFileEx` `Access is denied` races under concurrent Tray/CLI/Dashboard polling), stale-PID liveness (`OpenProcess` + `WaitForSingleObject(0)` + `GetExitCodeProcess == STILL_ACTIVE`) and `> 5s` freshness check -> `OFFLINE` (preserving `STOPPED_EMERGENCY` when `stop` marker exists).
+  - Strict `LocalPolicy` validator & atomic persistence (`policy.json`, `<= 8 KiB`, `idle_only`, `idle_threshold_seconds`, optional `cooldown_seconds`, `quiet_hours`, `blocked_executables` matching `^[a-z0-9][a-z0-9._-]{0,63}\.exe$`).
+  - `PauseMarker` (`SetPaused` / `ClearPaused` / `ReadPause` failing closed on corrupt markers) and unified `TriggerEmergencyStop` (always writes `stop` before running optional owned-service container sweeper).
+- [x] Extended `internal/policy/` (`local.go`, `idle.go`, `local_test.go`) with quiet-hours evaluation (including overnight wraparound), foreground executable basename matching, and lock-safe hot-reloadable `IdleGate.SetPolicy` / `Config`.
+- [x] Added `internal/telemetry/foreground.go`, `foreground_windows.go`, `foreground_other.go` using strictly `GetForegroundWindow` -> `GetWindowThreadProcessId` -> `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` -> `QueryFullProcessImageNameW` -> lowercased `filepath.Base`.
+- [x] Integrated `internal/localcontrol/` into `internal/worker/localcontrol.go`, `internal/worker/worker.go`, `internal/worker/container.go`, `internal/worker/service.go`, and `cmd/worker/main.go` (`worker status [--json]`, `worker pause [--no-checkpoint] [--reason <text>]`, `worker resume`, `worker policy <show|set|reset>`).
 
-**Exit check.** Unit and fault tests (`internal/localcontrol/*_test.go`, `internal/policy/*_test.go`, `internal/worker/*_test.go`) verify `< 500ms` local pause blocking, offline emergency stop during hung/unreachable Controller gRPC, quiet-hours overnight wraparound, foreground executable matching, malformed `policy.json` fail-closed behavior, and zero app-name leakage into Controller protobuf messages.
+**Exit check.** Passed: `internal/localcontrol`, `internal/policy`, `internal/telemetry`, and `internal/worker` (`TestLocalPausePolicyHotReloadAndPrivacy`: `197.8 ms` local pause reaction, quiet hours, blocked app with zero heartbeat/status leakage, malformed `policy.json` fail-closed `POLICY_ERROR` + `AVAILABILITY_BLOCKED`, offline emergency stop) all passed.
 
 ## 15.3 Implement pure-Go Windows System Tray (`apps/tray/` & `cmd/fabric-tray/`)
 
-- [ ] Structure shared UI logic in `apps/tray/` (platform-neutral state presenter, menu model, status formatting, icon state selection) and Windows Win32 shell in `cmd/fabric-tray/` (`*_windows.go` + explicit non-Windows stub `*_other.go` printing unsupported-platform message so `go build ./...` remains cross-platform clean):
-  - **Dynamic tray icon & tooltip** (embedded deterministic ICO/DIB resources generated cleanly in Go — zero external asset files needed at runtime):
-    - Green (`READY` — idle, accepting work)
-    - Blue (`BUSY` — running job `<J#>` or `<N>` active services)
-    - Amber (`PAUSED_LOCAL` / `BLOCKED_ACTIVITY` / `BLOCKED_QUIET_HOURS` / `BLOCKED_APP` / `DISCONNECTED`)
-    - Red (`STOPPED_EMERGENCY` / `REVOKED` / `POLICY_ERROR`)
-    - Gray (`WORKER OFFLINE`)
-  - **Native right-click context menu** (always responsive on a dedicated Win32 message-pump goroutine locked to OS thread via `runtime.LockOSThread()`, never blocked by file/IPC I/O):
-    - Read-only status header lines: Worker state + Device ID, Controller connectivity, Active job + checkpoint progress (if any), Active private services count.
-    - **Pause Work (Local)** / **Resume Work** toggle (one-click `pause` marker).
-    - **Emergency Stop Now** (writes `stop` marker + triggers immediate local job/service sweep; shows Windows balloon/toast confirmation once teardown completes, even offline).
-    - **Owner Policy** submenu:
-      - Toggle **Idle-Only Mode** (on/off)
-      - Quick **Idle Threshold** presets (`1 min`, `5 min`, `10 min`, `15 min`, `30 min`)
-      - Toggle **Gaming / Creative App Guard** (opens lightweight local policy editor / loopback settings dialog or edits `policy.json` via validated native form / local dashboard policy drawer)
-      - **Quiet Hours** quick preset / configure
-    - **Open Owner Dashboard** (launches default browser to `http://127.0.0.1:18080` if `fabric-dashboard` is reachable, or prompts to start it).
-    - **Quit Tray** (exits tray UI cleanly without killing a running Worker unless the user clicked Emergency Stop).
-- [ ] Single-instance guard using a per-user Windows named mutex (`Local\ComputeFabricTray-<state-hash>`) so double-clicking `fabric-tray.exe` never spawns duplicate tray icons.
+- [x] Implemented platform-neutral presentation, deterministic 32×32 BGRA + 1bpp AND-mask icon generator, menu builder, and action dispatcher in `apps/tray/` (`icons.go`, `presenter.go`, `presenter_test.go`).
+- [x] Implemented zero-CGO native Win32 shell in `cmd/fabric-tray/` (`main.go`, `tray_windows.go`, `tray_other.go`, `main_test.go`, `tray_windows_test.go`): `Shell_NotifyIconW`, `TaskbarCreated` recovery, OS-locked UI thread (`runtime.LockOSThread()`), async background polling & menu action dispatch, `NIF_INFO` balloon notifications, single-instance per-user named mutex (`Local\ComputeFabricTray-<state-hash>`), and clean non-Windows stub.
 
-**Exit check.** `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` succeeds cleanly on Windows AMD64; `apps/tray` unit tests verify state-to-icon/menu mapping, offline stale-PID handling, and menu action dispatch without requiring an interactive desktop.
+**Exit check.** Passed: `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` succeeded; `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...` succeeded; `apps/tray` and `cmd/fabric-tray` tests verified state/icon/tooltip mapping, Win32 AMD64 struct sizes (`NOTIFYICONDATAW=976`, `WNDCLASSEXW=80`, `MSG=48`, `ICONINFO=32`), and real Windows single-instance mutex exclusion.
 
 ## 15.4 Optional local policy panel integration with Dashboard (`127.0.0.1`)
 
-- [ ] Allow `fabric-dashboard` (when running on the same Windows host as the local Worker with `FABRIC_WORKER_STATE` configured) to optionally read `status.json` and edit `policy.json` through CSRF-protected loopback routes (`GET /api/local-worker/status`, `POST /api/local-worker/policy`, `POST /api/local-worker/pause`, `POST /api/local-worker/stop`) so owners can comfortably configure custom quiet-hours schedules and blocked `.exe` lists in the browser UI while the Tray remains the instant 1-click daily control.
-- [ ] Keep this integration strictly optional and loopback-only: if `FABRIC_WORKER_STATE` is not present (e.g., laptop Dashboard managing a remote home Worker via Oracle), the Dashboard cleanly omits local-machine controls.
+- [x] Added optional `--worker-state` / `FABRIC_WORKER_STATE` integration in `cmd/fabric-dashboard/main.go`, `internal/dashboard/local_worker.go`, `internal/dashboard/server.go`, and `apps/dashboard/src/components/LocalWorkerPanel.tsx` (`GET /api/local-worker/status`, `POST /api/local-worker/policy`, `POST /api/local-worker/pause`, `POST /api/local-worker/stop`), strictly behind Step 14's exact `Host`, launch-token session cookie, `Origin`/`Sec-Fetch-Site`, and `X-Fabric-CSRF` checks. Cleanly returns `404 LOCAL_WORKER_DISABLED` and omits the panel when unset.
 
-**Exit check.** Automated tests verify Dashboard local-worker endpoints enforce the same CSRF/loopback boundary, validate `policy.json` strictly, and degrade cleanly when no local Worker state exists.
+**Exit check.** Passed: `internal/dashboard` tests (`TestLocalWorkerRoutesDisabledByDefault`, `TestLocalWorkerRoutesAuthCSRFAndActions`), `apps/dashboard` (`typecheck`, `18/18` Vitest tests, Vite build), and live loopback BFF smoke test (`401` unauthenticated, `200` authenticated `local_worker_enabled=true` -> `STOPPED_EMERGENCY`) passed.
 
 ## 15.5 Live Windows runtime & offline fault verification
 
-- [ ] Run real Windows 11 desktop verification with a live local Controller + Windows Worker + `fabric-tray.exe`:
-  - Verify `fabric-tray.exe` launches cleanly with single-instance mutex, low idle overhead (record RSS MiB and CPU %), and accurate live status transitions across `READY` -> `BUSY` (`batch 10000`) -> `PAUSED_LOCAL` -> `READY`.
-  - Verify local **Pause Work** blocks new job admission in `< 2s` and cooperatively checkpoints a running `batch` job.
-  - Verify **Offline Emergency Stop**: kill/stop the local Controller process while a job (and, if Docker Desktop is active, a managed service container) is running, click **Emergency Stop Now** in the tray (and test `worker stop` parity), and confirm immediate local process termination (`< 2s`), `STOPPED_EMERGENCY` state in `status.json`, zero residual child processes, and clean reconciliation once the Controller returns.
-  - Verify foreground-app guard: add a benign test executable (e.g., `notepad.exe`) to `blocked_executables`, focus it, confirm `status.json` transitions to `BLOCKED_APP` within `2s` while Controller heartbeat shows only `AVAILABILITY_BLOCKED` with zero mention of `notepad.exe`.
-  - Static privacy audit: grep `internal/telemetry/`, `internal/policy/`, `internal/localcontrol/`, `apps/tray/`, and `cmd/fabric-tray/` to confirm zero references to keyboard hook APIs (`SetWindowsHookEx`), window title APIs (`GetWindowText`), clipboard APIs, or screen capture APIs.
+- [x] Verified live against a disposable local PostgreSQL 17.5 cluster (`postgres.exe` started directly, deleted cleanly after run) with `controller.exe`, `worker.exe`, `fabric.exe`, `batch.exe`, `fabric-tray.exe`, and `fabric-dashboard.exe` on Windows 11 AMD64:
+  - `worker.exe enroll` (`W1`), `worker.exe start`, `worker.exe status --json` -> `READY` / `CONNECTED` / `live=true`; zero secrets in `status.json`.
+  - `icacls` confirmed strictly `NT AUTHORITY\SYSTEM` + current owner (`CINAR\ernos`) on `worker-state`, `status.json`, `policy.json`, `pause`, and `stop`.
+  - `fabric-tray.exe` launched cleanly (`RSS=16.2 MiB`, `Private=46.48 MiB`, `CPU=0.047 s`); second launch exited with code `0` leaving exactly `1` running `fabric-tray` process.
+  - Offline CLI `worker policy set` / `show` / `reset` hot-reloaded live in `status.json` (`source=policy.json thresh=600s cooldown=3s quiet=1 blocked=1`); zero leak of `nonexistentgame999.exe`.
+  - Live `batch 50000` (`J1`/`A1`): transitioned `READY` -> `BUSY` -> `worker pause` reached `PAUSED_LOCAL` in **`304 ms`** (earlier run **`188.1 ms`**) -> cooperative checkpoint `C1` (`2911/50000`, `PAUSED`, `OWNER_ACTIVITY`) -> `worker resume` -> `A2` `JOB_STATE_SUCCEEDED` (`elapsed_ms=5734`).
+  - Live offline emergency stop (`J2`/`A3`): killed `controller.exe` mid-run, invoked `worker stop`; Job Object terminated `batch.exe` (`elapsed_ms=188`, earlier run **`62 ms`**), saved pending result durably, exited `worker.exe` in `2085.5 ms` (final dead-Controller gRPC drain), persisted `STOPPED_EMERGENCY` (`stop_marker=True`), `0` residual `batch.exe` processes.
+  - Static privacy API audit returned zero hits for `SetWindowsHookEx`, `GetWindowText`, `OpenClipboard`, `GetClipboardData`, `BitBlt`, `PrintWindow`, `GetAsyncKeyState`, `GetKeyState`, or `RegisterRawInput` (only `procGetCursorPos` inside `tray_windows.go` for right-click menu placement).
+  - **Honest unverified items (non-interactive session):** right-clicking the live taskbar icon menu visually, interactive balloon toast observation, interactive `notepad.exe` window-focus test against real `GetForegroundWindow`, and live Docker Desktop managed service container teardown during `worker stop` (Docker Desktop daemon was stopped during verification) were not exercised interactively. Note also: Oracle ARM64 Controller requires **no redeploy** because `proto/`, `api/v1/openapi.yaml`, and PostgreSQL schema `8` are unchanged (`:step14` remains compatible).
 
-**Exit check.** All Windows runtime and offline fault scenarios pass with recorded latency measurements and zero residual processes.
+**Exit check.** Passed for automated unit, fault, cross-platform build, contract, dashboard, and non-interactive live Windows runtime checks.
 
 ## 15.6 Acceptance and verification
 
 | Acceptance case | Passing evidence |
 | --- | --- |
-| `TrayBuildAndSingleInstance` | `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` succeeds on Windows AMD64 without Rust/GCC; second launch exits cleanly via per-user mutex |
-| `LocalPauseAndPolicyHotReload` | Unit + live Windows Worker tests confirm one-click Pause blocks new work in `< 2s`, triggers cooperative checkpoint on running `batch`, and `policy.json` changes reload in `< 500ms` (malformed JSON fails closed to `BLOCKED`) |
-| `OfflineEmergencyStop` | Fault test + live Windows run with Controller killed/unreachable confirm Tray Emergency Stop terminates active Job Object tree (and managed containers when present) in `< 2s` and persists `stop` marker until explicit `worker start` |
-| `PrivacyAndNoContentCapture` | Automated tests + static API audit confirm only elapsed input time and configured executable basename are checked; zero keystrokes, window titles, or screenshots captured; app names never sent to Controller |
-| `StaleWorkerDetectionAndACL` | Unit tests verify dead Worker PID or stale `status.json` displays `WORKER OFFLINE`; `localstate` Windows ACLs restrict `status.json`, `pause`, `stop`, and `policy.json` to current user + SYSTEM |
+| `TrayBuildAndSingleInstance` | **Passed:** `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` succeeded without Rust/GCC; live second launch exited `0` with `1` process via per-user mutex; `TestSingleInstanceMutexAndNotifyIconLayout` passed |
+| `LocalPauseAndPolicyHotReload` | **Passed:** `TestLocalPausePolicyHotReloadAndPrivacy` (`197.8 ms` pause reaction; malformed JSON -> `POLICY_ERROR` + `AVAILABILITY_BLOCKED`); live `batch 50000` `worker pause` reached `PAUSED_LOCAL` in `304 ms` (`188.1 ms` prior run), checkpointed `C1`, resumed to `SUCCEEDED`; offline `worker policy set/reset` reloaded live |
+| `OfflineEmergencyStop` | **Passed (CPU Job Object; Docker Desktop stopped):** live killed Controller mid-`batch 50000`, `worker stop` killed Job Object tree in `188 ms` (`62 ms` prior run), persisted `STOPPED_EMERGENCY`, `0` residual processes; mocked sweeper verified in `internal/localcontrol`, `apps/tray`, and `internal/dashboard` |
+| `PrivacyAndNoContentCapture` | **Passed:** static API audit zero forbidden API hits; unit + live tests confirmed blocked executable names never appear in `status.json`, logs, or Controller heartbeats |
+| `StaleWorkerDetectionAndACL` | **Passed:** `TestStatusFreshnessAndDeadPID` verified stale `> 5s` and dead PID -> `OFFLINE` (preserving `STOPPED_EMERGENCY` when `stop` marker exists); live `icacls` verified strictly `NT AUTHORITY\SYSTEM` + current owner on `status.json`, `policy.json`, `pause`, `stop` |
 
-- [ ] Run `gofmt -l .`, `go build ./...`, `go vet ./...`, `go test ./...`, `tests/contracts/validate_step1.py`, and Windows runtime verification.
-- [ ] Update [worker-local.md](../worker-local.md), [README.md](../../README.md), and [roadmap.md](../roadmap.md) with Step 15 tray and local-control verification records.
+### Verified Windows AMD64 binary SHA-256 checksums
+
+| Binary | Size (bytes) | SHA-256 |
+| --- | --- | --- |
+| `batch.exe` | 5,257,216 | `21ab9f7c2db07d4f547a9a608751bb114d9f64904c87c42790cac088bc891010` |
+| `controller.exe` | 27,302,912 | `a25f1fa8a94f3ffd3c4d2450c93b70792a56ada39c94416f545f091446d97af4` |
+| `fabric-dashboard.exe` | 21,395,456 | `abc6999f4ed1f7aae0d4ea00b5991c668f999f90c70c0c194f52d74150445050` |
+| `fabric-tray.exe` (`CGO_ENABLED=0 -ldflags="-H=windowsgui"`) | 17,303,040 | `e2dae9759793e7255c944ae310fc3a9e97a6e73e4f4fca9830f710de7f3a8215` |
+| `fabric.exe` | 18,950,656 | `15bafa8710f4b4e50135f95f16e79a43df72022fee8e16754bcb955f082b7b0d` |
+| `sum.exe` | 2,733,056 | `bb0c0b6a23668212c7b995ee745e5839e8331172d45870b0e43a25346da080ac` |
+| `worker.exe` | 21,107,712 | `c81bdfbd908e05e1b32c59dbcfe6fac63be298e591265c1bacbf54786328a5b8` |
+
+### Command results
+
+- `gofmt -l` (touched packages): clean
+- `go build ./...`: exit `0`
+- `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray`: exit `0`
+- `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...`: exit `0`
+- `go vet ./...`: exit `0`
+- `go test ./...`: exit `0` (PG integration tests skipped when `FABRIC_TEST_DATABASE_URL` unset; `internal/store`, `internal/scheduler`, `internal/transport`, `cmd/controller` unchanged in Step 15)
+- `apps/dashboard`: `npm run typecheck`, `npm run test` (`18/18` passed), `npm run build` (`302.64 kB` JS / `11.02 kB` CSS)
+- `tests/contracts/validate_step1.py`: exit `0` (`135` HTTP examples, `57` textproto examples, `15` RPCs, `342` local Markdown links)
+
+- [x] Run `gofmt -l .`, `go build ./...`, `go vet ./...`, `go test ./...`, `tests/contracts/validate_step1.py`, and Windows runtime verification.
+- [x] Update [worker-local.md](../worker-local.md), [README.md](../../README.md), and [roadmap.md](../roadmap.md) with Step 15 tray and local-control verification records.
 
 **Completion.** Owners have zero-dependency native desktop tray visibility and guaranteed offline-capable local priority controls on Windows. [Step 16](controller-step-16.md) packages the full stack into a guided installer, captures reproducible Beta benchmarks, documents macOS client/prototype status, and establishes the honest Beta release gate.

@@ -236,3 +236,36 @@ ssh -i $key -o ExitOnForwardFailure=yes -N -L 127.0.0.1:19100:127.0.0.1:19100 ub
 - **Remote private access (SSH port-forward or local proxy):** Because services bind strictly to `127.0.0.1:<port>` on the Worker host (and run inside a dedicated ICC-disabled Docker bridge network), remote clients on a private network or tailnet must reach them through an owner-authorized SSH port-forward or local reverse proxy—never publish `0.0.0.0:<port>` or expose services to the public internet.
 - **Bounded redacted diagnostics:** Retrieve lifecycle transitions, restart counts, HTTP probe status, and bounded redacted diagnostics (`<= 256` ASCII chars) with `fabric services inspect <SVn>` and `fabric services events <SVn> [--limit 20]`.
 - **Emergency stop:** `worker stop` immediately terminates and removes all local managed service containers (`label=com.computefabric.kind=service`) even while disconnected from the Controller, without touching unrelated host containers, and reports `STOPPED` on reconnect.
+
+## 9. Offline local owner controls and Windows system tray (Step 15)
+
+All local owner controls operate strictly through owner-ACL-protected files under `FABRIC_WORKER_STATE` (`status.json`, `pause`, `stop`, `policy.json`) with zero network listeners and full offline authority even while the Controller is unreachable. See [ADR-012](adr/0012-desktop-tray-and-local-owner-control.md).
+
+### Offline CLI commands (no Controller required)
+
+```powershell
+& "$bin/worker.exe" status [--json]
+& "$bin/worker.exe" pause [--no-checkpoint] [--reason <text>]
+& "$bin/worker.exe" resume
+& "$bin/worker.exe" policy show
+& "$bin/worker.exe" policy set --idle-only true --idle-threshold 5m --cooldown 2s --quiet-hours 22:00-07:00 --block-exe obs64.exe
+& "$bin/worker.exe" policy reset
+& "$bin/worker.exe" stop
+```
+
+- `pause` blocks new admission immediately (`< 500 ms` local monitor loop) and cooperatively checkpoints a running `batch` job by default (`--no-checkpoint` blocks new admission only).
+- `policy.json` hot-reloads without restarting the Worker; malformed or oversized `policy.json` files fail closed to `POLICY_ERROR` (`AVAILABILITY_BLOCKED` on the Controller).
+- Privacy boundary: activity and optional app-exclusion rules check strictly `GetLastInputInfo` elapsed time and lowercased foreground executable basenames (`[a-z0-9][a-z0-9._-]{0,63}\.exe`). Zero keystrokes, window titles, clipboard contents, or screenshots are read, and executable names never leave the local machine.
+
+### Pure-Go Windows system tray (`cmd/fabric-tray`)
+
+```powershell
+$env:CGO_ENABLED = '0'
+go build -ldflags="-H=windowsgui" -o "$bin/fabric-tray.exe" ./cmd/fabric-tray
+Remove-Item Env:CGO_ENABLED
+& "$bin/fabric-tray.exe" --state-dir "$env:LOCALAPPDATA/ComputeFabric/worker" --dashboard-url "http://127.0.0.1:18080"
+```
+
+The tray uses a per-user named mutex (`Local\ComputeFabricTray-<state-hash>`) so duplicate launches exit cleanly with code `0`, renders dynamic Green/Blue/Amber/Red/Gray status icons and tooltips, provides one-click **Pause/Resume Work**, **Emergency Stop Now**, **Owner Policy** presets (idle-only toggle, idle threshold, quiet hours, edit `policy.json`), **Open Owner Dashboard**, and **Quit Tray** (leaving a running Worker active).
+
+To expose optional same-host controls inside the Owner Web Dashboard as well, pass `--worker-state` (or set `FABRIC_WORKER_STATE`) to `fabric-dashboard.exe`; all `/api/local-worker/*` routes stay strictly gated behind Step 14's loopback `Host`, launch-token session cookie, `Origin`/`Sec-Fetch-Site`, and `X-Fabric-CSRF` protections.

@@ -1,4 +1,5 @@
 import { StateBadge } from '../components/Badges';
+import { LocalWorkerPanel } from '../components/LocalWorkerPanel';
 import type { DeviceInfo } from '../types';
 import { formatAge } from '../utils';
 
@@ -6,21 +7,51 @@ interface Props {
   devices: DeviceInfo[];
   loading: boolean;
   error: string | null;
+  localWorkerEnabled?: boolean;
+  refreshTick?: number;
+  onNotify?: (msg: string, isError?: boolean) => void;
 }
 
-export function DevicesScreen({ devices, loading, error }: Props) {
+export function DevicesScreen({
+  devices,
+  loading,
+  error,
+  localWorkerEnabled = false,
+  refreshTick = 0,
+  onNotify = () => {},
+}: Props) {
+  const localPanel = localWorkerEnabled ? (
+    <LocalWorkerPanel refreshTick={refreshTick} onNotify={onNotify} />
+  ) : null;
   if (error && devices.length === 0) {
-    return <div className="notice notice-bad">{error}</div>;
+    return (
+      <>
+        {localPanel}
+        <div className="notice notice-bad">{error}</div>
+      </>
+    );
   }
   if (loading && devices.length === 0) {
-    return <div className="card muted">Loading devices…</div>;
+    return (
+      <>
+        {localPanel}
+        <div className="card muted">Loading devices…</div>
+      </>
+    );
   }
   if (devices.length === 0) {
-    return <div className="card muted">No registered Workers found for this owner.</div>;
+    return (
+      <>
+        {localPanel}
+        <div className="card muted">No registered Workers found for this owner.</div>
+      </>
+    );
   }
 
   return (
-    <div className="device-grid">
+    <>
+      {localPanel}
+      <div className="device-grid">
       {devices.map((d) => {
         const caps = d.capabilities;
         const resCPU = d.reserved_service_cpu_cores ?? 0;
@@ -127,6 +158,7 @@ export function DevicesScreen({ devices, loading, error }: Props) {
           </article>
         );
       })}
-    </div>
+      </div>
+    </>
   );
 }

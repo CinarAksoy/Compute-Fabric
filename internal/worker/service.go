@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
+	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
@@ -195,6 +196,28 @@ func (s *ServiceSupervisor) Reservations() (uint32, uint32) {
 	}
 	v := s.reserved.Load()
 	return uint32(v >> 32), uint32(v)
+}
+
+// Summaries returns lightweight local service metadata without tokens or payload diagnostics.
+func (s *ServiceSupervisor) Summaries() []localcontrol.ServiceSummary {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.records) == 0 {
+		return nil
+	}
+	out := make([]localcontrol.ServiceSummary, 0, len(s.records))
+	for _, r := range s.records {
+		out = append(out, localcontrol.ServiceSummary{
+			ServiceID: r.ServiceID,
+			Alias:     r.Alias,
+			State:     r.State,
+			HostPort:  r.HostPort,
+		})
+	}
+	return out
 }
 
 func (s *ServiceSupervisor) publishReservationsLocked() {

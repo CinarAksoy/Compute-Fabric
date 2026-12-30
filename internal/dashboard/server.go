@@ -76,6 +76,11 @@ type Config struct {
 	// OnLaunchURL receives the next one-time launch URL after a browser
 	// consumes the current one. fabric-dashboard prints it to stdout only.
 	OnLaunchURL func(launchURL string)
+	// Optional same-host local Worker state directory (FABRIC_WORKER_STATE).
+	// When empty, /api/local-worker/* routes return 404 LOCAL_WORKER_DISABLED.
+	LocalWorkerStateDir  string
+	LocalWorkerDockerBin string
+	LocalServiceSweep    func(context.Context) ([]string, error)
 }
 
 type Server struct {
@@ -455,6 +460,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/services/{id}/start", s.handleStartService)
 	mux.HandleFunc("GET /api/monitoring/summary", s.handleMonitoringSummary)
 	mux.HandleFunc("GET /api/audit-events", s.handleAuditEvents)
+	mux.HandleFunc("GET /api/local-worker/status", s.handleLocalWorkerStatus)
+	mux.HandleFunc("POST /api/local-worker/policy", s.handleLocalWorkerPolicy)
+	mux.HandleFunc("POST /api/local-worker/pause", s.handleLocalWorkerPause)
+	mux.HandleFunc("POST /api/local-worker/stop", s.handleLocalWorkerStop)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 404, "NOT_FOUND", "API endpoint not found.", false)
 	})
@@ -816,14 +825,15 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeJSON(w, 200, map[string]any{
-		"csrf_token":        s.csrfToken,
-		"controller_url":    s.controllerURL,
-		"listen_addr":       s.allowedHost,
-		"version":           BFFVersion,
-		"connected":         devicesErr == nil,
-		"controller_status": controllerStatus,
-		"controller_error":  controllerError,
-		"device_count":      devicesCount,
+		"csrf_token":           s.csrfToken,
+		"controller_url":       s.controllerURL,
+		"listen_addr":          s.allowedHost,
+		"version":              BFFVersion,
+		"connected":            devicesErr == nil,
+		"controller_status":    controllerStatus,
+		"controller_error":     controllerError,
+		"device_count":         devicesCount,
+		"local_worker_enabled": s.localWorkerEnabled(),
 		"capabilities": map[string]string{
 			"devices":    capStatus(devicesErr),
 			"jobs_list":  capStatus(jobsListErr),

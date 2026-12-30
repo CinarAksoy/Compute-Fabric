@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/checkpoint"
 	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
+	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
 	"github.com/CinarAksoy/Compute-Fabric/internal/policy"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
@@ -25,6 +27,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
+
+func defaultForegroundProbe() (string, bool) { return telemetry.ForegroundApp() }
 
 const (
 	rpcTimeout                   = 3 * time.Second
@@ -42,6 +46,12 @@ type Worker struct {
 	Device                                          string
 	Idle                                            *policy.IdleGate
 	ActivityProbe                                   func() telemetry.Activity
+	ForegroundProbe                                 func() (string, bool)
+	Now                                             func() time.Time
+	DefaultIdleOnly                                 bool
+	DefaultIdleThreshold                            time.Duration
+	DefaultCooldown                                 time.Duration
+	DisableStatusWriter                             bool
 	GPU                                             *telemetry.GPUInventory
 	GPUExecutable                                   string
 	BatchExecutable                                 string
@@ -56,8 +66,26 @@ type Worker struct {
 	CheckpointGrace                                 time.Duration
 	ManualCheckpointGrace                           time.Duration
 	activityRefresh                                 chan chan bool
+	statusKick                                      chan struct{}
 	containerCaps                                   atomic.Value // *pb.ContainerCapabilities
 	connected, announcedReady, busy, denied, unsafe atomic.Bool
+	localPaused, localPauseCheckpoint               atomic.Bool
+	quietHoursBlocked, appBlocked                   atomic.Bool
+	localPauseReason                                atomic.Value // string
+	policyError                                     atomic.Value // string
+	effectiveIdle                                   atomic.Pointer[policy.IdleGate]
+	localMu                                         sync.Mutex
+	localInitialized                                atomic.Bool
+	envPolicy                                       localcontrol.LocalPolicy
+	activePolicy                                    localcontrol.LocalPolicy
+	quietWindows                                    []policy.QuietWindow
+	policySource                                    string
+	policyDigest                                    [32]byte
+	policyFileSeen                                  bool
+	savedIdle                                       *policy.IdleGate
+	workerStartedAt                                 time.Time
+	activeJobMu                                     sync.Mutex
+	activeJob                                       *localcontrol.ActiveJobSummary
 	lastHeartbeat                                   atomic.Int64
 	pauseTarget                                     atomic.Value
 	cancelTarget                                    atomic.Value
@@ -81,10 +109,17 @@ func (w *Worker) hardBlocked(ctx context.Context) bool {
 	return ctx.Err() != nil || Stopped(w.Runner.State) || w.denied.Load() || w.unsafe.Load() || !time.Now().Before(w.Expires)
 }
 func (w *Worker) blocked(ctx context.Context) bool {
-	return w.hardBlocked(ctx) || !w.idleAllowed()
+	return w.hardBlocked(ctx) || !w.idleAllowed() || w.localPolicyBlocked()
 }
-func (w *Worker) idleAllowed() bool { return w.Idle == nil || w.Idle.Allowed(execution.Clock()) }
+func (w *Worker) idleAllowed() bool {
+	g := w.currentIdle()
+	return g == nil || g.Allowed(execution.Clock())
+}
 func (w *Worker) observeActivity() {
+	g := w.currentIdle()
+	if g == nil {
+		return
+	}
 	probe := w.ActivityProbe
 	if probe == nil {
 		probe = telemetry.SampleActivity
@@ -94,13 +129,17 @@ func (w *Worker) observeActivity() {
 	if execution.Clock()-start >= policy.ActivityFreshness {
 		sample.Valid = false
 	}
-	w.Idle.Observe(start, sample)
+	g.Observe(start, sample)
 }
 func (w *Worker) monitorActivity(ctx context.Context) {
 	ticker := time.NewTicker(policy.ActivityInterval)
 	defer ticker.Stop()
 	last := false
 	poll := func() bool {
+		if w.currentIdle() == nil {
+			last = true
+			return true
+		}
 		w.observeActivity()
 		allowed := w.idleAllowed()
 		if allowed != last {
@@ -109,6 +148,7 @@ func (w *Worker) monitorActivity(ctx context.Context) {
 			}
 			slog.Info("owner activity policy", "admission_allowed", allowed)
 			w.notify()
+			w.kickStatus()
 			last = allowed
 		}
 		return allowed
@@ -126,7 +166,7 @@ func (w *Worker) monitorActivity(ctx context.Context) {
 	}
 }
 func (w *Worker) refreshActivity(ctx context.Context) bool {
-	if w.Idle == nil {
+	if w.currentIdle() == nil {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(ctx, policy.ActivityFreshness)
@@ -146,13 +186,14 @@ func (w *Worker) refreshActivity(ctx context.Context) bool {
 }
 func (w *Worker) capabilities() *pb.Capabilities {
 	c := telemetry.Capabilities(w.Runner.Configured())
-	if w.Idle != nil {
+	idleActive := w.currentIdle() != nil
+	if idleActive {
 		if c.LogicalCpuCores > 1 {
 			c.LogicalCpuCores--
 		}
 		c.MemoryMib -= min(c.MemoryMib, 512)
 	}
-	if w.GPU != nil && w.Idle != nil && w.gpuRunner().Configured() {
+	if w.GPU != nil && idleActive && w.gpuRunner().Configured() {
 		c.Gpu = w.GPU.Snapshot()
 		if c.Os == pb.OperatingSystem_OPERATING_SYSTEM_WINDOWS && c.Architecture == pb.Architecture_ARCHITECTURE_AMD64 {
 			c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: "gpu_demo", WorkspaceId: "demo"})
@@ -413,6 +454,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	w.pauseTarget.Store("")
 	w.cancelTarget.Store("")
 	w.containerCaps.Store((*pb.ContainerCapabilities)(nil))
+	w.initLocalControl()
 	if err := w.Runner.Recover(); err != nil {
 		w.unsafe.Store(true)
 		slog.Error("startup cleanup unavailable; admission blocked")
@@ -452,10 +494,13 @@ func (w *Worker) Run(ctx context.Context) error {
 		w.refreshContainerCapabilities(hbCtx)
 		go w.monitorContainer(hbCtx)
 	}
-	if w.Idle != nil {
-		w.activityRefresh = make(chan chan bool)
-		go w.monitorActivity(hbCtx)
-	}
+	w.evaluateLocalControl()
+	localDone := make(chan struct{})
+	go func() { defer close(localDone); w.monitorLocalControl(hbCtx) }()
+	w.activityRefresh = make(chan chan bool)
+	go w.monitorActivity(hbCtx)
+	statusDone := make(chan struct{})
+	go func() { defer close(statusDone); w.statusLoop(hbCtx, ctx) }()
 	done := make(chan struct{})
 	svcDone := make(chan struct{})
 	// Outstanding reports or checkpoint commits are reconciled before admission is enabled.
@@ -476,10 +521,14 @@ func (w *Worker) Run(ctx context.Context) error {
 				w.denied.Store(true)
 				w.connected.Store(false)
 				w.announcedReady.Store(false)
+				w.kickStatus()
 			}
 		}
 		if w.Services.OnCapsChanged == nil {
-			w.Services.OnCapsChanged = w.notify
+			w.Services.OnCapsChanged = func() {
+				w.notify()
+				w.kickStatus()
+			}
 		}
 		go func() {
 			defer close(svcDone)
@@ -494,6 +543,9 @@ func (w *Worker) Run(ctx context.Context) error {
 		cancel()
 		<-svcDone
 		<-done
+		<-localDone
+		<-statusDone
+		w.publishStatus(ctx, true)
 	}()
 	w.notify()
 	if data, err := os.ReadFile(w.pendingPath()); err == nil {
@@ -557,9 +609,12 @@ func (w *Worker) Run(ctx context.Context) error {
 			w.busy.Store(true)
 			w.announcedReady.Store(false)
 			w.notify()
+			w.kickStatus()
 			w.handle(ctx, offer, start)
+			w.clearActiveJob()
 			w.busy.Store(false)
 			w.notify()
+			w.kickStatus()
 		} else if reply.GetNoWork().GetReason() == pb.NoWorkReason_NO_WORK_REASON_HEARTBEAT_STALE {
 			w.notify()
 		}
@@ -576,10 +631,13 @@ func (w *Worker) Run(ctx context.Context) error {
 	cancel()
 	<-svcDone
 	<-done
+	<-localDone
+	<-statusDone
 	// denied is set, so this final BLOCKED heartbeat carries no service capability.
 	call, stop := context.WithTimeout(context.Background(), rpcTimeout)
 	_, _ = w.Client.Heartbeat(call, &pb.HeartbeatRequest{Capabilities: w.capabilities(), Availability: pb.Availability_AVAILABILITY_BLOCKED})
 	stop()
+	w.publishStatus(ctx, true)
 	slog.Info("worker stopped", "device", w.Device)
 	return nil
 }
@@ -632,7 +690,7 @@ func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) b
 	}
 	switch j.CommandId {
 	case "gpu_demo":
-		if w.Idle == nil || w.GPU == nil || !w.gpuRunner().Ready() {
+		if w.currentIdle() == nil || w.GPU == nil || !w.gpuRunner().Ready() {
 			return false
 		}
 		_, _, err := demo.GPUArguments(j.Arguments)
@@ -866,6 +924,13 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		w.renew(runCtx, ref, grantStart, &liveUntil, &manualPause, &cancelRequested)
 	}()
 
+	initProgress := ""
+	if resume != nil {
+		initProgress = fmt.Sprintf("%d/%d", resume.ProcessedRecords, resume.TotalRecords)
+	}
+	w.setActiveJob(ref.JobId, ref.AttemptId, offer.Job.GetCommandId(), initProgress)
+	defer w.clearActiveJob()
+
 	var ownerInterrupted atomic.Bool
 	if isGoTest {
 		w.handleGoTest(ctx, runCtx, cancel, renewed, offer, ref, &liveUntil, &ownerInterrupted, &cancelRequested)
@@ -918,8 +983,8 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		staged, stageErr = w.stageSnapshot(runCtx, ref, offer.Job.Snapshot, &liveUntil, &ownerInterrupted)
 		if stageErr != nil {
 			slog.Warn("snapshot staging failed before launch", "attempt", ref.AttemptId, "error", stageErr.Error())
-			if ownerInterrupted.Load() && w.Idle != nil {
-				w.Idle.Reset(execution.Clock())
+			if ownerInterrupted.Load() && w.currentIdle() != nil {
+				w.currentIdle().Reset(execution.Clock())
 			}
 			cancel()
 			<-renewed
@@ -985,10 +1050,10 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 				// immediately terminate even during a cooperative save.
 				return !w.hardBlocked(ctx) && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
 			}
-			if !w.idleAllowed() {
+			if !w.idleAllowed() || w.localInterruptsRunning() {
 				ownerInterrupted.Store(true)
 			}
-			return !w.blocked(ctx) && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
+			return !w.hardBlocked(ctx) && w.idleAllowed() && !w.localInterruptsRunning() && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
 		},
 	}
 
@@ -1004,7 +1069,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		}
 		guard.CheckpointFile = layout.RequestFile
 		guard.CheckpointRequested = func() (string, time.Duration, bool) {
-			if !w.idleAllowed() {
+			if !w.idleAllowed() || w.localInterruptsRunning() {
 				ownerInterrupted.Store(true)
 				pauseCause.Store("OWNER_ACTIVITY")
 				return "OWNER_ACTIVITY", ownerGrace, true
@@ -1040,8 +1105,8 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	if sigAt := checkpointSignalAt.Load(); sigAt > 0 && runEnd > time.Duration(sigAt) {
 		checkpointMS = uint64(max((runEnd - time.Duration(sigAt)).Milliseconds(), 0))
 	}
-	if ownerInterrupted.Load() && w.Idle != nil {
-		w.Idle.Reset(execution.Clock())
+	if ownerInterrupted.Load() && w.currentIdle() != nil {
+		w.currentIdle().Reset(execution.Clock())
 	}
 	if errors.Is(err, execution.ErrNotLaunched) {
 		cancel()
@@ -1204,6 +1269,7 @@ func (w *Worker) handleCheckpointExit(ctx context.Context, ref *pb.AttemptRef, j
 		return
 	}
 	slog.Info("checkpoint verified", "attempt", ref.AttemptId, "generation", manifest.Generation, "processed_records", manifest.ProcessedRecords)
+	w.updateActiveJobCheckpoint(fmt.Sprintf("%d/%d", manifest.ProcessedRecords, manifest.TotalRecords))
 	pr := pb.PauseReason_PAUSE_REASON_OWNER_ACTIVITY
 	if cause == "MANUAL" {
 		pr = pb.PauseReason_PAUSE_REASON_MANUAL
@@ -1312,7 +1378,7 @@ func (w *Worker) renew(ctx context.Context, ref *pb.AttemptRef, previous time.Du
 	for ctx.Err() == nil {
 		old := time.Duration(deadline.Load())
 		now := execution.Clock()
-		if now+cleanupMargin >= old || w.blocked(ctx) {
+		if now+cleanupMargin >= old || w.hardBlocked(ctx) || !w.idleAllowed() || w.localInterruptsRunning() {
 			return
 		}
 		if now < next {

@@ -22,6 +22,7 @@ export interface BootstrapResponse {
   controller_status: string;
   controller_error?: string;
   device_count: number;
+  local_worker_enabled?: boolean;
   capabilities: {
     devices: string;
     jobs_list: string;
@@ -539,4 +540,67 @@ export interface OverviewResponse {
   audit_events: AuditEvent[];
   jobs_list_supported: boolean;
   errors: Record<string, string>;
+}
+
+export interface QuietHourWindow {
+  start: string;
+  end: string;
+}
+
+export interface LocalPolicy {
+  version: number;
+  idle_only: boolean;
+  idle_threshold_seconds: number;
+  cooldown_seconds?: number;
+  quiet_hours?: QuietHourWindow[];
+  blocked_executables?: string[];
+  updated_at?: string;
+}
+
+export interface LocalWorkerStatusResponse {
+  configured: boolean;
+  status: {
+    schema_version: number;
+    worker_pid: number;
+    device_id?: string;
+    connectivity: string;
+    admission_state: string;
+    effective_policy: {
+      idle_only: boolean;
+      idle_threshold_seconds: number;
+      cooldown_seconds: number;
+      quiet_hours_count: number;
+      blocked_executables_count: number;
+      source: string;
+    };
+    active_job?: {
+      job_id: string;
+      attempt_id: string;
+      command_id: string;
+      checkpoint_progress?: string;
+      started_at: string;
+    };
+    active_services?: {
+      service_id: string;
+      alias: string;
+      state: string;
+      host_port?: number;
+    }[];
+    last_error_code?: string;
+    last_error?: string;
+    updated_at: string;
+    exists: boolean;
+    live: boolean;
+    stale: boolean;
+    paused: boolean;
+    stop_marker: boolean;
+    policy_error?: boolean;
+  };
+  paused: boolean;
+  stopped: boolean;
+  policy_exists: boolean;
+  policy?: LocalPolicy;
+  policy_error?: string;
+  removed_service_containers?: number;
+  sweep_note?: string;
 }

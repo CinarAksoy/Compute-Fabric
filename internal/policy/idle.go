@@ -15,10 +15,43 @@ const ActivityCooldown = 2 * time.Second
 // Observe never holds the lock across a platform query or network operation.
 type IdleGate struct {
 	Threshold                      time.Duration
+	cooldown                       time.Duration
+	cooldownSet                    bool
 	mu                             sync.Mutex
 	last, validSince, blockedSince time.Duration
 	observed, valid                bool
 	idle                           time.Duration
+}
+
+// SetPolicy atomically updates the idle threshold and cooldown duration for live reload.
+func (g *IdleGate) SetPolicy(threshold, cooldown time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if threshold >= time.Second {
+		g.Threshold = threshold
+	}
+	if cooldown >= 0 {
+		g.cooldown = cooldown
+		g.cooldownSet = true
+	}
+}
+
+// Config returns the active threshold and cooldown duration safely under the lock.
+func (g *IdleGate) Config() (threshold, cooldown time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cd := ActivityCooldown
+	if g.cooldownSet {
+		cd = g.cooldown
+	}
+	return g.Threshold, cd
+}
+
+func (g *IdleGate) cooldownLocked() time.Duration {
+	if g.cooldownSet {
+		return g.cooldown
+	}
+	return ActivityCooldown
 }
 
 func (g *IdleGate) Observe(now time.Duration, sample telemetry.Activity) {
@@ -46,7 +79,7 @@ func (g *IdleGate) Allowed(now time.Duration) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.observed && g.valid && now >= g.last && now-g.last < ActivityFreshness &&
-		g.idle >= g.Threshold && now-g.validSince >= g.Threshold && now-g.blockedSince >= ActivityCooldown
+		g.idle >= g.Threshold && now-g.validSince >= g.Threshold && now-g.blockedSince >= g.cooldownLocked()
 }
 
 func (g *IdleGate) Reset(now time.Duration) {

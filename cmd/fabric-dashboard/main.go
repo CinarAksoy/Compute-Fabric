@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/dashboard"
+	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
 )
 
 const callerTokenEnv = "FABRIC_CALLER_TOKEN"
@@ -39,18 +40,30 @@ func run(args []string) error {
 	tokenFile := fs.String("token-file", os.Getenv("FABRIC_CALLER_TOKEN_FILE"), "Path to owner bearer token file, re-read per request (preferred over FABRIC_CALLER_TOKEN)")
 	openFlag := fs.Bool("open", false, "Open the default browser to the one-time loopback launch URL")
 	devProxy := fs.String("dev-proxy", "", "Development-only loopback Vite dev server URL")
+	workerState := fs.String("worker-state", os.Getenv("FABRIC_WORKER_STATE"), "Optional local Worker state directory for same-host controls")
+	dockerBin := fs.String("docker-bin", strings.TrimSpace(os.Getenv("FABRIC_DOCKER_BIN")), "Optional Docker CLI path for local emergency stop container sweep")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
 	}
+	var localWorkerDir string
+	if ws := strings.TrimSpace(*workerState); ws != "" {
+		validated, verr := localcontrol.ValidateExistingStateDir(ws)
+		if verr != nil {
+			return fmt.Errorf("invalid --worker-state: %w", verr)
+		}
+		localWorkerDir = validated
+	}
 
 	cfg := dashboard.Config{
-		ListenAddr:    *listenAddr,
-		ControllerURL: *controllerURL,
-		TrustedCA:     *trustedCA,
-		DevProxyURL:   *devProxy,
+		ListenAddr:           *listenAddr,
+		ControllerURL:        *controllerURL,
+		TrustedCA:            *trustedCA,
+		DevProxyURL:          *devProxy,
+		LocalWorkerStateDir:  localWorkerDir,
+		LocalWorkerDockerBin: *dockerBin,
 		// Printed to stdout only, never to the structured log.
 		OnLaunchURL: func(u string) {
 			fmt.Printf("Launch URL used. Next one-time launch URL (for another browser): %s\n", u)

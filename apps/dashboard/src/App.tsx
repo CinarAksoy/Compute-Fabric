@@ -274,6 +274,9 @@ export function App({ launchToken = null }: { launchToken?: string | null }) {
                 devices={overview?.devices ?? []}
                 loading={overviewLoading}
                 error={overviewErr}
+                localWorkerEnabled={Boolean(bootstrap?.local_worker_enabled)}
+                refreshTick={refreshTick}
+                onNotify={notify}
               />
             )}
             {section === 'jobs' && (

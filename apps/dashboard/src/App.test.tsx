@@ -660,4 +660,90 @@ describe('Dashboard SPA', () => {
     await waitFor(() => expect(screen.getByText(/stdout\/stderr withheld/)).toBeInTheDocument());
     expect(screen.queryByText(/stdout \(truncated=/)).toBeNull();
   });
+
+  it('omits local worker panel when disabled and saves policy when enabled', async () => {
+    const user = userEvent.setup();
+    fetchSpy.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/bootstrap')) {
+        return mockJson({ ...sampleBootstrap, local_worker_enabled: false });
+      }
+      if (url.includes('/api/overview')) {
+        return mockJson(sampleOverview);
+      }
+      return mockJson({});
+    });
+    const { unmount } = render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Devices' })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Devices' }));
+    await waitFor(() => expect(screen.getByText(/home-worker/)).toBeInTheDocument());
+    expect(screen.queryByText(/This Machine \(Offline Local Worker Controls\)/)).toBeNull();
+    unmount();
+
+    let savedBody: unknown = null;
+    const localPayload = {
+      configured: true,
+      paused: false,
+      stopped: false,
+      policy_exists: true,
+      policy: {
+        version: 1,
+        idle_only: false,
+        idle_threshold_seconds: 300,
+        cooldown_seconds: 2,
+        quiet_hours: [],
+        blocked_executables: [],
+      },
+      status: {
+        schema_version: 1,
+        worker_pid: 4242,
+        device_id: 'W1',
+        connectivity: 'CONNECTED',
+        admission_state: 'READY',
+        effective_policy: {
+          idle_only: false,
+          idle_threshold_seconds: 300,
+          cooldown_seconds: 2,
+          quiet_hours_count: 0,
+          blocked_executables_count: 0,
+          source: 'policy.json',
+        },
+        updated_at: new Date().toISOString(),
+        exists: true,
+        live: true,
+        stale: false,
+        paused: false,
+        stop_marker: false,
+      },
+    };
+    fetchSpy.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/bootstrap')) {
+        return mockJson({ ...sampleBootstrap, local_worker_enabled: true });
+      }
+      if (url.includes('/api/overview')) {
+        return mockJson(sampleOverview);
+      }
+      if (url.endsWith('/api/local-worker/status')) {
+        return mockJson(localPayload);
+      }
+      if (url.endsWith('/api/local-worker/policy')) {
+        savedBody = JSON.parse(String(init?.body ?? '{}'));
+        return mockJson({ ...localPayload, policy: savedBody });
+      }
+      return mockJson({});
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Devices' })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Devices' }));
+    await waitFor(() =>
+      expect(screen.getByText(/This Machine \(Offline Local Worker Controls\)/)).toBeInTheDocument()
+    );
+    await user.type(screen.getByLabelText('Blocked executable basename'), 'OBS64.EXE');
+    await user.click(screen.getByRole('button', { name: 'Add .exe' }));
+    await user.click(screen.getByRole('button', { name: 'Save Local Policy' }));
+    await waitFor(() => expect(savedBody).not.toBeNull());
+    expect((savedBody as { blocked_executables: string[] }).blocked_executables).toEqual(['obs64.exe']);
+  });
 });

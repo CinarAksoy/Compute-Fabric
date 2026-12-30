@@ -11,6 +11,8 @@ import type {
   JobDetail,
   JobList,
   JobTimeline,
+  LocalPolicy,
+  LocalWorkerStatusResponse,
   MonitoringSummary,
   OverviewPart,
   OverviewResponse,
@@ -298,5 +300,26 @@ export const api = {
   },
   auditEvents(params: { action?: string; subject?: string; limit?: number }): Promise<{ events: AuditEvent[] }> {
     return request(`/api/audit-events${buildQuery(params)}`);
+  },
+  localWorkerStatus(): Promise<LocalWorkerStatusResponse> {
+    return request('/api/local-worker/status');
+  },
+  updateLocalWorkerPolicy(policy: LocalPolicy): Promise<LocalWorkerStatusResponse> {
+    return request('/api/local-worker/policy', {
+      method: 'POST',
+      body: JSON.stringify(policy),
+    });
+  },
+  setLocalWorkerPaused(paused: boolean, checkpointRunning = true): Promise<LocalWorkerStatusResponse> {
+    return request('/api/local-worker/pause', {
+      method: 'POST',
+      body: JSON.stringify({ paused, checkpoint_running: checkpointRunning }),
+    });
+  },
+  stopLocalWorker(): Promise<LocalWorkerStatusResponse> {
+    return request('/api/local-worker/stop', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true }),
+    });
   },
 };
