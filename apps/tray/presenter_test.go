@@ -23,6 +23,7 @@ func TestPresentStatesAndTooltipLimit(t *testing.T) {
 		{"paused local", localcontrol.StatusView{Live: true, Paused: true, StatusSnapshot: localcontrol.StatusSnapshot{AdmissionState: localcontrol.StatePausedLocal, Connectivity: localcontrol.ConnConnected}}, IconAmber},
 		{"blocked app", localcontrol.StatusView{Live: true, StatusSnapshot: localcontrol.StatusSnapshot{AdmissionState: localcontrol.StateBlockedApp, Connectivity: localcontrol.ConnConnected}}, IconAmber},
 		{"emergency stop", localcontrol.StatusView{StopMarker: true, StatusSnapshot: localcontrol.StatusSnapshot{AdmissionState: localcontrol.StateStoppedEmergency, Connectivity: localcontrol.ConnDisconnected}}, IconRed},
+		{"emergency stop pending", localcontrol.StatusView{Live: true, StopMarker: true, StatusSnapshot: localcontrol.StatusSnapshot{AdmissionState: localcontrol.StateStoppingEmergency, Connectivity: localcontrol.ConnConnected}}, IconRed},
 		{"policy error", localcontrol.StatusView{Live: true, StatusSnapshot: localcontrol.StatusSnapshot{AdmissionState: localcontrol.StatePolicyError, Connectivity: localcontrol.ConnConnected}}, IconRed},
 		{"offline", localcontrol.StatusView{Live: false, StatusSnapshot: localcontrol.StatusSnapshot{AdmissionState: localcontrol.StateOffline, Connectivity: localcontrol.ConnDisconnected}}, IconGray},
 	}
@@ -45,18 +46,18 @@ func TestPresentStatesAndTooltipLimit(t *testing.T) {
 func TestDispatchActionsAndCorruptPolicySafety(t *testing.T) {
 	dir := t.TempDir()
 
-	// Pause and resume toggle.
-	res := Dispatch(context.Background(), IDTogglePause, dir, ActionOptions{})
+	// Pause and resume.
+	res := Dispatch(context.Background(), IDPauseWork, dir, ActionOptions{})
 	if res.IsError || !localcontrol.IsPaused(dir) {
 		t.Fatalf("pause failed: %+v", res)
 	}
-	res = Dispatch(context.Background(), IDTogglePause, dir, ActionOptions{})
+	res = Dispatch(context.Background(), IDResumeWork, dir, ActionOptions{})
 	if res.IsError || localcontrol.IsPaused(dir) {
 		t.Fatalf("resume failed: %+v", res)
 	}
 
-	// Idle-only toggle, preset, and quiet hours.
-	res = Dispatch(context.Background(), IDToggleIdleOnly, dir, ActionOptions{})
+	// Idle-only on, preset, and quiet hours.
+	res = Dispatch(context.Background(), IDIdleOnlyOn, dir, ActionOptions{})
 	if res.IsError {
 		t.Fatalf("toggle idle-only: %+v", res)
 	}
@@ -69,7 +70,7 @@ func TestDispatchActionsAndCorruptPolicySafety(t *testing.T) {
 		t.Fatalf("toggle quiet night: %+v", res)
 	}
 	pol, exists, err := localcontrol.ReadPolicy(dir)
-	if err != nil || !exists || !pol.IdleOnly || pol.IdleThresholdSeconds != 600 || len(pol.QuietHours) != 1 {
+	if err != nil || !exists || !pol.EffectiveIdleOnly() || pol.EffectiveThresholdSeconds() != 600 || len(pol.QuietHours) != 1 {
 		t.Fatalf("unexpected policy after actions: %+v exists=%v err=%v", pol, exists, err)
 	}
 
@@ -77,7 +78,7 @@ func TestDispatchActionsAndCorruptPolicySafety(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, localcontrol.PolicyFile), []byte("{bad"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	res = Dispatch(context.Background(), IDToggleIdleOnly, dir, ActionOptions{})
+	res = Dispatch(context.Background(), IDIdleOnlyOff, dir, ActionOptions{})
 	if !res.IsError {
 		t.Fatal("expected corrupt policy.json toggle to return error")
 	}

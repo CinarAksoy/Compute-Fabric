@@ -81,6 +81,9 @@ type Config struct {
 	LocalWorkerStateDir  string
 	LocalWorkerDockerBin string
 	LocalServiceSweep    func(context.Context) ([]string, error)
+	// LocalStopWait bounds how long POST /api/local-worker/stop waits for the
+	// Worker to confirm the emergency stop (default 5s).
+	LocalStopWait time.Duration
 }
 
 type Server struct {
@@ -611,13 +614,22 @@ func (s *Server) writeUpstreamError(w http.ResponseWriter, err error, jobsListEn
 	s.writeError(w, 502, "UPSTREAM_ERROR", err.Error(), false)
 }
 
+// requireJSONContentType accepts only application/json with an absent or
+// UTF-8 charset, and writes 415 otherwise.
+func (s *Server) requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {
+	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) {
+		s.writeError(w, 415, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.", false)
+		return false
+	}
+	return true
+}
+
 func (s *Server) readJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) bool {
 	if allowEmpty && r.ContentLength == 0 {
 		return true
 	}
-	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) {
-		s.writeError(w, 415, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.", false)
+	if !s.requireJSONContentType(w, r) {
 		return false
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBFFBodyBytes))

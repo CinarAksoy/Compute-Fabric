@@ -83,13 +83,16 @@ type pendingServiceReport struct {
 // ServiceSupervisor manages owner-approved private long-running service
 // containers alongside—but strictly isolated from—the single preemptible job slot.
 type ServiceSupervisor struct {
-	Client         pb.WorkerServiceClient
-	Runtime        execution.ServiceRuntime
-	Profiles       []execution.ServiceProfile
-	StateDir       string
-	Device         string
-	Policy         string // DISABLED | ON_DEMAND | ALWAYS_ON
-	IdleOnly       bool
+	Client   pb.WorkerServiceClient
+	Runtime  execution.ServiceRuntime
+	Profiles []execution.ServiceProfile
+	StateDir string
+	Device   string
+	Policy   string // DISABLED | ON_DEMAND | ALWAYS_ON
+	IdleOnly bool
+	// IdleOnlyFn reports the Worker's live idle-only setting, which a local
+	// policy.json can change at runtime. When nil, IdleOnly applies.
+	IdleOnlyFn     func() bool
 	MaxCPU         uint32
 	MaxMemoryMiB   uint32
 	PortRangeStart uint32
@@ -124,6 +127,29 @@ func (s *ServiceSupervisor) now() time.Time {
 		return s.Now()
 	}
 	return time.Now()
+}
+
+func (s *ServiceSupervisor) idleOnly() bool {
+	if s.IdleOnlyFn != nil {
+		return s.IdleOnlyFn()
+	}
+	return s.IdleOnly
+}
+
+// idleOnlyRefusal returns why idle-only mode refuses a service with the given
+// restart policy, or "". It is the startup rule (an idle-only Worker refuses
+// FABRIC_SERVICE_POLICY=ALWAYS_ON and always-restart services) applied to the
+// live setting, so enabling idle_only in policy.json cannot bypass it.
+func (s *ServiceSupervisor) idleOnlyRefusal(restartPolicy string) string {
+	switch {
+	case !s.idleOnly():
+		return ""
+	case s.Policy == execution.ServicePolicyAlwaysOn:
+		return "idle-only worker refuses ALWAYS_ON service policy"
+	case restartPolicy == execution.ServiceRestartAlways:
+		return "idle-only worker refuses always-on service"
+	}
+	return ""
 }
 
 func (s *ServiceSupervisor) isStopped() bool {
@@ -184,6 +210,10 @@ func (s *ServiceSupervisor) httpClient(timeout time.Duration) *http.Client {
 }
 
 func (s *ServiceSupervisor) Capabilities() *pb.ServiceCapabilities {
+	if s.idleOnly() && s.Policy == execution.ServicePolicyAlwaysOn {
+		// Withdraw at once rather than at the next capability probe.
+		return nil
+	}
 	v, _ := s.caps.Load().(*pb.ServiceCapabilities)
 	return v
 }
@@ -232,7 +262,7 @@ func (s *ServiceSupervisor) publishReservationsLocked() {
 func (s *ServiceSupervisor) policyProto() pb.ServicePolicyMode {
 	switch s.Policy {
 	case execution.ServicePolicyAlwaysOn:
-		if s.IdleOnly {
+		if s.idleOnly() {
 			return pb.ServicePolicyMode_SERVICE_POLICY_MODE_DISABLED
 		}
 		return pb.ServicePolicyMode_SERVICE_POLICY_MODE_ALWAYS_ON
@@ -250,7 +280,7 @@ func (s *ServiceSupervisor) RefreshCapabilities(ctx context.Context) *pb.Service
 		s.caps.Store((*pb.ServiceCapabilities)(nil))
 		return nil
 	}
-	if s.IdleOnly && s.Policy == execution.ServicePolicyAlwaysOn {
+	if s.idleOnly() && s.Policy == execution.ServicePolicyAlwaysOn {
 		s.caps.Store((*pb.ServiceCapabilities)(nil))
 		return nil
 	}
@@ -862,8 +892,8 @@ func (s *ServiceSupervisor) launchRefusal(a *pb.DesiredServiceAssignment) string
 	switch {
 	case s.Policy == "" || s.Policy == execution.ServicePolicyDisabled:
 		return "services disabled on this worker"
-	case s.IdleOnly && scheduler.ServiceRestartPolicy(a.RestartPolicy) == execution.ServiceRestartAlways:
-		return "idle-only worker refuses always-on service"
+	case s.idleOnlyRefusal(scheduler.ServiceRestartPolicy(a.RestartPolicy)) != "":
+		return s.idleOnlyRefusal(scheduler.ServiceRestartPolicy(a.RestartPolicy))
 	case a.HostPort < s.PortRangeStart || a.HostPort > s.PortRangeEnd:
 		return "assigned port outside worker approved loopback range"
 	}
@@ -1063,6 +1093,13 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 			// The stop watcher already swept the containers; the emergency
 			// teardown reconciles the journal after this pass.
 			break
+		}
+		if rec.DesiredState != localTombstone {
+			// Enforced here as well as at sync, so idle-only mode enabled while
+			// the Controller is unreachable still stops refused services.
+			if reason := s.idleOnlyRefusal(rec.RestartPolicy); reason != "" {
+				rec.tombstone(reason)
+			}
 		}
 		if rec.DesiredState == localTombstone {
 			if rec.ContainerID != "" {

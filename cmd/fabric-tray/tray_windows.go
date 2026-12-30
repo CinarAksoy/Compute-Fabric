@@ -56,7 +56,6 @@ var (
 const (
 	wmNull        = 0x0000
 	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
 	wmRButtonUp   = 0x0205
 	wmLButtonDbl  = 0x0203
 	wmApp         = 0x8000
@@ -436,16 +435,14 @@ func wndProc(hwnd windows.Handle, uMsg uint32, wParam, lParam uintptr) uintptr {
 	}
 	switch uMsg {
 	case wmTrayIcon:
+		if a == nil {
+			return 0
+		}
 		switch uint32(lParam & 0xFFFF) {
 		case wmRButtonUp:
 			a.showContextMenu()
 		case wmLButtonDbl:
 			a.dispatchAsync(tray.IDOpenDashboard)
-		}
-		return 0
-	case wmCommand:
-		if a != nil {
-			a.dispatchAsync(uint32(wParam & 0xFFFF))
 		}
 		return 0
 	case wmUpdateState:

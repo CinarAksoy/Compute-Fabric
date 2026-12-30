@@ -1,7 +1,7 @@
 package policy
 
 import (
-	"fmt"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -16,20 +16,21 @@ type QuietWindow struct {
 
 func parseClockMinute(hhmm string) (int, error) {
 	if len(hhmm) != 5 || hhmm[2] != ':' {
-		return 0, fmt.Errorf("invalid clock time %q (expected HH:MM)", hhmm)
+		return 0, errors.New("invalid clock time (expected HH:MM)")
 	}
 	h, err := strconv.Atoi(hhmm[:2])
 	if err != nil || h < 0 || h > 23 {
-		return 0, fmt.Errorf("invalid hour in %q", hhmm)
+		return 0, errors.New("invalid clock hour (expected 00-23)")
 	}
 	m, err := strconv.Atoi(hhmm[3:])
 	if err != nil || m < 0 || m > 59 {
-		return 0, fmt.Errorf("invalid minute in %q", hhmm)
+		return 0, errors.New("invalid clock minute (expected 00-59)")
 	}
 	return h*60 + m, nil
 }
 
-// ParseQuietWindow parses a daily HH:MM start/end pair.
+// ParseQuietWindow parses a daily HH:MM start/end pair. Errors never echo the
+// input times, so local quiet-hours schedules stay out of status.json.
 func ParseQuietWindow(start, end string) (QuietWindow, error) {
 	s, err := parseClockMinute(start)
 	if err != nil {
@@ -40,7 +41,7 @@ func ParseQuietWindow(start, end string) (QuietWindow, error) {
 		return QuietWindow{}, err
 	}
 	if s == e {
-		return QuietWindow{}, fmt.Errorf("quiet window start %q and end %q must differ", start, end)
+		return QuietWindow{}, errors.New("quiet window start and end must differ")
 	}
 	return QuietWindow{StartMinute: s, EndMinute: e}, nil
 }

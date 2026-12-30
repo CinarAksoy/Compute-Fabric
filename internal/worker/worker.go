@@ -236,6 +236,39 @@ func (w *Worker) capabilities() *pb.Capabilities {
 	return c
 }
 
+// attachServices connects the service supervisor to this Worker's client,
+// identity, live idle-only setting, and status notifications.
+func (w *Worker) attachServices() {
+	if w.Services.Client == nil {
+		w.Services.Client = w.Client
+	}
+	if w.Services.StateDir == "" {
+		w.Services.StateDir = w.Runner.State
+	}
+	if w.Services.Device == "" {
+		w.Services.Device = w.Device
+	}
+	if w.Services.IdleOnlyFn == nil {
+		// policy.json can enable idle-only at runtime; the supervisor applies
+		// the same ALWAYS_ON refusal as at startup.
+		w.Services.IdleOnlyFn = w.idleOnlyActive
+	}
+	if w.Services.OnDenied == nil {
+		w.Services.OnDenied = func() {
+			w.denied.Store(true)
+			w.connected.Store(false)
+			w.announcedReady.Store(false)
+			w.kickStatus()
+		}
+	}
+	if w.Services.OnCapsChanged == nil {
+		w.Services.OnCapsChanged = func() {
+			w.notify()
+			w.kickStatus()
+		}
+	}
+}
+
 // servicesWithdrawn reports an owner stop, authority denial, or expired
 // identity, after which the Worker stops advertising capabilities.service so
 // the Controller places no new service on it. It deliberately ignores unsafe
@@ -507,29 +540,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	w.busy.Store(true)
 	go func() { defer close(done); w.heartbeat(hbCtx, ctx) }()
 	if w.Services != nil {
-		if w.Services.Client == nil {
-			w.Services.Client = w.Client
-		}
-		if w.Services.StateDir == "" {
-			w.Services.StateDir = w.Runner.State
-		}
-		if w.Services.Device == "" {
-			w.Services.Device = w.Device
-		}
-		if w.Services.OnDenied == nil {
-			w.Services.OnDenied = func() {
-				w.denied.Store(true)
-				w.connected.Store(false)
-				w.announcedReady.Store(false)
-				w.kickStatus()
-			}
-		}
-		if w.Services.OnCapsChanged == nil {
-			w.Services.OnCapsChanged = func() {
-				w.notify()
-				w.kickStatus()
-			}
-		}
+		w.attachServices()
 		go func() {
 			defer close(svcDone)
 			if err := w.Services.Run(hbCtx); err != nil {
@@ -633,11 +644,14 @@ func (w *Worker) Run(ctx context.Context) error {
 	<-done
 	<-localDone
 	<-statusDone
+	// The job slot and service supervisor have halted, so the final snapshot
+	// can confirm an emergency stop without waiting on the heartbeat below,
+	// which takes a full RPC timeout when the Controller is unreachable.
+	w.publishStatus(ctx, true)
 	// denied is set, so this final BLOCKED heartbeat carries no service capability.
 	call, stop := context.WithTimeout(context.Background(), rpcTimeout)
 	_, _ = w.Client.Heartbeat(call, &pb.HeartbeatRequest{Capabilities: w.capabilities(), Availability: pb.Availability_AVAILABILITY_BLOCKED})
 	stop()
-	w.publishStatus(ctx, true)
 	slog.Info("worker stopped", "device", w.Device)
 	return nil
 }

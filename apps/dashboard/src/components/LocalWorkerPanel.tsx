@@ -8,6 +8,10 @@ interface Props {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
+// 'inherit' leaves idle_only out of policy.json so the Worker keeps its
+// startup FABRIC_IDLE_ONLY setting; only an explicit choice writes it.
+type IdleMode = 'inherit' | 'on' | 'off';
+
 export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
   const [data, setData] = useState<LocalWorkerStatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -15,23 +19,25 @@ export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
   const [confirmStop, setConfirmStop] = useState(false);
 
   // Editable policy draft state (seeded from loaded policy.json once per load/save).
+  // Empty threshold/cooldown fields inherit the Worker's startup values.
   const [draftInit, setDraftInit] = useState(false);
-  const [idleOnly, setIdleOnly] = useState(false);
-  const [thresholdSec, setThresholdSec] = useState('300');
-  const [cooldownSec, setCooldownSec] = useState('2');
+  const [idleMode, setIdleMode] = useState<IdleMode>('inherit');
+  const [thresholdSec, setThresholdSec] = useState('');
+  const [cooldownSec, setCooldownSec] = useState('');
   const [quietHours, setQuietHours] = useState<QuietHourWindow[]>([]);
   const [newStart, setNewStart] = useState('22:00');
   const [newEnd, setNewEnd] = useState('07:00');
   const [blockedExes, setBlockedExes] = useState<string[]>([]);
   const [newExe, setNewExe] = useState('');
 
+  // A missing policy.json seeds an all-inherit draft. An invalid one is never
+  // seeded, so saving cannot overwrite it with guessed values.
   const seedDraft = useCallback((p?: LocalPolicy) => {
-    if (!p) return;
-    setIdleOnly(p.idle_only);
-    setThresholdSec(String(p.idle_threshold_seconds));
-    setCooldownSec(String(p.cooldown_seconds ?? 2));
-    setQuietHours(p.quiet_hours ?? []);
-    setBlockedExes(p.blocked_executables ?? []);
+    setIdleMode(p?.idle_only === undefined ? 'inherit' : p.idle_only ? 'on' : 'off');
+    setThresholdSec(p?.idle_threshold_seconds === undefined ? '' : String(p.idle_threshold_seconds));
+    setCooldownSec(p?.cooldown_seconds === undefined ? '' : String(p.cooldown_seconds));
+    setQuietHours(p?.quiet_hours ?? []);
+    setBlockedExes(p?.blocked_executables ?? []);
     setDraftInit(true);
   }, []);
 
@@ -40,7 +46,7 @@ export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
       const res = await api.localWorkerStatus();
       setData(res);
       setError(null);
-      if (!draftInit && res.policy) {
+      if (!draftInit && !res.policy_error) {
         seedDraft(res.policy);
       }
     } catch (err) {
@@ -73,7 +79,11 @@ export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
       setData(res);
       setConfirmStop(false);
       const removed = res.removed_service_containers ?? 0;
-      onNotify(`Emergency stop recorded (${removed} service container(s) removed).`);
+      onNotify(
+        res.status.stop_confirmed
+          ? `Emergency stop completed (${removed} service container(s) removed).`
+          : `Emergency stop requested; waiting for worker exit (${removed} service container(s) removed).`
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to trigger emergency stop.', true);
     } finally {
@@ -106,26 +116,32 @@ export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
   };
 
   const handleSavePolicy = async () => {
-    const th = Number.parseInt(thresholdSec, 10);
-    const cd = Number.parseInt(cooldownSec, 10);
-    if (!Number.isFinite(th) || th < 1 || th > 86400) {
-      onNotify('Idle threshold must be between 1 and 86400 seconds.', true);
-      return;
+    const payload: LocalPolicy = {
+      version: 1,
+      quiet_hours: quietHours,
+      blocked_executables: blockedExes,
+    };
+    if (idleMode !== 'inherit') {
+      payload.idle_only = idleMode === 'on';
     }
-    if (!Number.isFinite(cd) || cd < 0 || cd > 3600) {
-      onNotify('Cooldown must be between 0 and 3600 seconds.', true);
-      return;
+    if (thresholdSec.trim() !== '') {
+      const th = Number.parseInt(thresholdSec, 10);
+      if (!Number.isFinite(th) || th < 1 || th > 86400) {
+        onNotify('Idle threshold must be between 1 and 86400 seconds (or empty to inherit).', true);
+        return;
+      }
+      payload.idle_threshold_seconds = th;
+    }
+    if (cooldownSec.trim() !== '') {
+      const cd = Number.parseInt(cooldownSec, 10);
+      if (!Number.isFinite(cd) || cd < 0 || cd > 3600) {
+        onNotify('Cooldown must be between 0 and 3600 seconds (or empty to inherit).', true);
+        return;
+      }
+      payload.cooldown_seconds = cd;
     }
     setSaving(true);
     try {
-      const payload: LocalPolicy = {
-        version: 1,
-        idle_only: idleOnly,
-        idle_threshold_seconds: th,
-        cooldown_seconds: cd,
-        quiet_hours: quietHours,
-        blocked_executables: blockedExes,
-      };
       const res = await api.updateLocalWorkerPolicy(payload);
       setData(res);
       seedDraft(res.policy);
@@ -203,15 +219,26 @@ export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
 
           <hr />
 
+          <div className="small muted">
+            Effective now ({data.status.effective_policy.source || 'unknown'}): idle-only{' '}
+            {data.status.effective_policy.idle_only ? 'on' : 'off'}, threshold{' '}
+            {data.status.effective_policy.idle_threshold_seconds}s, cooldown{' '}
+            {data.status.effective_policy.cooldown_seconds}s. Inherited fields keep the Worker&apos;s
+            startup settings.
+          </div>
           <div className="filter-bar">
-            <label className="small">
-              <input
-                type="checkbox"
-                checked={idleOnly}
-                onChange={(e) => setIdleOnly(e.target.checked)}
-              />{' '}
-              Idle-Only Mode
-            </label>
+            <div className="field">
+              <label htmlFor="local-idle-mode">Idle-Only Mode</label>
+              <select
+                id="local-idle-mode"
+                value={idleMode}
+                onChange={(e) => setIdleMode(e.target.value as IdleMode)}
+              >
+                <option value="inherit">Inherit Worker startup setting</option>
+                <option value="on">On</option>
+                <option value="off">Off</option>
+              </select>
+            </div>
             <div className="field">
               <label htmlFor="local-idle-threshold">Idle Threshold (s)</label>
               <input
@@ -219,6 +246,7 @@ export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
                 type="number"
                 min={1}
                 max={86400}
+                placeholder="inherit"
                 value={thresholdSec}
                 onChange={(e) => setThresholdSec(e.target.value)}
               />
@@ -230,6 +258,7 @@ export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
                 type="number"
                 min={0}
                 max={3600}
+                placeholder="inherit"
                 value={cooldownSec}
                 onChange={(e) => setCooldownSec(e.target.value)}
               />
@@ -312,7 +341,7 @@ export function LocalWorkerPanel({ refreshTick, onNotify }: Props) {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={saving}
+              disabled={saving || !draftInit}
               onClick={handleSavePolicy}
             >
               Save Local Policy

@@ -76,6 +76,12 @@ func (w *Worker) currentIdle() *policy.IdleGate {
 	return w.Idle
 }
 
+// idleOnlyActive reports the live idle-only setting: the startup environment,
+// overridden by a valid policy.json.
+func (w *Worker) idleOnlyActive() bool {
+	return w.currentIdle() != nil
+}
+
 func (w *Worker) policyErrorString() string {
 	v, _ := w.policyError.Load().(string)
 	return v
@@ -131,12 +137,13 @@ func (w *Worker) clearActiveJob() {
 	w.kickStatus()
 }
 
+// applyIdlePolicyLocked applies a resolved policy (no unset overrides).
 func (w *Worker) applyIdlePolicyLocked(p localcontrol.LocalPolicy) {
-	if !p.IdleOnly {
+	if !p.EffectiveIdleOnly() {
 		w.effectiveIdle.Store(nil)
 		return
 	}
-	th := time.Duration(p.IdleThresholdSeconds) * time.Second
+	th := time.Duration(p.EffectiveThresholdSeconds()) * time.Second
 	cd := time.Duration(p.EffectiveCooldownSeconds()) * time.Second
 	wasDisabled := w.effectiveIdle.Load() == nil
 	if w.savedIdle == nil {
@@ -194,7 +201,7 @@ func (w *Worker) evaluateLocalControl() {
 			slog.Info("local policy.json removed; restored startup environment policy")
 		}
 	} else if readErr != nil {
-		errMsg := localcontrol.SanitizeText(readErr.Error(), localcontrol.MaxErrorBytes)
+		errMsg := localcontrol.SanitizeError(readErr.Error())
 		if w.policyErrorString() != errMsg || !w.policyFileSeen {
 			w.policyFileSeen = true
 			w.policyDigest = [32]byte{}
@@ -209,7 +216,7 @@ func (w *Worker) evaluateLocalControl() {
 		w.policyDigest = digest
 		parsed, parseErr := localcontrol.ParsePolicy(raw)
 		if parseErr != nil {
-			errMsg := localcontrol.SanitizeText(parseErr.Error(), localcontrol.MaxErrorBytes)
+			errMsg := localcontrol.SanitizeError(parseErr.Error())
 			w.policySource = localcontrol.PolicySourceError
 			w.policyError.Store(errMsg)
 			changed = true
@@ -227,21 +234,24 @@ func (w *Worker) evaluateLocalControl() {
 				qws = append(qws, qw)
 			}
 			if qwErr != nil {
-				errMsg := localcontrol.SanitizeText(qwErr.Error(), localcontrol.MaxErrorBytes)
+				errMsg := localcontrol.SanitizeError(qwErr.Error())
 				w.policySource = localcontrol.PolicySourceError
 				w.policyError.Store(errMsg)
 				changed = true
 				newlyBlocked = true
 			} else {
-				w.activePolicy = parsed
+				// Unset overrides keep the startup environment values, so a
+				// policy.json that only adds quiet hours never drops idle-only.
+				effective := parsed.Resolve(w.envPolicy)
+				w.activePolicy = effective
 				w.quietWindows = qws
 				w.policySource = localcontrol.PolicySourceFile
 				w.policyError.Store("")
-				w.applyIdlePolicyLocked(parsed)
+				w.applyIdlePolicyLocked(effective)
 				changed = true
 				slog.Info("local policy.json reloaded",
-					"idle_only", parsed.IdleOnly,
-					"idle_threshold_seconds", parsed.IdleThresholdSeconds,
+					"idle_only", effective.EffectiveIdleOnly(),
+					"idle_threshold_seconds", effective.EffectiveThresholdSeconds(),
 					"quiet_hours_count", len(parsed.QuietHours),
 					"blocked_executables_count", len(parsed.BlockedExecutables),
 				)
@@ -325,10 +335,16 @@ func (w *Worker) buildStatusSnapshot(ownerCtx context.Context, exiting bool) loc
 
 	var state string
 	switch {
-	case Stopped(w.Runner.State):
+	case Stopped(w.Runner.State) && exiting:
+		// Only the final snapshot, written after the job slot and the service
+		// supervisor have halted, confirms an emergency stop to local readers.
 		state = localcontrol.StateStoppedEmergency
 		errCode = "STOPPED_EMERGENCY"
-		errText = "emergency stop marker active"
+		errText = "emergency stop completed; run worker start to resume"
+	case Stopped(w.Runner.State):
+		state = localcontrol.StateStoppingEmergency
+		errCode = "STOPPING_EMERGENCY"
+		errText = "emergency stop in progress"
 	case exiting:
 		state = localcontrol.StateStopped
 	case w.denied.Load() || !now.Before(w.Expires):

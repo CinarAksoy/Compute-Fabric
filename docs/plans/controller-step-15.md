@@ -35,7 +35,7 @@
 ## 15.3 Implement pure-Go Windows System Tray (`apps/tray/` & `cmd/fabric-tray/`)
 
 - [x] Implemented platform-neutral presentation, deterministic 32×32 BGRA + 1bpp AND-mask icon generator, menu builder, and action dispatcher in `apps/tray/` (`icons.go`, `presenter.go`, `presenter_test.go`).
-- [x] Implemented zero-CGO native Win32 shell in `cmd/fabric-tray/` (`main.go`, `tray_windows.go`, `tray_other.go`, `main_test.go`, `tray_windows_test.go`): `Shell_NotifyIconW`, `TaskbarCreated` recovery, OS-locked UI thread (`runtime.LockOSThread()`), async background polling & menu action dispatch, `NIF_INFO` balloon notifications, single-instance per-user named mutex (`Local\ComputeFabricTray-<state-hash>`), and clean non-Windows stub.
+- [x] Implemented zero-CGO native Win32 shell in `cmd/fabric-tray/` (`main.go`, `tray_windows.go`, `tray_other.go`, `main_test.go`, `tray_windows_test.go`): `Shell_NotifyIconW`, `TaskbarCreated` recovery, OS-locked UI thread (`runtime.LockOSThread()`), async background polling & menu action dispatch, `NIF_INFO` balloon notifications, single-instance named mutex in the logon session's `Local\` namespace (`Local\ComputeFabricTray-<state-hash>`, one tray per state directory per session), and clean non-Windows stub.
 
 **Exit check.** Passed: `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` succeeded; `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...` succeeded; `apps/tray` and `cmd/fabric-tray` tests verified state/icon/tooltip mapping, Win32 AMD64 struct sizes (`NOTIFYICONDATAW=976`, `WNDCLASSEXW=80`, `MSG=48`, `ICONINFO=32`), and real Windows single-instance mutex exclusion.
 
@@ -63,7 +63,7 @@
 
 | Acceptance case | Passing evidence |
 | --- | --- |
-| `TrayBuildAndSingleInstance` | **Passed:** `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` succeeded without Rust/GCC; live second launch exited `0` with `1` process via per-user mutex; `TestSingleInstanceMutexAndNotifyIconLayout` passed |
+| `TrayBuildAndSingleInstance` | **Passed:** `CGO_ENABLED=0 go build -ldflags="-H=windowsgui" ./cmd/fabric-tray` succeeded without Rust/GCC; live second launch exited `0` with `1` process via the per-session mutex; `TestSingleInstanceMutexAndNotifyIconLayout` passed |
 | `LocalPauseAndPolicyHotReload` | **Passed:** `TestLocalPausePolicyHotReloadAndPrivacy` (`197.8 ms` pause reaction; malformed JSON -> `POLICY_ERROR` + `AVAILABILITY_BLOCKED`); live `batch 50000` `worker pause` reached `PAUSED_LOCAL` in `304 ms` (`188.1 ms` prior run), checkpointed `C1`, resumed to `SUCCEEDED`; offline `worker policy set/reset` reloaded live |
 | `OfflineEmergencyStop` | **Passed (CPU Job Object; Docker Desktop stopped):** live killed Controller mid-`batch 50000`, `worker stop` killed Job Object tree in `188 ms` (`62 ms` prior run), persisted `STOPPED_EMERGENCY`, `0` residual processes; mocked sweeper verified in `internal/localcontrol`, `apps/tray`, and `internal/dashboard` |
 | `PrivacyAndNoContentCapture` | **Passed:** static API audit zero forbidden API hits; unit + live tests confirmed blocked executable names never appear in `status.json`, logs, or Controller heartbeats |
@@ -91,6 +91,25 @@
 - `go test ./...`: exit `0` (PG integration tests skipped when `FABRIC_TEST_DATABASE_URL` unset; `internal/store`, `internal/scheduler`, `internal/transport`, `cmd/controller` unchanged in Step 15)
 - `apps/dashboard`: `npm run typecheck`, `npm run test` (`18/18` passed), `npm run build` (`302.64 kB` JS / `11.02 kB` CSS)
 - `tests/contracts/validate_step1.py`: exit `0` (`135` HTTP examples, `57` textproto examples, `15` RPCs, `342` local Markdown links)
+
+### Review fixes after `bb93fed`
+
+The Step 15 review (REQUEST_CHANGES) found one critical and three major defects, fixed with regression tests:
+
+- **C1, idle-only silently disabled:** `policy.json` `idle_only`, `idle_threshold_seconds`, and `cooldown_seconds` are optional overrides; omitted fields keep the Worker's startup values. The tray, `worker policy set`, and the Dashboard write only fields the owner changed and never write `idle_only` without an explicit choice. Tests: `TestPolicyEditsKeepStartupIdleOnly` (tray quiet hours, threshold preset, and Edit `policy.json`; CLI read-modify-write; Dashboard save; Worker reload keeps idle-only on), `TestPolicySetKeepsStartupIdleOnly`, `TestQuickEditsNeverWriteIdleOnly`, `TestLocalWorkerPolicyKeepsStartupIdleOnly`, and a Vitest case.
+- **M1, executable names in `status.json`:** policy errors name the field and index only, and file errors and every UI-facing error field drop absolute paths. Tests: `TestInvalidPolicyNeverLeaksIntoStatus` (whole raw `status.json` checked for `secretgame` and the state path), `TestPolicyErrorsNeverEchoValues`, `TestLocalWorkerErrorsOmitPaths`.
+- **M2, unconfirmed emergency stop:** readers report `STOPPING_EMERGENCY` (`stop_confirmed: false`) until the Worker process exits or writes its final `STOPPED_EMERGENCY` snapshot with no active job; the tray and Dashboard say "Emergency stop requested; waiting for worker exit" when the bounded wait ends first. Tests: `TestEmergencyStopConfirmationIsTruthful`, `TestStatusSnapshotConfirmsStopOnlyOnExit`, `TestEmergencyStopReportsPendingUntilWorkerConfirms`, `TestStatusReportsPendingEmergencyStop`.
+- **M3, runtime `idle_only` bypassed the `ALWAYS_ON` rule:** the service supervisor reads the live idle-only setting and stops refused services even while the Controller is unreachable. Tests: `TestWorkerPolicyIdleOnlyReachesServiceSupervisor`, `TestRuntimeIdleOnlyStopsAlwaysOnServices`.
+- **Minor:** explicit tray Pause/Resume and Idle-Only On/Off actions, UTF-8 BOM tolerance, future-dated `updated_at` treated as stale, strict Content-Type on `POST /api/local-worker/policy`, tray `WM_COMMAND` handler removed and nil guard added, and ADR-012 now documents foreground-guard fail-open, the per-session mutex, and the job-only scope of local pause.
+
+**Evidence (2026-12-30, Windows 11 Pro AMD64, automated only):**
+- `gofmt -l .` is empty.
+- `go build ./...` and `go vet ./...` pass on Windows and on a `linux/amd64` (`CGO_ENABLED=0`) cross-build.
+- The tray builds with `CGO_ENABLED=0 -H=windowsgui` to `17,319,936` bytes.
+- Scoped `go test` passes for `internal/localcontrol`, `internal/policy`, `internal/telemetry`, `internal/dashboard`, `apps/tray`, `internal/worker`, `cmd/...` and `integrations/mcp`.
+- `apps/dashboard` passes `typecheck`, Vitest `19/19` and `build`; the embedded `dist/` is byte-identical to a fresh build.
+- `validate_step1.py` reports `342` links.
+- Live Windows runtime checks were not re-run for these fixes.
 
 - [x] Run `gofmt -l .`, `go build ./...`, `go vet ./...`, `go test ./...`, `tests/contracts/validate_step1.py`, and Windows runtime verification.
 - [x] Update [worker-local.md](../worker-local.md), [README.md](../../README.md), and [roadmap.md](../roadmap.md) with Step 15 tray and local-control verification records.

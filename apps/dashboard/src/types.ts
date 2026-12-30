@@ -547,10 +547,12 @@ export interface QuietHourWindow {
   end: string;
 }
 
+// Omitted idle_only, idle_threshold_seconds, and cooldown_seconds keep the
+// Worker's startup values.
 export interface LocalPolicy {
   version: number;
-  idle_only: boolean;
-  idle_threshold_seconds: number;
+  idle_only?: boolean;
+  idle_threshold_seconds?: number;
   cooldown_seconds?: number;
   quiet_hours?: QuietHourWindow[];
   blocked_executables?: string[];
@@ -594,6 +596,8 @@ export interface LocalWorkerStatusResponse {
     stale: boolean;
     paused: boolean;
     stop_marker: boolean;
+    // True only once the Worker exited or confirmed its jobs and services halted.
+    stop_confirmed: boolean;
     policy_error?: boolean;
   };
   paused: boolean;
@@ -601,6 +605,8 @@ export interface LocalWorkerStatusResponse {
   policy_exists: boolean;
   policy?: LocalPolicy;
   policy_error?: string;
+  pause_error?: string;
+  status_error?: string;
   removed_service_containers?: number;
   sweep_note?: string;
 }

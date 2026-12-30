@@ -17,9 +17,14 @@ const (
 	DefaultDashboardURL = "http://127.0.0.1:18080"
 	MaxTooltipLen       = 127 // Win32 NOTIFYICONDATAW.szTip is 128 UTF-16 code units including NUL.
 
-	IDTogglePause      uint32 = 1001
+	// Pause/Resume and Idle-Only On/Off are separate actions: the menu shows
+	// one of each pair, so a click always means what its label showed even
+	// if the files changed while the menu was open.
+	IDPauseWork        uint32 = 1001
 	IDEmergencyStop    uint32 = 1002
-	IDToggleIdleOnly   uint32 = 1003
+	IDIdleOnlyOn       uint32 = 1003
+	IDResumeWork       uint32 = 1004
+	IDIdleOnlyOff      uint32 = 1005
 	IDIdle1m           uint32 = 1011
 	IDIdle5m           uint32 = 1012
 	IDIdle10m          uint32 = 1013
@@ -78,8 +83,14 @@ type ViewModel struct {
 type ActionOptions struct {
 	DashboardURL string
 	Sweep        func(context.Context) ([]string, error)
-	WaitStopped  time.Duration
+	// WaitStopped bounds the wait for the Worker to confirm an emergency stop
+	// (default DefaultStopWait).
+	WaitStopped time.Duration
 }
+
+// DefaultStopWait bounds how long an emergency stop waits for the Worker to
+// confirm that its jobs and services halted before reporting it as pending.
+const DefaultStopWait = 10 * time.Second
 
 // ActionResult describes the outcome and follow-up UI action after a menu click.
 type ActionResult struct {
@@ -131,13 +142,19 @@ func Present(view localcontrol.StatusView, pol localcontrol.LocalPolicy, hasPol 
 	if dashboardURL == "" {
 		dashboardURL = DefaultDashboardURL
 	}
+	// policy.json overrides only the fields it sets; the rest come from the
+	// Worker's published effective policy (its startup values).
 	effIdleOnly := view.EffectivePolicy.IdleOnly
 	effThresh := view.EffectivePolicy.IdleThresholdSeconds
 	effQuietCount := view.EffectivePolicy.QuietHoursCount
 	effBlockedCount := view.EffectivePolicy.BlockedExecutablesCount
 	if hasPol && polErr == nil {
-		effIdleOnly = pol.IdleOnly
-		effThresh = pol.IdleThresholdSeconds
+		if pol.IdleOnly != nil {
+			effIdleOnly = *pol.IdleOnly
+		}
+		if pol.IdleThresholdSeconds != nil {
+			effThresh = *pol.IdleThresholdSeconds
+		}
 		effQuietCount = len(pol.QuietHours)
 		effBlockedCount = len(pol.BlockedExecutables)
 	}
@@ -164,7 +181,7 @@ func Present(view localcontrol.StatusView, pol localcontrol.LocalPolicy, hasPol 
 	}
 
 	switch state {
-	case localcontrol.StateStoppedEmergency, localcontrol.StateRevoked, localcontrol.StateUnsafe, localcontrol.StatePolicyError:
+	case localcontrol.StateStoppedEmergency, localcontrol.StateStoppingEmergency, localcontrol.StateRevoked, localcontrol.StateUnsafe, localcontrol.StatePolicyError:
 		vm.Icon = IconRed
 	case localcontrol.StateOffline, localcontrol.StateStopped:
 		vm.Icon = IconGray
@@ -201,6 +218,8 @@ func Present(view localcontrol.StatusView, pol localcontrol.LocalPolicy, hasPol 
 		vm.Tooltip = "Compute Fabric: POLICY ERROR (fail-closed)"
 	case state == localcontrol.StateStoppedEmergency:
 		vm.Tooltip = "Compute Fabric: EMERGENCY STOPPED"
+	case state == localcontrol.StateStoppingEmergency:
+		vm.Tooltip = "Compute Fabric: EMERGENCY STOP PENDING (waiting for worker exit)"
 	case state == localcontrol.StateOffline:
 		vm.Tooltip = "Compute Fabric: WORKER OFFLINE"
 	default:
@@ -222,14 +241,20 @@ func Present(view localcontrol.StatusView, pol localcontrol.LocalPolicy, hasPol 
 	}
 	vm.PolicyLine = fmt.Sprintf("Policy: idle=%v (%ds), quiet=%d, apps=%d", effIdleOnly, effThresh, effQuietCount, effBlockedCount)
 	if polErr != nil {
-		vm.ErrorLine = "Policy error: " + localcontrol.SanitizeText(polErr.Error(), 80)
+		vm.ErrorLine = "Policy error: " + localcontrol.SanitizeText(localcontrol.SanitizeError(polErr.Error()), 80)
+	} else if state == localcontrol.StateStoppingEmergency {
+		vm.ErrorLine = "Emergency stop requested; waiting for worker exit"
 	} else if view.LastError != "" && state != localcontrol.StateOffline {
-		vm.ErrorLine = localcontrol.SanitizeText(view.LastError, 80)
+		vm.ErrorLine = localcontrol.SanitizeText(localcontrol.SanitizeError(view.LastError), 80)
 	}
 
-	pauseLabel := "Pause Work (Local)"
+	pauseID, pauseLabel := IDPauseWork, "Pause Work (Local)"
 	if view.Paused {
-		pauseLabel = "Resume Work"
+		pauseID, pauseLabel = IDResumeWork, "Resume Work"
+	}
+	idleOnlyID := IDIdleOnlyOn
+	if effIdleOnly {
+		idleOnlyID = IDIdleOnlyOff
 	}
 
 	thresholdChildren := make([]MenuItem, 0, len(idlePresets))
@@ -243,7 +268,7 @@ func Present(view localcontrol.StatusView, pol localcontrol.LocalPolicy, hasPol 
 	}
 
 	policyChildren := []MenuItem{
-		{ID: IDToggleIdleOnly, Label: "Idle-Only Mode", Enabled: polErr == nil, Checked: effIdleOnly},
+		{ID: idleOnlyID, Label: "Idle-Only Mode", Enabled: polErr == nil, Checked: effIdleOnly},
 		{Separator: true},
 		{Label: "Idle Threshold", Enabled: polErr == nil, Children: thresholdChildren},
 		{Separator: true},
@@ -268,7 +293,7 @@ func Present(view localcontrol.StatusView, pol localcontrol.LocalPolicy, hasPol 
 	}
 	menu = append(menu,
 		MenuItem{Separator: true},
-		MenuItem{ID: IDTogglePause, Label: pauseLabel, Enabled: true},
+		MenuItem{ID: pauseID, Label: pauseLabel, Enabled: true},
 		MenuItem{ID: IDEmergencyStop, Label: "Emergency Stop Now", Enabled: true},
 		MenuItem{Separator: true},
 		MenuItem{Label: "Owner Policy", Enabled: true, Children: policyChildren},
@@ -280,72 +305,88 @@ func Present(view localcontrol.StatusView, pol localcontrol.LocalPolicy, hasPol 
 	return vm
 }
 
+// loadOrSeedPolicy starts a quick edit from policy.json, or from an empty
+// override set so a new file holds only the field the owner changed and
+// idle_only keeps the Worker's startup value.
 func loadOrSeedPolicy(dir string) (localcontrol.LocalPolicy, error) {
-	pol, exists, err := localcontrol.ReadPolicy(dir)
+	pol, err := localcontrol.LoadOrSeedPolicy(dir)
 	if err != nil {
 		return localcontrol.LocalPolicy{}, fmt.Errorf("policy.json is invalid; repair it before using quick toggles: %w", err)
 	}
-	if !exists {
-		return localcontrol.DefaultLocalPolicy(false, localcontrol.DefaultThresholdSec, localcontrol.DefaultCooldownSec), nil
-	}
 	return pol, nil
+}
+
+func policyErrorResult(err error) ActionResult {
+	msg := localcontrol.SanitizeError(err.Error())
+	return ActionResult{IsError: true, Message: msg, BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(msg, 160)}
+}
+
+// emergencyStopResult reports an emergency stop truthfully: "completed" only
+// once the Worker confirmed that its jobs and services halted.
+func emergencyStopResult(removed []string, sweepErr error, confirmed bool) ActionResult {
+	const title = "Compute Fabric — Emergency Stop"
+	progress := "waiting for worker exit"
+	if confirmed {
+		progress = "local work halted"
+	}
+	if sweepErr != nil {
+		note := localcontrol.SanitizeError(sweepErr.Error())
+		return ActionResult{
+			IsError:      true,
+			Message:      "stop marker recorded (" + progress + "); service sweep: " + note,
+			BalloonTitle: title,
+			BalloonText:  "Stop marker recorded (" + progress + "). Service sweep note: " + localcontrol.SanitizeText(note, 100),
+		}
+	}
+	msg := fmt.Sprintf("Emergency stop completed (%d managed service container(s) removed). Run worker start to resume.", len(removed))
+	if !confirmed {
+		msg = fmt.Sprintf("Emergency stop requested; waiting for worker exit (%d managed service container(s) removed).", len(removed))
+	}
+	return ActionResult{Message: msg, BalloonTitle: title, BalloonText: msg}
 }
 
 // Dispatch executes a tray menu action strictly against local Worker state files.
 func Dispatch(ctx context.Context, actionID uint32, stateDir string, opts ActionOptions) ActionResult {
 	switch actionID {
-	case IDTogglePause:
-		if localcontrol.IsPaused(stateDir) {
-			if err := localcontrol.ClearPaused(stateDir); err != nil {
-				return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: "Could not resume work: " + localcontrol.SanitizeText(err.Error(), 120)}
-			}
-			return ActionResult{Message: "local admission resumed", BalloonTitle: "Compute Fabric", BalloonText: "Local work admission resumed."}
-		}
+	case IDPauseWork:
 		if err := localcontrol.SetPaused(stateDir, "TRAY_LOCAL_PAUSE", true); err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: "Could not pause work: " + localcontrol.SanitizeText(err.Error(), 120)}
+			msg := localcontrol.SanitizeError(err.Error())
+			return ActionResult{IsError: true, Message: msg, BalloonTitle: "Compute Fabric", BalloonText: "Could not pause work: " + localcontrol.SanitizeText(msg, 120)}
 		}
 		return ActionResult{Message: "local admission paused", BalloonTitle: "Compute Fabric", BalloonText: "Work paused locally. Running batch jobs will checkpoint cooperatively."}
 
+	case IDResumeWork:
+		if err := localcontrol.ClearPaused(stateDir); err != nil {
+			msg := localcontrol.SanitizeError(err.Error())
+			return ActionResult{IsError: true, Message: msg, BalloonTitle: "Compute Fabric", BalloonText: "Could not resume work: " + localcontrol.SanitizeText(msg, 120)}
+		}
+		return ActionResult{Message: "local admission resumed", BalloonTitle: "Compute Fabric", BalloonText: "Local work admission resumed."}
+
 	case IDEmergencyStop:
 		removed, sweepErr := localcontrol.TriggerEmergencyStop(ctx, stateDir, opts.Sweep)
+		if sweepErr != nil && !localcontrol.IsStopped(stateDir) {
+			msg := localcontrol.SanitizeError(sweepErr.Error())
+			return ActionResult{IsError: true, Message: msg, BalloonTitle: "Compute Fabric — Emergency Stop", BalloonText: "Could not record emergency stop: " + localcontrol.SanitizeText(msg, 120)}
+		}
 		waitDur := opts.WaitStopped
 		if waitDur <= 0 {
-			waitDur = 3 * time.Second
+			waitDur = DefaultStopWait
 		}
-		deadline := time.Now().Add(waitDur)
-		for time.Now().Before(deadline) {
-			v, err := localcontrol.ReadStatus(stateDir, time.Now().UTC())
-			if err == nil && (!v.Live || v.AdmissionState == localcontrol.StateStoppedEmergency) {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if sweepErr != nil {
-			return ActionResult{
-				IsError:      true,
-				Message:      sweepErr.Error(),
-				BalloonTitle: "Compute Fabric — Emergency Stop",
-				BalloonText:  "Stop marker recorded (local jobs halted). Service sweep note: " + localcontrol.SanitizeText(sweepErr.Error(), 110),
-			}
-		}
-		msg := fmt.Sprintf("Emergency stop completed (%d managed service container(s) removed). Run worker start to resume.", len(removed))
-		return ActionResult{
-			Message:      msg,
-			BalloonTitle: "Compute Fabric — Emergency Stop",
-			BalloonText:  msg,
-		}
+		_, confirmed := localcontrol.WaitStopConfirmed(ctx, stateDir, waitDur)
+		return emergencyStopResult(removed, sweepErr, confirmed)
 
-	case IDToggleIdleOnly:
+	case IDIdleOnlyOn, IDIdleOnlyOff:
 		pol, err := loadOrSeedPolicy(stateDir)
 		if err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
-		pol.IdleOnly = !pol.IdleOnly
+		on := actionID == IDIdleOnlyOn
+		pol.IdleOnly = &on
 		if err := localcontrol.WritePolicy(stateDir, pol); err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
 		state := "off"
-		if pol.IdleOnly {
+		if on {
 			state = "on"
 		}
 		return ActionResult{Message: "idle-only mode " + state, BalloonTitle: "Compute Fabric", BalloonText: "Idle-only mode set to " + state + "."}
@@ -362,18 +403,18 @@ func Dispatch(ctx context.Context, actionID uint32, stateDir string, opts Action
 		}
 		pol, err := loadOrSeedPolicy(stateDir)
 		if err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
-		pol.IdleThresholdSeconds = secs
+		pol.IdleThresholdSeconds = &secs
 		if err := localcontrol.WritePolicy(stateDir, pol); err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
 		return ActionResult{Message: "idle threshold set to " + label, BalloonTitle: "Compute Fabric", BalloonText: "Idle threshold updated to " + label + "."}
 
 	case IDToggleQuietNight:
 		pol, err := loadOrSeedPolicy(stateDir)
 		if err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
 		if hasNightWindow(pol) {
 			filtered := pol.QuietHours[:0]
@@ -390,27 +431,27 @@ func Dispatch(ctx context.Context, actionID uint32, stateDir string, opts Action
 			pol.QuietHours = append(pol.QuietHours, localcontrol.QuietHourWindow{Start: "22:00", End: "07:00"})
 		}
 		if err := localcontrol.WritePolicy(stateDir, pol); err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
 		return ActionResult{Message: "quiet hours updated", BalloonTitle: "Compute Fabric", BalloonText: "Quiet hours (22:00-07:00) toggled."}
 
 	case IDClearQuietHours:
 		pol, err := loadOrSeedPolicy(stateDir)
 		if err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
 		pol.QuietHours = nil
 		if err := localcontrol.WritePolicy(stateDir, pol); err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
 		return ActionResult{Message: "quiet hours cleared", BalloonTitle: "Compute Fabric", BalloonText: "Quiet hours cleared."}
 
 	case IDEditPolicy:
 		path := filepath.Join(stateDir, localcontrol.PolicyFile)
 		if _, err := os.Stat(path); os.IsNotExist(err) {
-			def := localcontrol.DefaultLocalPolicy(false, localcontrol.DefaultThresholdSec, localcontrol.DefaultCooldownSec)
-			if werr := localcontrol.WritePolicy(stateDir, def); werr != nil {
-				return ActionResult{IsError: true, Message: werr.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(werr.Error(), 160)}
+			// An empty override set: every unset field keeps the Worker's startup value.
+			if werr := localcontrol.WritePolicy(stateDir, localcontrol.LocalPolicy{Version: localcontrol.PolicyVersion}); werr != nil {
+				return policyErrorResult(werr)
 			}
 		}
 		return ActionResult{Message: "opening policy.json", EditFile: path}
@@ -418,7 +459,7 @@ func Dispatch(ctx context.Context, actionID uint32, stateDir string, opts Action
 	case IDOpenDashboard:
 		target, err := ValidateDashboardURL(opts.DashboardURL)
 		if err != nil {
-			return ActionResult{IsError: true, Message: err.Error(), BalloonTitle: "Compute Fabric", BalloonText: localcontrol.SanitizeText(err.Error(), 160)}
+			return policyErrorResult(err)
 		}
 		return ActionResult{Message: "opening dashboard", OpenURL: target}
 

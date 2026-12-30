@@ -714,6 +714,7 @@ describe('Dashboard SPA', () => {
         stale: false,
         paused: false,
         stop_marker: false,
+        stop_confirmed: false,
       },
     };
     fetchSpy.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -745,5 +746,82 @@ describe('Dashboard SPA', () => {
     await user.click(screen.getByRole('button', { name: 'Save Local Policy' }));
     await waitFor(() => expect(savedBody).not.toBeNull());
     expect((savedBody as { blocked_executables: string[] }).blocked_executables).toEqual(['obs64.exe']);
+  });
+
+  it('keeps the startup idle-only setting when saving without policy.json and reports a pending stop', async () => {
+    const user = userEvent.setup();
+    let savedBody: Record<string, unknown> | null = null;
+    const status = {
+      schema_version: 1,
+      worker_pid: 4242,
+      device_id: 'W1',
+      connectivity: 'CONNECTED',
+      admission_state: 'READY',
+      effective_policy: {
+        idle_only: true,
+        idle_threshold_seconds: 420,
+        cooldown_seconds: 2,
+        quiet_hours_count: 0,
+        blocked_executables_count: 0,
+        source: 'env',
+      },
+      updated_at: new Date().toISOString(),
+      exists: true,
+      live: true,
+      stale: false,
+      paused: false,
+      stop_marker: false,
+      stop_confirmed: false,
+    };
+    // No policy.json: the BFF returns no policy object.
+    const localPayload = { configured: true, paused: false, stopped: false, policy_exists: false, status };
+    fetchSpy.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/bootstrap')) {
+        return mockJson({ ...sampleBootstrap, local_worker_enabled: true });
+      }
+      if (url.includes('/api/overview')) {
+        return mockJson(sampleOverview);
+      }
+      if (url.endsWith('/api/local-worker/status')) {
+        return mockJson(localPayload);
+      }
+      if (url.endsWith('/api/local-worker/policy')) {
+        savedBody = JSON.parse(String(init?.body ?? '{}'));
+        return mockJson({ ...localPayload, policy_exists: true, policy: savedBody });
+      }
+      if (url.endsWith('/api/local-worker/stop')) {
+        return mockJson({
+          ...localPayload,
+          stopped: true,
+          removed_service_containers: 0,
+          status: { ...status, admission_state: 'STOPPING_EMERGENCY', stop_marker: true, stop_confirmed: false },
+        });
+      }
+      return mockJson({});
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Devices' })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Devices' }));
+    await waitFor(() => expect(screen.getByLabelText('Idle-Only Mode')).toBeInTheDocument());
+    expect((screen.getByLabelText('Idle-Only Mode') as HTMLSelectElement).value).toBe('inherit');
+    expect(screen.getByText(/idle-only on, threshold 420s/)).toBeInTheDocument();
+
+    await user.clear(screen.getByLabelText('Quiet hours start'));
+    await user.type(screen.getByLabelText('Quiet hours start'), '22:00');
+    await user.click(screen.getByRole('button', { name: 'Add Window' }));
+    await user.click(screen.getByRole('button', { name: 'Save Local Policy' }));
+    await waitFor(() => expect(savedBody).not.toBeNull());
+    const body = savedBody as unknown as Record<string, unknown>;
+    expect(body).not.toHaveProperty('idle_only');
+    expect(body).not.toHaveProperty('idle_threshold_seconds');
+    expect(body).not.toHaveProperty('cooldown_seconds');
+    expect(body.quiet_hours).toEqual([{ start: '22:00', end: '07:00' }]);
+
+    await user.click(screen.getByRole('button', { name: 'Emergency Stop' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Emergency Stop' }));
+    await waitFor(() => expect(screen.getByText(/Emergency stop requested; waiting for worker exit/)).toBeInTheDocument());
+    expect(screen.queryByText(/Emergency stop completed/)).toBeNull();
   });
 });

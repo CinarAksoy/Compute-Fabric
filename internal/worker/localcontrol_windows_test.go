@@ -157,11 +157,11 @@ func TestLocalPausePolicyHotReloadAndPrivacy(t *testing.T) {
 
 	// 2. Policy hot-reload: blocked foreground executable (privacy check: never sent to Controller or status.json).
 	secretGame := "secretgame99.exe"
-	cd := 0
+	cd, th, idleOff := 0, 60, false
 	pol := localcontrol.LocalPolicy{
 		Version:              1,
-		IdleOnly:             false,
-		IdleThresholdSeconds: 60,
+		IdleOnly:             &idleOff,
+		IdleThresholdSeconds: &th,
 		CooldownSeconds:      &cd,
 		QuietHours:           []localcontrol.QuietHourWindow{{Start: "22:00", End: "07:00"}},
 		BlockedExecutables:   []string{secretGame},
@@ -262,9 +262,11 @@ func TestLocalPausePolicyHotReloadAndPrivacy(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Worker did not exit on offline emergency stop")
 	}
+	// The Worker runs in-process, so its PID stays alive: only the Worker's
+	// own final snapshot can confirm the stop here.
 	finalView, err := localcontrol.ReadStatus(w.Runner.State, getNow())
-	if err != nil || !finalView.StopMarker || finalView.AdmissionState != localcontrol.StateStoppedEmergency {
-		t.Fatalf("expected STOPPED_EMERGENCY after offline stop, got %+v err=%v", finalView, err)
+	if err != nil || !finalView.StopMarker || !finalView.StopConfirmed || finalView.AdmissionState != localcontrol.StateStoppedEmergency {
+		t.Fatalf("expected confirmed STOPPED_EMERGENCY after offline stop, got %+v err=%v", finalView, err)
 	}
 
 	// Ensure status.json matches valid schema JSON and contains no unexpected secret keys.

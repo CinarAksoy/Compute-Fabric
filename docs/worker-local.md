@@ -254,7 +254,10 @@ All local owner controls operate strictly through owner-ACL-protected files unde
 ```
 
 - `pause` blocks new admission immediately (`< 500 ms` local monitor loop) and cooperatively checkpoints a running `batch` job by default (`--no-checkpoint` blocks new admission only).
-- `policy.json` hot-reloads without restarting the Worker; malformed or oversized `policy.json` files fail closed to `POLICY_ERROR` (`AVAILABILITY_BLOCKED` on the Controller).
+- `policy.json` hot-reloads without restarting the Worker; malformed or oversized `policy.json` files fail closed to `POLICY_ERROR` (`AVAILABILITY_BLOCKED` on the Controller). Errors name the field and index only, never the offending value or a local path.
+- `policy.json` overrides only the fields it contains. `worker policy set`, the tray, and the Dashboard write only what you change, so omitted `idle_only`, `idle_threshold_seconds`, and `cooldown_seconds` keep the Worker's startup `FABRIC_IDLE_ONLY`, `FABRIC_IDLE_THRESHOLD`, and cooldown. Turning idle-only off requires an explicit `--idle-only false` (or **Idle-Only Mode** off in the tray or Dashboard).
+- `status` reports `STOPPING_EMERGENCY` after `worker stop` until the Worker exits or confirms that its jobs and services halted, then `STOPPED_EMERGENCY` (`stop_confirmed: true` in `--json`).
+- Pause, quiet hours, and the app guard gate jobs only; managed services keep running until `worker stop`. Enabling `idle_only` at runtime stops services that an idle-only Worker refuses at startup (see [ADR-012](adr/0012-desktop-tray-and-local-owner-control.md)).
 - Privacy boundary: activity and optional app-exclusion rules check strictly `GetLastInputInfo` elapsed time and lowercased foreground executable basenames (`[a-z0-9][a-z0-9._-]{0,63}\.exe`). Zero keystrokes, window titles, clipboard contents, or screenshots are read, and executable names never leave the local machine.
 
 ### Pure-Go Windows system tray (`cmd/fabric-tray`)
@@ -266,6 +269,6 @@ Remove-Item Env:CGO_ENABLED
 & "$bin/fabric-tray.exe" --state-dir "$env:LOCALAPPDATA/ComputeFabric/worker" --dashboard-url "http://127.0.0.1:18080"
 ```
 
-The tray uses a per-user named mutex (`Local\ComputeFabricTray-<state-hash>`) so duplicate launches exit cleanly with code `0`, renders dynamic Green/Blue/Amber/Red/Gray status icons and tooltips, provides one-click **Pause/Resume Work**, **Emergency Stop Now**, **Owner Policy** presets (idle-only toggle, idle threshold, quiet hours, edit `policy.json`), **Open Owner Dashboard**, and **Quit Tray** (leaving a running Worker active).
+The tray uses a named mutex in the logon session's `Local\` namespace (`Local\ComputeFabricTray-<state-hash>`) so duplicate launches in the same session exit cleanly with code `0`, renders dynamic Green/Blue/Amber/Red/Gray status icons and tooltips, provides one-click **Pause/Resume Work**, **Emergency Stop Now**, **Owner Policy** presets (idle-only on/off, idle threshold, quiet hours, edit `policy.json`), **Open Owner Dashboard**, and **Quit Tray** (leaving a running Worker active). **Emergency Stop Now** reports "completed" only after the Worker confirms; otherwise it reports "Emergency stop requested; waiting for worker exit".
 
 To expose optional same-host controls inside the Owner Web Dashboard as well, pass `--worker-state` (or set `FABRIC_WORKER_STATE`) to `fabric-dashboard.exe`; all `/api/local-worker/*` routes stay strictly gated behind Step 14's loopback `Host`, launch-token session cookie, `Origin`/`Sec-Fetch-Site`, and `X-Fabric-CSRF` protections.

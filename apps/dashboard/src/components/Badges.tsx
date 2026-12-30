@@ -20,6 +20,8 @@ const TONE_MAP: Record<string, string> = {
   IDLE: 'warn',
   BUSY: 'info',
   STOPPING: 'warn',
+  STOPPING_EMERGENCY: 'warn',
+  STOPPED_EMERGENCY: 'bad',
   UNHEALTHY: 'bad',
   CRASH_LOOP_BACKOFF: 'bad',
   FAILED: 'bad',

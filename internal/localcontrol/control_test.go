@@ -12,11 +12,11 @@ import (
 
 func TestPolicyValidationAndRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	cd := 5
+	cd, th, on := 5, 180, true
 	p := LocalPolicy{
 		Version:              1,
-		IdleOnly:             true,
-		IdleThresholdSeconds: 180,
+		IdleOnly:             &on,
+		IdleThresholdSeconds: &th,
 		CooldownSeconds:      &cd,
 		QuietHours:           []QuietHourWindow{{Start: "22:00", End: "07:00"}},
 		BlockedExecutables:   []string{"cyberpunk2077.exe", "obs64.exe"},
@@ -28,7 +28,7 @@ func TestPolicyValidationAndRoundTrip(t *testing.T) {
 	if err != nil || !exists {
 		t.Fatalf("ReadPolicy: exists=%v err=%v", exists, err)
 	}
-	if !got.IdleOnly || got.IdleThresholdSeconds != 180 || got.EffectiveCooldownSeconds() != 5 || len(got.BlockedExecutables) != 2 {
+	if !got.EffectiveIdleOnly() || got.EffectiveThresholdSeconds() != 180 || got.EffectiveCooldownSeconds() != 5 || len(got.BlockedExecutables) != 2 {
 		t.Fatalf("unexpected policy: %+v", got)
 	}
 	summary := got.Summary(PolicySourceFile)
@@ -128,7 +128,7 @@ func TestStatusFreshnessAndDeadPID(t *testing.T) {
 		t.Fatal(err)
 	}
 	stoppedView, err := ReadStatus(dir, now)
-	if err != nil || !stoppedView.StopMarker || stoppedView.AdmissionState != StateStoppedEmergency {
+	if err != nil || !stoppedView.StopMarker || !stoppedView.StopConfirmed || stoppedView.AdmissionState != StateStoppedEmergency {
 		t.Fatalf("expected STOPPED_EMERGENCY, got %+v err=%v", stoppedView, err)
 	}
 }

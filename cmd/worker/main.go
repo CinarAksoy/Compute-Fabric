@@ -363,10 +363,10 @@ func runStatus(dir string, args []string, out io.Writer) error {
 			payload["policy"] = pol
 		}
 		if polErr != nil {
-			payload["policy_error"] = localcontrol.SanitizeText(polErr.Error(), localcontrol.MaxErrorBytes)
+			payload["policy_error"] = localcontrol.SanitizeError(polErr.Error())
 		}
 		if readErr != nil {
-			payload["status_error"] = localcontrol.SanitizeText(readErr.Error(), localcontrol.MaxErrorBytes)
+			payload["status_error"] = localcontrol.SanitizeError(readErr.Error())
 		}
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
@@ -377,6 +377,9 @@ func runStatus(dir string, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "Device: %s (pid=%d)\n", view.DeviceID, view.WorkerPID)
 	}
 	fmt.Fprintf(out, "Paused: %v | Emergency stop marker: %v\n", view.Paused, view.StopMarker)
+	if view.AdmissionState == localcontrol.StateStoppingEmergency {
+		fmt.Fprintln(out, "Emergency stop requested; waiting for worker exit (not yet confirmed)")
+	}
 	if view.ActiveJob != nil {
 		cp := ""
 		if view.ActiveJob.CheckpointProgress != "" {
@@ -398,7 +401,7 @@ func runStatus(dir string, args []string, out io.Writer) error {
 		)
 	}
 	if polErr != nil {
-		fmt.Fprintf(out, "Policy error (fail-closed): %s\n", localcontrol.SanitizeText(polErr.Error(), localcontrol.MaxErrorBytes))
+		fmt.Fprintf(out, "Policy error (fail-closed): %s\n", localcontrol.SanitizeError(polErr.Error()))
 	} else if view.LastError != "" {
 		fmt.Fprintf(out, "Error [%s]: %s\n", view.LastErrorCode, view.LastError)
 	}
@@ -435,6 +438,7 @@ func runPolicy(dir string, args []string, out io.Writer) error {
 			fmt.Fprintln(out, "no local policy.json override (using startup environment policy)")
 			return nil
 		}
+		// Fields absent from the output keep the Worker's startup values.
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(pol)
@@ -467,29 +471,31 @@ func runPolicy(dir string, args []string, out io.Writer) error {
 		if len(seen) == 0 {
 			return errors.New("specify at least one policy flag")
 		}
-		pol, exists, err := localcontrol.ReadPolicy(dir)
+		// A new policy.json holds only the flags given here; idle_only and the
+		// other unset fields keep the Worker's startup values.
+		pol, err := localcontrol.LoadOrSeedPolicy(dir)
 		if err != nil {
 			return fmt.Errorf("existing policy.json is invalid; fix it or run worker policy reset first: %w", err)
 		}
-		if !exists {
-			pol = localcontrol.DefaultLocalPolicy(false, localcontrol.DefaultThresholdSec, localcontrol.DefaultCooldownSec)
-		}
 		if seen["idle-only"] {
+			var on bool
 			switch strings.ToLower(strings.TrimSpace(*idleOnlyStr)) {
 			case "true":
-				pol.IdleOnly = true
+				on = true
 			case "false":
-				pol.IdleOnly = false
+				on = false
 			default:
 				return errors.New("--idle-only must be true or false")
 			}
+			pol.IdleOnly = &on
 		}
 		if seen["idle-threshold"] {
 			d, derr := time.ParseDuration(strings.TrimSpace(*idleThresholdStr))
 			if derr != nil || d < time.Second || d > 24*time.Hour || d%time.Second != 0 {
 				return errors.New("--idle-threshold must be a whole-second duration between 1s and 24h")
 			}
-			pol.IdleThresholdSeconds = int(d / time.Second)
+			th := int(d / time.Second)
+			pol.IdleThresholdSeconds = &th
 		}
 		if seen["cooldown"] {
 			d, derr := time.ParseDuration(strings.TrimSpace(*cooldownStr))
@@ -521,10 +527,10 @@ func runPolicy(dir string, args []string, out io.Writer) error {
 				pol.BlockedExecutables = nil
 			} else {
 				var exes []string
-				for _, part := range strings.Split(raw, ",") {
+				for i, part := range strings.Split(raw, ",") {
 					norm, nerr := localcontrol.NormalizeExecutableName(part)
 					if nerr != nil {
-						return nerr
+						return fmt.Errorf("--block-exe entry %d: %w", i+1, nerr)
 					}
 					exes = append(exes, norm)
 				}

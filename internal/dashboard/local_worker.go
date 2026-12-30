@@ -47,23 +47,20 @@ func (s *Server) buildLocalWorkerPayload(dir string) map[string]any {
 	if paused {
 		payload["pause"] = pauseMarker
 	}
+	// Only a valid policy.json is returned. Fields it omits inherit the
+	// Worker's startup values (shown in status.effective_policy), so the SPA
+	// never saves a fabricated idle_only:false.
 	if hasPol && polErr == nil {
 		payload["policy"] = pol
-	} else if !hasPol {
-		payload["policy"] = localcontrol.DefaultLocalPolicy(
-			view.EffectivePolicy.IdleOnly,
-			view.EffectivePolicy.IdleThresholdSeconds,
-			view.EffectivePolicy.CooldownSeconds,
-		)
 	}
 	if polErr != nil {
-		payload["policy_error"] = localcontrol.SanitizeText(polErr.Error(), localcontrol.MaxErrorBytes)
+		payload["policy_error"] = localcontrol.SanitizeError(polErr.Error())
 	}
 	if pauseErr != nil {
-		payload["pause_error"] = localcontrol.SanitizeText(pauseErr.Error(), localcontrol.MaxErrorBytes)
+		payload["pause_error"] = localcontrol.SanitizeError(pauseErr.Error())
 	}
 	if statusErr != nil {
-		payload["status_error"] = localcontrol.SanitizeText(statusErr.Error(), localcontrol.MaxErrorBytes)
+		payload["status_error"] = localcontrol.SanitizeError(statusErr.Error())
 	}
 	return payload
 }
@@ -81,8 +78,7 @@ func (s *Server) handleLocalWorkerPolicy(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if r.Header.Get("Content-Type") == "" {
-		s.writeError(w, 415, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.", false)
+	if !s.requireJSONContentType(w, r) {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, localcontrol.MaxPolicyBytes+1))
@@ -97,7 +93,7 @@ func (s *Server) handleLocalWorkerPolicy(w http.ResponseWriter, r *http.Request)
 	}
 	pol, perr := localcontrol.ParsePolicy(raw)
 	if perr != nil {
-		s.writeError(w, 400, "VALIDATION_ERROR", localcontrol.SanitizeText(perr.Error(), localcontrol.MaxErrorBytes), false)
+		s.writeError(w, 400, "VALIDATION_ERROR", localcontrol.SanitizeError(perr.Error()), false)
 		return
 	}
 	if err := localcontrol.WritePolicy(dir, pol); err != nil {
@@ -174,10 +170,21 @@ func (s *Server) handleLocalWorkerStop(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	removed, sweepErr := localcontrol.TriggerEmergencyStop(r.Context(), dir, sweep)
+	if sweepErr != nil && !localcontrol.IsStopped(dir) {
+		s.writeError(w, 500, "INTERNAL", "Could not record the emergency stop marker.", false)
+		return
+	}
+	// status.stop_confirmed stays false (STOPPING_EMERGENCY) until the Worker
+	// exits or confirms that its jobs and services halted.
+	wait := s.cfg.LocalStopWait
+	if wait <= 0 {
+		wait = 5 * time.Second
+	}
+	localcontrol.WaitStopConfirmed(r.Context(), dir, wait)
 	payload := s.buildLocalWorkerPayload(dir)
 	payload["removed_service_containers"] = len(removed)
 	if sweepErr != nil {
-		payload["sweep_note"] = localcontrol.SanitizeText(sweepErr.Error(), localcontrol.MaxErrorBytes)
+		payload["sweep_note"] = localcontrol.SanitizeError(sweepErr.Error())
 	}
 	s.writeJSON(w, 200, payload)
 }
