@@ -51,6 +51,8 @@ type Worker struct {
 	DefaultIdleOnly                                 bool
 	DefaultIdleThreshold                            time.Duration
 	DefaultCooldown                                 time.Duration
+	AllocatableCPUCap                               uint32
+	AllocatableMemoryMiBCap                         uint32
 	DisableStatusWriter                             bool
 	GPU                                             *telemetry.GPUInventory
 	GPUExecutable                                   string
@@ -69,6 +71,7 @@ type Worker struct {
 	statusKick                                      chan struct{}
 	containerCaps                                   atomic.Value // *pb.ContainerCapabilities
 	connected, announcedReady, busy, denied, unsafe atomic.Bool
+	activityProbeUnavailable                        atomic.Bool
 	localPaused, localPauseCheckpoint               atomic.Bool
 	quietHoursBlocked, appBlocked                   atomic.Bool
 	localPauseReason                                atomic.Value // string
@@ -83,6 +86,7 @@ type Worker struct {
 	policyDigest                                    [32]byte
 	policyFileSeen                                  bool
 	savedIdle                                       *policy.IdleGate
+	supervisionMode                                 string
 	workerStartedAt                                 time.Time
 	activeJobMu                                     sync.Mutex
 	activeJob                                       *localcontrol.ActiveJobSummary
@@ -129,6 +133,7 @@ func (w *Worker) observeActivity() {
 	if execution.Clock()-start >= policy.ActivityFreshness {
 		sample.Valid = false
 	}
+	w.activityProbeUnavailable.Store(!sample.Valid)
 	g.Observe(start, sample)
 }
 func (w *Worker) monitorActivity(ctx context.Context) {
@@ -186,6 +191,12 @@ func (w *Worker) refreshActivity(ctx context.Context) bool {
 }
 func (w *Worker) capabilities() *pb.Capabilities {
 	c := telemetry.Capabilities(w.Runner.Configured())
+	if w.AllocatableCPUCap > 0 && c.LogicalCpuCores > w.AllocatableCPUCap {
+		c.LogicalCpuCores = w.AllocatableCPUCap
+	}
+	if w.AllocatableMemoryMiBCap > 0 && c.MemoryMib > w.AllocatableMemoryMiBCap {
+		c.MemoryMib = w.AllocatableMemoryMiBCap
+	}
 	idleActive := w.currentIdle() != nil
 	if idleActive {
 		if c.LogicalCpuCores > 1 {
@@ -595,7 +606,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	w.busy.Store(false)
 	w.notify()
-	slog.Info("worker started", "device", w.Device)
+	slog.Info("worker started", "device", w.Device, "supervision_mode", w.supervisionMode)
 	for ctx.Err() == nil && !Stopped(w.Runner.State) {
 		if w.blocked(ctx) || !w.announcedReady.Load() || w.available(ctx, false) != pb.Availability_AVAILABILITY_READY {
 			if !sleep(ctx, 100*time.Millisecond) {

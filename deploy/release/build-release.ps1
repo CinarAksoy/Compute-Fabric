@@ -182,6 +182,9 @@ try {
                 @{ Pkg = "./cmd/fabric-mcp";       Out = "fabric-mcp" },
                 @{ Pkg = "./cmd/fabric-dashboard"; Out = "fabric-dashboard" },
                 @{ Pkg = "./cmd/fabric-bench";     Out = "fabric-bench" },
+                @{ Pkg = "./cmd/sum";              Out = "sum" },
+                @{ Pkg = "./cmd/batch";            Out = "batch" },
+                @{ Pkg = "./cmd/inventory";        Out = "inventory" },
                 @{ Pkg = "./cmd/watchdog";         Out = "watchdog" },
                 @{ Pkg = "./cmd/service_demo";     Out = "service_demo" }
             )
@@ -201,7 +204,7 @@ try {
                 file   = (Split-Path -Leaf $linTar)
                 os     = "linux"
                 arch   = $arch
-                role   = "controller-client-service-worker"
+                role   = "controller-client-full-worker"
                 size   = (Get-Item $linTar).Length
                 sha256 = (Get-LowerSha256 $linTar)
             })

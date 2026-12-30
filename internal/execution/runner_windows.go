@@ -39,6 +39,7 @@ func (r Runner) Ready() bool {
 	defer windows.CloseHandle(job)
 	return configureJob(job) == nil
 }
+func (r Runner) SupervisionMode() string { return "job_object" }
 func configureJob(job windows.Handle) error {
 	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE

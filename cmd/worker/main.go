@@ -122,7 +122,32 @@ func run(args []string) error {
 		if err != nil || host == "" || portErr != nil || portNumber < 1 || portNumber > 65535 {
 			return errors.New("invalid FABRIC_GRPC_ADDRESS")
 		}
-		runner := execution.Runner{State: dir, Executable: os.Getenv("FABRIC_SUM_EXECUTABLE"), Workspace: os.Getenv("FABRIC_DEMO_WORKSPACE")}
+		parseBoundedOptU32 := func(env string, minVal, maxVal uint64) (uint32, error) {
+			raw := strings.TrimSpace(os.Getenv(env))
+			if raw == "" {
+				return 0, nil
+			}
+			v, perr := strconv.ParseUint(raw, 10, 32)
+			if perr != nil || v < minVal || v > maxVal {
+				return 0, fmt.Errorf("%s must be an integer between %d and %d", env, minVal, maxVal)
+			}
+			return uint32(v), nil
+		}
+		allocCPUCap, err := parseBoundedOptU32("FABRIC_ALLOCATABLE_CPU", 1, uint64(telemetry.MaxProtocolCPUCores))
+		if err != nil {
+			return err
+		}
+		allocMemCap, err := parseBoundedOptU32("FABRIC_ALLOCATABLE_MEMORY_MIB", 1, uint64(telemetry.MaxProtocolMemoryMiB))
+		if err != nil {
+			return err
+		}
+		runner := execution.Runner{
+			State:              dir,
+			Executable:         os.Getenv("FABRIC_SUM_EXECUTABLE"),
+			Workspace:          os.Getenv("FABRIC_DEMO_WORKSPACE"),
+			CgroupRoot:         strings.TrimSpace(os.Getenv("FABRIC_CGROUP_ROOT")),
+			CgroupMemoryMaxMiB: allocMemCap,
+		}
 		if !filepath.IsAbs(runner.Executable) || !filepath.IsAbs(runner.Workspace) {
 			return errors.New("absolute executable and workspace paths required")
 		}
@@ -163,9 +188,9 @@ func run(args []string) error {
 			if !filepath.IsAbs(watchdogExe) {
 				return errors.New("FABRIC_WATCHDOG_EXECUTABLE must be an absolute path when FABRIC_GOTEST_IMAGE is set")
 			}
-			prof, perr := execution.DefaultGoTestProfile(goTestImg, "")
+			prof, perr := execution.DefaultGoTestProfileForArch(goTestImg, "", os.Getenv("FABRIC_GOTEST_ARCH"))
 			if perr != nil {
-				return fmt.Errorf("invalid FABRIC_GOTEST_IMAGE: %w", perr)
+				return fmt.Errorf("invalid FABRIC_GOTEST_IMAGE or FABRIC_GOTEST_ARCH: %w", perr)
 			}
 			parseOptUint32 := func(env string, target *uint32) error {
 				raw := strings.TrimSpace(os.Getenv(env))
@@ -327,13 +352,15 @@ func run(args []string) error {
 				}
 				return 5 * time.Minute
 			}(),
-			DefaultCooldown:     policy.ActivityCooldown,
-			GPU:                 gpu,
-			GPUExecutable:       gpuExecutable,
-			BatchExecutable:     batchExecutable,
-			InventoryExecutable: inventoryExecutable,
-			Container:           containerRunner,
-			Services:            serviceSupervisor,
+			DefaultCooldown:         policy.ActivityCooldown,
+			AllocatableCPUCap:       allocCPUCap,
+			AllocatableMemoryMiBCap: allocMemCap,
+			GPU:                     gpu,
+			GPUExecutable:           gpuExecutable,
+			BatchExecutable:         batchExecutable,
+			InventoryExecutable:     inventoryExecutable,
+			Container:               containerRunner,
+			Services:                serviceSupervisor,
 		}
 		return w.Run(ctx)
 	default:

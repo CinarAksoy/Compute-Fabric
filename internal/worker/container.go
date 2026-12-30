@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -61,6 +63,37 @@ func (w *Worker) handleGoTest(
 	}
 	stagingMS := uint64(max((execution.Clock() - stageStart).Milliseconds(), 0))
 	defer staged.Cleanup()
+
+	if runtime.GOOS != "windows" {
+		// On native Linux DOCKER_LINUX, the read-only bind mount is read by
+		// container UID 65532:65532. Host privacy stays protected by the 0700
+		// parent attempt directory.
+		chmodErr := os.Chmod(staged.Root, 0700)
+		if chmodErr == nil {
+			chmodErr = filepath.WalkDir(staged.Input, func(p string, d fs.DirEntry, werr error) error {
+				if werr != nil {
+					return werr
+				}
+				if d.Type()&os.ModeSymlink != 0 {
+					return errors.New("unexpected symlink in staged snapshot")
+				}
+				if d.IsDir() {
+					return os.Chmod(p, 0755)
+				}
+				if d.Type().IsRegular() {
+					return os.Chmod(p, 0644)
+				}
+				return nil
+			})
+		}
+		if chmodErr != nil {
+			slog.Warn("go-test staged input chmod failed", "attempt", ref.AttemptId, "error", chmodErr.Error())
+			cancel()
+			<-renewed
+			w.declineWithDetail(ref, pb.DeclineReason_DECLINE_REASON_STAGING_FAILED, sanitizeDetail(chmodErr))
+			return
+		}
+	}
 
 	cguard := execution.ContainerGuard{
 		Launch: func() bool {

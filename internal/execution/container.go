@@ -505,12 +505,49 @@ func (c *ContainerRunner) jobCreateArgs(req ContainerRunRequest, rev, hash, cnam
 	return createArgs
 }
 
+func writeControlFile(controlDir, name string, data []byte) error {
+	target := filepath.Join(controlDir, name)
+	if runtime.GOOS == "windows" {
+		return localstate.Write(target, data)
+	}
+	// On native Linux (DOCKER_LINUX), the container runs as non-root UID 65532:65532
+	// against a read-only bind mount; publish mode 0644 atomically before rename
+	// (immune to umask 077) so the PID-1 watchdog can read deadline/stop markers.
+	// Host-side privacy is enforced by the 0700 parent attempt directory.
+	f, err := os.CreateTemp(controlDir, ".pending-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Chmod(0644)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(f.Name(), target); err != nil {
+		return err
+	}
+	if parent, err := os.Open(controlDir); err == nil {
+		_ = parent.Sync()
+		_ = parent.Close()
+	}
+	return nil
+}
+
 func writeControlDeadline(controlDir string, unixMs int64) error {
-	return localstate.Write(filepath.Join(controlDir, "deadline"), []byte(strconv.FormatInt(unixMs, 10)))
+	return writeControlFile(controlDir, "deadline", []byte(strconv.FormatInt(unixMs, 10)))
 }
 
 func writeControlStop(controlDir string) {
-	_ = localstate.Write(filepath.Join(controlDir, "stop"), []byte("stop"))
+	_ = writeControlFile(controlDir, "stop", []byte("stop"))
 }
 
 // Run executes an owner-approved container profile with pre-start journaling,
@@ -531,8 +568,13 @@ func (c *ContainerRunner) Run(ctx context.Context, req ContainerRunRequest, guar
 		return nil, ErrNotLaunched
 	}
 
-	if err := os.MkdirAll(req.ControlDir, 0700); err != nil {
+	if err := os.MkdirAll(req.ControlDir, 0755); err != nil {
 		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(req.ControlDir, 0755); err != nil {
+			return nil, err
+		}
 	}
 	initialDeadline := guard.LeaseDeadlineUnixMs()
 	if initialDeadline <= time.Now().UnixMilli() {

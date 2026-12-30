@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -46,9 +47,28 @@ type ContainerProfile struct {
 	EnvAllowlist      []string `json:"env_allowlist"`
 }
 
+func defaultGoTestArch() string {
+	if runtime.GOOS == "linux" && runtime.GOARCH == "arm64" {
+		return "ARM64"
+	}
+	return "AMD64"
+}
+
 // DefaultGoTestProfile returns the owner-approved v1 go-test profile for an
-// offline Linux CPU container running a digest-pinned Go toolchain image.
+// offline Linux CPU container running a digest-pinned Go toolchain image,
+// defaulting TargetArch to ARM64 on linux/arm64 and AMD64 elsewhere.
 func DefaultGoTestProfile(imageRef, imageDigest string) (ContainerProfile, error) {
+	return DefaultGoTestProfileForArch(imageRef, imageDigest, "")
+}
+
+// DefaultGoTestProfileForArch returns the owner-approved v1 go-test profile
+// targeting the given architecture ("AMD64" or "ARM64"). An empty arch selects
+// the host default (ARM64 on linux/arm64, AMD64 otherwise).
+func DefaultGoTestProfileForArch(imageRef, imageDigest, arch string) (ContainerProfile, error) {
+	targetArch := strings.ToUpper(strings.TrimSpace(arch))
+	if targetArch == "" {
+		targetArch = defaultGoTestArch()
+	}
 	if imageDigest == "" {
 		if idx := strings.Index(imageRef, "@sha256:"); idx >= 0 {
 			imageDigest = imageRef[idx+1:]
@@ -61,7 +81,7 @@ func DefaultGoTestProfile(imageRef, imageDigest string) (ContainerProfile, error
 		ID:                ProfileIDGoTest,
 		Version:           ProfileVersionGoTest,
 		TargetOS:          "LINUX",
-		TargetArch:        "AMD64",
+		TargetArch:        targetArch,
 		ImageRef:          imageRef,
 		ImageDigest:       strings.ToLower(strings.TrimSpace(imageDigest)),
 		Command:           []string{"/usr/local/go/bin/go", "test", "-json", "-count=1", "./..."},

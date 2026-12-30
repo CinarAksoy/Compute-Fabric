@@ -360,8 +360,10 @@ func runInitWorker(args []string, in io.Reader, out, errOut io.Writer) error {
 	} else {
 		fmt.Fprintln(out, "User session: standard non-elevated account (recommended).")
 	}
-	if runtime.GOOS != "windows" {
-		fmt.Fprintln(out, "Platform note: native job execution runner is currently implemented for Windows AMD64 only (runner_other.go blocks native jobs on non-Windows hosts). Linux supports private Docker services.")
+	if runtime.GOOS == "linux" {
+		fmt.Fprintln(out, "Platform note: Linux AMD64/ARM64 supports native job execution (sum, batch, inventory), DOCKER_LINUX go-test, and private Docker services. Use FABRIC_IDLE_ONLY=false on headless servers.")
+	} else if runtime.GOOS != "windows" {
+		fmt.Fprintln(out, "Platform note: native job execution runner is currently implemented for Windows AMD64 and Linux AMD64/ARM64 only (runner_other.go blocks native jobs on this platform).")
 	}
 
 	resolvedBin := strings.TrimSpace(*binDir)

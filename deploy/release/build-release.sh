@@ -98,7 +98,7 @@ rm -f "$OUT_DIR/${WIN_BUNDLE}.zip"
 for arch in arm64 amd64; do
   LIN_BUNDLE="compute-fabric-${VERSION}-linux-${arch}"
   LIN_DIR="$STAGE_ROOT/$LIN_BUNDLE"
-  for bin in controller worker fabric fabric-mcp fabric-dashboard fabric-bench watchdog service_demo; do
+  for bin in controller worker fabric fabric-mcp fabric-dashboard fabric-bench sum batch inventory watchdog service_demo; do
     go_build linux "$arch" "./cmd/${bin}" "$LIN_DIR/${bin}"
   done
   cp "$REPO_ROOT/deploy/installer/install-linux.sh" "$LIN_DIR/install-linux.sh"
@@ -146,7 +146,12 @@ archives = []
 for line in (out_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
     digest, fname = line.split("  ", 1)
     p = out_dir / fname
-    archives.append({"file": fname, "size": p.stat().st_size, "sha256": digest})
+    role = "full-client-worker-tray"
+    if "-linux-" in fname:
+        role = "controller-client-full-worker"
+    elif "-darwin-" in fname:
+        role = "client-mcp-dashboard-only"
+    archives.append({"file": fname, "role": role, "size": p.stat().st_size, "sha256": digest})
 manifest = {
     "schema_version": 1,
     "version": version,

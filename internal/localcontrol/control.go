@@ -115,6 +115,7 @@ type StatusSnapshot struct {
 	DeviceID        string            `json:"device_id,omitempty"`
 	Connectivity    string            `json:"connectivity"`
 	AdmissionState  string            `json:"admission_state"`
+	SupervisionMode string            `json:"supervision_mode,omitempty"`
 	EffectivePolicy PolicySummary     `json:"effective_policy"`
 	ActiveJob       *ActiveJobSummary `json:"active_job,omitempty"`
 	ActiveServices  []ServiceSummary  `json:"active_services,omitempty"`

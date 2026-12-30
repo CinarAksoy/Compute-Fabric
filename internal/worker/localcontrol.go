@@ -63,6 +63,7 @@ func (w *Worker) initLocalControl() {
 		w.effectiveIdle.Store(w.Idle)
 	}
 	w.workerStartedAt = w.wallNow().UTC()
+	w.supervisionMode = w.Runner.SupervisionMode()
 	w.statusKick = make(chan struct{}, 1)
 	w.policyError.Store("")
 	w.localPauseReason.Store("")
@@ -367,6 +368,10 @@ func (w *Worker) buildStatusSnapshot(ownerCtx context.Context, exiting bool) loc
 		state = localcontrol.StateBlockedApp
 	case !w.idleAllowed():
 		state = localcontrol.StateBlockedActivity
+		if w.activityProbeUnavailable.Load() {
+			errCode = "ACTIVITY_PROBE_UNAVAILABLE"
+			errText = "owner activity probe unavailable; admission blocked (fail-closed)"
+		}
 	case w.busy.Load():
 		state = localcontrol.StateBusy
 	case !w.Runner.Ready():
@@ -403,6 +408,7 @@ func (w *Worker) buildStatusSnapshot(ownerCtx context.Context, exiting bool) loc
 		DeviceID:        w.Device,
 		Connectivity:    connStr,
 		AdmissionState:  state,
+		SupervisionMode: w.supervisionMode,
 		EffectivePolicy: polSummary,
 		ActiveJob:       activeJob,
 		ActiveServices:  services,

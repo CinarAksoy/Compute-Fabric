@@ -10,7 +10,12 @@ import (
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
 )
 
-type Runner struct{ State, Executable, Workspace string }
+type Runner struct {
+	State, Executable, Workspace string
+	CgroupRoot                   string // Optional Linux delegated cgroup v2 root override.
+	CgroupMemoryMaxMiB           uint32 // Optional Linux per-attempt cgroup v2 memory.max cap.
+	CgroupPIDsMax                uint32 // Optional Linux per-attempt cgroup v2 pids.max cap.
+}
 
 // Guard separates admission checks from the authority needed by running work.
 type Guard struct {

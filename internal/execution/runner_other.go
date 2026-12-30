@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package execution
 
@@ -12,8 +12,9 @@ import (
 
 var origin = time.Now()
 
-func Clock() time.Duration   { return time.Since(origin) }
-func (r Runner) Ready() bool { return false }
+func Clock() time.Duration               { return time.Since(origin) }
+func (r Runner) Ready() bool             { return false }
+func (r Runner) SupervisionMode() string { return "" }
 func (r Runner) Recover() error {
 	return errors.New("process supervision unavailable on this platform")
 }
