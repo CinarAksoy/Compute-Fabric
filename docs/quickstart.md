@@ -111,6 +111,7 @@ The console prints a one-time launch URL (`http://127.0.0.1:18080/#launch=<token
 - **Coding-agent MCP integration:** configure `fabric-mcp` using [agent-client.md](agent-client.md) (12 bounded tools; human approvals stay outside MCP).
 - **Private Docker services (`service-demo`) & `go-test` containers:** follow Sections 7–8 of [worker-local.md](worker-local.md).
 - **External beta testing:** copy [beta-feedback.md](templates/beta-feedback.md) to collect structured setup timing, repeat-usage, and trust feedback.
+- **Measured Phase 5 baseline:** see [phase5-baseline.md](benchmarks/phase5-baseline.md) and [phase5-baseline.json](benchmarks/phase5-baseline.json).
 
 ## 6. Platform compatibility & macOS prototype matrix
 

@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-30T20:32:34Z",
+  "build": {
+    "version": "0.5.0-beta.1",
+    "git_commit": "dc579a8de5b14b4aff89c7aafe26d4f0f61ad295",
+    "build_date": "2026-12-30T20:26:40Z",
+    "go_version": "go1.27.5"
+  },
+  "host": {
+    "os": "windows",
+    "arch": "amd64",
+    "logical_cpus": 16,
+    "total_ram_mib": 15724,
+    "avail_ram_mib": 4350,
+    "gpu_detected": false,
+    "gpu_count": 0,
+    "controller_url": "https://127.0.0.1:19443"
+  },
+  "onboarding": {
+    "mode": "measured_external",
+    "enroll_elapsed_ms": 4912.33,
+    "first_job_elapsed_ms": 6528.32,
+    "meets_enroll_target_5m": true,
+    "meets_first_job_target_10m": true
+  },
+  "activity_admission_block": {
+    "local_pause_reaction_ms": 174.259,
+    "local_pause_mode": "measured_live",
+    "simulated_input_block_ms": 0,
+    "simulated_input_mode": "simulated",
+    "meets_2s_target": true
+  },
+  "cpu_sum_latency": {
+    "mode": "measured_live",
+    "runs": 10,
+    "end_to_end": {
+      "count": 10,
+      "min_ms": 1249.67,
+      "p50_ms": 2072.21,
+      "p95_ms": 2108.9,
+      "max_ms": 2108.9,
+      "avg_ms": 1993.07
+    },
+    "controller_queue_ms": {
+      "count": 10,
+      "min_ms": 1129,
+      "p50_ms": 1979,
+      "p95_ms": 2002,
+      "max_ms": 2002,
+      "avg_ms": 1900.4
+    },
+    "worker_staging_ms": {
+      "count": 10,
+      "min_ms": 0,
+      "p50_ms": 0,
+      "p95_ms": 0,
+      "max_ms": 0,
+      "avg_ms": 0
+    },
+    "worker_runtime_ms": {
+      "count": 10,
+      "min_ms": 46,
+      "p50_ms": 47,
+      "p95_ms": 63,
+      "max_ms": 63,
+      "avg_ms": 51.5
+    },
+    "all_output_verified": true
+  },
+  "batch_checkpoint_resume": {
+    "mode": "measured_live",
+    "job_id": "J12",
+    "total_records": 10000,
+    "mid_run_pause_hit": false,
+    "total_elapsed_ms": 3424.292,
+    "integrity": {
+      "expected_records": 10000,
+      "observed_records": 10000,
+      "missing_records": 0,
+      "duplicate_records": 0,
+      "corrupt_records": 0,
+      "digest_matched": true
+    },
+    "deterministic_barrier_run": {
+      "mode": "measured_deterministic_barrier",
+      "total_records": 10000,
+      "barrier_record": 5000,
+      "checkpoint_ms": 26.359,
+      "resume_ms": 567.875,
+      "processed_at_pause": 5000,
+      "integrity": {
+        "expected_records": 10000,
+        "observed_records": 10000,
+        "missing_records": 0,
+        "duplicate_records": 0,
+        "corrupt_records": 0,
+        "digest_matched": true
+      }
+    }
+  },
+  "idle_overhead": [
+    {
+      "name": "fabric-tray",
+      "pid": 17524,
+      "mode": "measured_live",
+      "window_seconds": 60,
+      "samples": 61,
+      "rss_avg_mib": 56.59,
+      "rss_max_mib": 56.73,
+      "private_max_mib": 47.53,
+      "cpu_time_ms": 15.63,
+      "cpu_percent_single_core": 0.026,
+      "cpu_percent_total_host": 0.002
+    },
+    {
+      "name": "worker",
+      "pid": 13628,
+      "mode": "measured_live",
+      "window_seconds": 60,
+      "samples": 61,
+      "rss_avg_mib": 21.49,
+      "rss_max_mib": 21.63,
+      "private_max_mib": 54.12,
+      "cpu_time_ms": 93.75,
+      "cpu_percent_single_core": 0.156,
+      "cpu_percent_total_host": 0.01
+    }
+  ],
+  "private_service": {
+    "status": "SKIPPED_DOCKER_UNAVAILABLE",
+    "reason": "Docker daemon inactive or service-demo benchmark not enabled for this run"
+  },
+  "gpu_benchmark": {
+    "status": "HARDWARE_UNAVAILABLE",
+    "reason": "HARDWARE_UNAVAILABLE: no NVIDIA NVML device detected on this host"
+  }
+}
