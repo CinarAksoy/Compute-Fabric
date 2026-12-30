@@ -1,4 +1,4 @@
-# Programmatic Agent Client & Local MCP Guide (Steps 7–9)
+# Programmatic Agent Client & Local MCP Guide (Steps 7–13)
 
 The `internal/client.AgentClient` package exposes typed, context-aware operations for discovering container execution profiles, preparing immutable project snapshots, uploading only missing authorized blobs with resumption across restarts, submitting snapshot-backed `inventory` and isolated `go-test` jobs, cancelling jobs, requesting and reviewing human approvals, querying audit logs, and streaming verified output artifacts and structured Go test reports. The local stdio MCP server (`cmd/fabric-mcp` and `integrations/mcp`) wraps these exact operations behind an owner-configured trust boundary (see [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md)).
 
@@ -272,6 +272,7 @@ Every MCP tool maps 1-to-1 onto typed `AgentClient` operations and HTTP v1.5.0 s
 | `fabric_get_approval` | `GetApproval` | `approvals:request` | Caller-scoped lookup returning `PENDING`, `APPROVED`, `DENIED`, `EXPIRED`, `CONSUMED`, or `REVOKED`. |
 | `fabric_session` | `CreateAgentSession`, `GetAgentSession`, `UpdateAgentSession`, `CloseAgentSession`, `RecoverActiveSession`, `RecordSessionUsage` | `sessions:write` / `sessions:read` | Durable Controller-backed sessions (`AS<n>`) with optimistic locking (`409 STATE_CONFLICT`), secret rejection, restart recovery from Controller even when local state is wiped, and caller-reported usage (`caller_reported: true`). |
 | `fabric_submit_job` | `SubmitBatch`, `SubmitGPUDemo` | `jobs:submit` + `profiles:run` (`batch`/`gpu_demo` in `preapproved_profiles`) | Bounded non-`go-test` workloads (`batch` 1..1,000,000 records, `gpu_demo` CUDA capability-matched); prohibited/requestable workloads fail closed (`FORBIDDEN`/`APPROVAL_REQUIRED`); never assigns GPU work to CPU-only Workers. |
+| `fabric_discover_services` | `ListServices` | `services:read` + `delegation.allowed_services` | Strictly read-only allowlisted private service discovery (health state, target Worker availability, reserved CPU/RAM, loopback port hint); never exposes tokens, container IDs, raw diagnostics, or mutation controls. |
 
 ### Step 10 Handoff · Local Launch Configuration and Known Limitations
 

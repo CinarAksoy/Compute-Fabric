@@ -1,22 +1,39 @@
 # Working on Compute Fabric
 
-Compute Fabric schedules work across a user's own machines and cloud servers. The local computer owner always has priority. This repository is at the design stage. Check the current tree before giving setup instructions or reporting implementation progress.
+Compute Fabric is a self-hosted distributed compute platform for scheduling batch jobs, isolated container test runs, coding-agent workloads, and private services across personal computers and self-hosted servers. **The local computer owner always has priority.**
+
+Phases 1–5 software milestones (Steps 1–16) are implemented on PostgreSQL schema `8`, `OpenAPI v1.8.0`, and 15-RPC gRPC `WorkerService`. Always inspect the current tree before changing contracts or reporting platform status.
 
 ## Where to start
 
-- For scope or UX changes, read the [product design](docs/product.md).
-- For worker, controller, storage, or policy changes, read the [system design](docs/architecture.md).
-- For client-facing changes, consult the [proposed interfaces](docs/interfaces.md). Command names, endpoints, and package names are provisional.
-- For implementation order and verification, use the [delivery plan](docs/roadmap.md). Review [ADR-001](docs/adr/0001-controller-and-worker-boundaries.md) for deployment and transport boundaries and [ADR-002](docs/adr/0002-job-attempt-and-lease-protocol.md) for the job protocol. Both are specified for Step 1 and pending maintainer review. Use the [Controller v1 contract](docs/contracts/controller-v1.md) and its versioned schemas when implementing the first CPU workflow.
+- **System & component architecture:** [docs/architecture.md](docs/architecture.md)
+- **Configuration, binaries, env vars & scopes:** [docs/configuration.md](docs/configuration.md)
+- **Security & privacy boundaries:** [docs/security-and-privacy.md](docs/security-and-privacy.md)
+- **Client interfaces (CLI, Dashboard BFF, MCP):** [docs/interfaces.md](docs/interfaces.md) and [docs/agent-client.md](docs/agent-client.md)
+- **Dashboard & native tray controls:** [docs/dashboard-and-tray.md](docs/dashboard-and-tray.md)
+- **Wire contracts:** [docs/contracts/controller-v1.md](docs/contracts/controller-v1.md), [api/v1/openapi.yaml](api/v1/openapi.yaml), and [proto/fabric/worker/v1/worker.proto](proto/fabric/worker/v1/worker.proto)
+- **Architecture decisions:** [ADR-001](docs/adr/0001-controller-and-worker-boundaries.md) through [ADR-012](docs/adr/0012-desktop-tray-and-local-owner-control.md)
+- **Product scope & delivery gates:** [docs/product.md](docs/product.md) and [docs/roadmap.md](docs/roadmap.md)
 
-## Constraints to carry into implementation
+## Non-negotiable engineering constraints
 
-- Enforce owner priority and emergency stop on the worker, including during a controller outage. A disconnected worker must decline new work. Collect activity timing without recording keystrokes or screen contents.
-- Start with trusted owner code on owner-controlled devices. Use scoped identities, an explicit per-job workspace, and least privilege. Agent compute access follows the same policy checks as human clients.
-- Filter workers by capabilities and policy before scoring them. Recheck locally when accepting a lease. An available CPU worker is a fallback only for a compatible job.
-- Persist job transitions transactionally. Fence stale attempts, commit and verify checkpoints before marking a job paused, and resume under a new attempt. Retries must respect side effects and the job's retry policy.
-- Keep classic batch jobs usable without an LLM. Prioritize the laptop-to-home-GPU demo over later service hosting, team features, or marketplace work.
+- **Offline owner priority & privacy:** Enforce owner priority, local pause, `policy.json` hot-reload (fail-closed), and emergency stop on the Worker—including during a Controller outage. A disconnected Worker must decline new work. Collect only elapsed activity timing and optional lowercased foreground `.exe` basenames; never record keystrokes, window titles, clipboard contents, or screenshots, and never exfiltrate local app names or paths.
+- **Defense in depth:** Start with trusted owner code and owner-approved digest-pinned profiles on owner-controlled devices. Enforce scoped identities, owner-only non-delegated scopes (`jobs:admin`, `approvals:decide`, `audit:read`, `sessions:admin`, `monitoring:read`, `services:manage`), human approvals outside MCP, and loopback BFF launch-token + CSRF protections independently at every layer.
+- **Scheduling & capacity isolation:** Filter Workers by capabilities, policy, and remaining capacity (subtracting active private service CPU/RAM reservations) before placement. Recheck locally when accepting a lease. Never fall back to CPU for a GPU job, and never allow `ALWAYS_ON` services on `idle-only` Workers.
+- **Durable fenced state:** Persist job, checkpoint, artifact, approval, session, and service transitions transactionally in PostgreSQL. Fence stale attempts with monotonic tokens, commit and verify checkpoints before marking a job `PAUSED`, and resume under a new attempt.
+- **LLM-independent core:** Keep classic CLI/batch/GPU/service workflows fully usable without an LLM or MCP client.
 
 ## Verification
 
-Run `go build ./...`, `go test ./...`, and `go vet ./...` from the repository root. The executable entry points and their roles are listed in the [README](README.md). For Controller changes, follow the [local Controller guide](docs/controller-local.md) and run the PostgreSQL acceptance suite with a disposable test database. For scheduling and recovery changes, identify the state or policy transition under test. Distinguish simulated failures from measurements on the Oracle controller and home PC. Record the tested OS, architecture, runtime, and hardware when claiming compatibility or resource-release timing.
+Follow [docs/development.md](docs/development.md) for full test tiers:
+
+```sh
+go build ./...
+go test ./...
+go vet ./...
+```
+
+- **PostgreSQL 17 integration & E2E suites:** Set `FABRIC_TEST_DATABASE_URL` to a disposable test database (see [docs/controller-local.md](docs/controller-local.md)) and run `go test ./tests/integration ./internal/store ./cmd/controller ./tests/e2e ./tests/faults -count=1`.
+- **Dashboard SPA changes:** Run `npm run typecheck`, `npm test`, and `npm run build` in `apps/dashboard/`, sync `apps/dashboard/dist/` to `internal/dashboard/dist/`, and run `go test ./internal/dashboard ./cmd/fabric-dashboard -count=1`.
+- **Contract & link validation:** Run `tests/contracts/validate_step1.py` after any OpenAPI, protobuf, contract, or Markdown documentation change.
+- **Truthful reporting:** Distinguish simulated failures from real measurements on the Oracle controller and home PC. Record tested OS, architecture, runtime, and hardware whenever claiming compatibility or timing.

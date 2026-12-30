@@ -19,7 +19,7 @@ $env:FABRIC_TEST_DATABASE_URL = 'postgres://fabric@127.0.0.1:55482/fabric_test?s
 
 Run initialization and database creation once. For later sessions start the existing cluster with `pg_ctl` and set the two URLs. For a shared or remote database use a dedicated database role and secure PostgreSQL connection settings. The test URL must target a disposable database that allows creating and dropping schemas. The tests isolate themselves in unique schemas and clean them up.
 
-The Controller uses pgx v5 with a pool of at most eight connections. At startup it applies the embedded version-1 SQL in a transaction and checks the version. Migrations, reconciliation and all operations share the PostgreSQL transaction advisory lock. Startup verifies connectivity and reconciles expired assignments before binding either listener.
+The Controller uses pgx v5 with a pool of at most eight connections. At startup it applies the embedded SQL migrations (`001.sql`–`008.sql`, currently schema version `8`) in a transaction and checks the version. Migrations, reconciliation and all operations share the PostgreSQL transaction advisory lock. Startup verifies connectivity and reconciles expired assignments before binding either listener.
 
 ## 2. Local certificates and caller credentials
 

@@ -1,104 +1,185 @@
-# System design
+# System Architecture
 
-The v1.0 proposal starts with a Go modular monolith, a worker daemon with platform adapters, and a CLI. The architecture must tolerate a worker going offline or reclaiming its hardware between assignment and completion.
+Compute Fabric is a self-hosted distributed compute platform implemented as a single Go module (`cmd/` + `internal/` + `apps/tray/` + `integrations/mcp/`) paired with an embedded React + TypeScript + Vite Owner Web Dashboard (`apps/dashboard/` -> `internal/dashboard/dist/`). Its architecture is engineered around one non-negotiable invariant: **the local machine owner always retains priority and offline stop authority, even during a Controller outage or network partition.**
 
-The proposed first CPU milestone is detailed in [ADR-001](adr/0001-controller-and-worker-boundaries.md) for deployment and communication, and [ADR-002](adr/0002-job-attempt-and-lease-protocol.md) for job state and recovery.
+All major architectural boundaries are recorded in [ADR-001](adr/0001-controller-and-worker-boundaries.md) through [ADR-012](adr/0012-desktop-tray-and-local-owner-control.md), and the wire contracts live in [OpenAPI v1.8.0](../api/v1/openapi.yaml) and [worker.proto](../proto/fabric/worker/v1/worker.proto).
 
-## Roles and deployment
+---
 
-| Role | Responsibility | Proposed implementation |
+## 1. High-Level Topology
+
+```mermaid
+flowchart TB
+  subgraph Clients["Owner & Coding-Agent Clients"]
+    CLI["fabric CLI\n(cmd/fabric)"]
+    Dash["Owner Web Dashboard\n(cmd/fabric-dashboard + apps/dashboard)\nLoopback BFF + Embedded SPA"]
+    MCP["Local MCP Server (stdio)\n(cmd/fabric-mcp + integrations/mcp)\n12 Bounded Tools"]
+    Agent["Coding Host\n(Claude Code / Codex / Go AgentClient)"]
+    Agent --> MCP
+  end
+
+  subgraph ControlPlane["Controller (cmd/controller · Linux ARM64/AMD64 or Windows)"]
+    HTTP["HTTPS v1.8.0 API\nTLS 1.3 · Hot-Reloaded callers.json"]
+    GRPC["mTLS gRPC WorkerService\n15 Unary RPCs · Ed25519 Client Certs"]
+    Sched["Scheduler, Policy & Reconciler\n(1 s expiry loop + TX advisory lock)"]
+    PG[("PostgreSQL 17\nSchema v8 · 17 Tables")]
+    Vol[("Artifact Volume\nOpaque Content-Addressed Blobs")]
+    HTTP --> Sched
+    GRPC --> Sched
+    Sched --> PG
+    Sched --> Vol
+  end
+
+  subgraph WorkerHost["Worker Node (cmd/worker · Outbound mTLS Only)"]
+    WD["Worker Daemon\nLease Watchdog · IdleGate · Local Control"]
+    HostRun["Host Job Runner\nWindows Job Objects\n(sum, batch, inventory, gpu_demo)"]
+    ContRun["Container Runner (Docker WSL2/Linux)\nHardened go-test + PID-1 Watchdog"]
+    SvcSup["ServiceSupervisor\nIsolated Private Services\n(127.0.0.1 only · ICC-disabled bridge)"]
+    Tray["Native Windows Tray\n(cmd/fabric-tray + apps/tray)\nZero Sockets · Owner-ACL Files"]
+    WD --> HostRun
+    WD --> ContRun
+    WD --> SvcSup
+    Tray <-->|status.json / pause / stop / policy.json| WD
+  end
+
+  CLI -->|HTTPS Bearer| HTTP
+  Dash -->|HTTPS Server-Side Token| HTTP
+  MCP -->|HTTPS Delegated Token| HTTP
+  WD -->|Outbound mTLS gRPC| GRPC
+```
+
+---
+
+## 2. Core Components & Codebase Layout
+
+### Executables (`cmd/`)
+
+| Binary | Responsibility |
+| --- | --- |
+| `cmd/controller` | Single-process Control Plane: TLS 1.3 HTTPS API (`OpenAPI v1.8.0`), mTLS gRPC `WorkerService` (15 unary RPCs), PostgreSQL schema v8 store, scheduler, 1-second lease/service/session reconciler, artifact volume manager, and admin subcommands (`issue-token`, `inspect-token`, `revoke-token`, `revoke-device`, `verify-storage`). |
+| `cmd/worker` | Compute daemon & offline owner-control CLI (`enroll`, `start`, `stop`, `status`, `pause`, `resume`, `policy`, `version`). Enforces local owner priority, monotonic lease deadlines, Job Object supervision, cooperative checkpoints, snapshot staging, container runs, and isolated private services. |
+| `cmd/fabric` | Owner CLI: guided onboarding (`fabric init client|worker`), device discovery, job lifecycle (`run`, `retry`, `jobs`, `job`, `pause`, `resume`, `cancel`), human approvals (`approvals`), agent sessions (`sessions`), private services (`services`), monitoring (`monitor`), and audit queries (`audit`). |
+| `cmd/fabric-dashboard` | Loopback-only Go BFF embedding the compiled React/Vite SPA (`internal/dashboard/dist/`). Holds Controller credentials server-side, authenticates browsers via a one-time `#launch=<token>` exchange into an `HttpOnly; SameSite=Strict` cookie + CSRF token, and exposes optional same-host `--worker-state` controls. |
+| `cmd/fabric-tray` | Pure-Go zero-CGO native Windows system tray (`-H=windowsgui`) built over platform-neutral `apps/tray/` presenter/icons and `internal/localcontrol/` files. Opens zero network ports. |
+| `cmd/fabric-mcp` | Local stdio MCP server exposing 12 strictly bounded tools (`integrations/mcp/`) with out-of-repo owner config, durable operation journal, automatic compute selection, and prompt-injection output tagging. |
+| `cmd/fabric-bench` | Reproducible benchmark harness emitting structured JSON and Markdown baselines (`docs/benchmarks/phase5-baseline.md`). |
+| `cmd/watchdog` | Static Linux ELF PID-1 container lease and runtime watchdog mounted read-only inside `go-test` containers. |
+| `cmd/{sum,gpu_demo,batch,inventory,service_demo}` | Trusted preinstalled workloads: CPU `sum`, opt-in NVIDIA CUDA PTX JIT `gpu_demo`, cooperative checkpoint `batch`, immutable snapshot `inventory`, and hardened HTTP reference private service `service_demo`. |
+
+### Internal Packages (`internal/`)
+
+| Package | Responsibility |
+| --- | --- |
+| `internal/transport` | HTTPS router, strict JSON validation, trace/request ID correlation, structured JSON stderr logs, mTLS gRPC `WorkerAuth` interceptor, and `WorkerService` RPC handlers. |
+| `internal/identity` | Hot-reloading `callers.json` (`ReloadableCallers`), static vs delegated caller policy enforcement, 18 granular scopes, Ed25519 CSR verification, and 30-day `urn:fabric:worker:W<n>` certificate issuance. |
+| `internal/scheduler` | Pure scheduling rules, canonical `JobSpec` normalization & SHA-256 fingerprinting, capability/GPU/checkpoint/workspace/container/service matching, capacity subtraction, retry & fencing semantics. |
+| `internal/store` | PostgreSQL 17 `pgx/v5` pool (max 8 connections), embedded migrations (`001.sql`–`008.sql`, schema version `8`), transaction advisory lock serialization, atomic assignment/checkpoint/artifact/approval/session/service transitions, and storage integrity verification. |
+| `internal/artifact` | Persistent content-addressed blob & staging volume (`FABRIC_ARTIFACT_DIR`) with opaque storage keys, atomic publish, and reader pinning against concurrent cleanup. |
+| `internal/worker` | Worker orchestration loop: heartbeats, claim/accept/renew/report state machine, cooperative checkpoint coordination, workspace staging/artifact upload, `ServiceSupervisor`, and local-control poller (`200 ms`). |
+| `internal/execution` | Host process runner (`Windows Job Objects` with `KILL_ON_JOB_CLOSE`; non-Windows stub blocked), Docker `ContainerRunner` (`go-test` v1), and `ServiceRunner` (dedicated ICC-disabled bridge, `127.0.0.1` loopback bind). |
+| `internal/policy` | Owner-idle gate (`IdleGate`, hysteresis/cooldowns, active console check) and local policy evaluation (quiet hours, foreground executable exclusions). |
+| `internal/telemetry` | Hardware & privacy-preserving activity probes: Windows `GetLastInputInfo` + active console session check, optional foreground `.exe` basename guard, CPU/RAM resources, and NVIDIA NVML GPU inventory. |
+| `internal/localcontrol` | Owner-ACL local control files (`status.json`, `pause`, `stop`, `policy.json`), PID + freshness liveness verification, emergency-stop confirmation, and fail-closed `policy.json` validation. |
+| `internal/localstate` | Cross-platform owner-only state directory resolution (`%LOCALAPPDATA%`, `~/Library/Application Support`, `$XDG_CONFIG_HOME`), directory locking, Windows DACL / Unix `0700` ACLs, and atomic durable file writes. |
+| `internal/checkpoint` | Immutable segment writer, canonical checkpoint manifests, verification, and cooperative child-process signaling (`batch`). |
+| `internal/workspace` | Deterministic local workspace capture, cross-platform safe POSIX path validation, pre-read secret exclusions (`.git`, `.env*`, keys), reparse/symlink rejection, and mid-capture mutation detection (`ErrSourceChanged`). |
+| `internal/gotest` | `go test -json` event stream parser producing structured `test-report.json` classifications, failure summaries, and bounded diagnostics. |
+| `internal/client` | Typed HTTPS `AgentClient`, mTLS enrollment helper, CLI `client.json` profile loader, and private service client helpers. |
+| `internal/dashboard` | Loopback BFF server, embedded SPA asset handler (`//go:embed dist`), launch-token session/CSRF/CSP middleware, bounded verified artifact preview/download, and optional `/api/local-worker/*` handlers. |
+| `internal/demo` | Shared argument validation and deterministic reference algorithms for `sum`, `gpu_demo`, and `batch`. |
+| `internal/buildinfo` | Reproducible release build metadata (`Version`, `Commit`, `Date`) injected via `-ldflags -X`. |
+
+---
+
+## 3. Authoritative Data Model (PostgreSQL Schema v8)
+
+PostgreSQL is the single durable writer for all coordination state. All mutable transitions acquire a PostgreSQL transaction advisory lock and sample `clock_timestamp()` under the lock, while unique constraints independently enforce idempotency and live reservations.
+
+| Migration | Tables & Sequences Added | Capabilities Unlocked |
 | --- | --- | --- |
-| Controller | Enrollment, identity, versioned API, durable queue, scheduler, job state, policies, events | Go and PostgreSQL on a suitable host, initially a Linux VPS |
-| Worker | Report capabilities, heartbeat and activity, enforce local policy, execute attempts, manage checkpoints | Go daemon, optional local SQLite state, systemd on Linux, Windows service with a session helper, macOS daemon/agent later |
-| Client | Discover devices, submit work, observe results and request control operations | CLI, HTTPS API, Python/TypeScript SDKs, MCP, React/TypeScript dashboard, Tauri tray |
+| `001.sql` | `jobs`, `devices`, `enrollment_tokens`, `attempts` (`job_ids`, `worker_ids`, `attempt_ids`) | Enrollment, mTLS devices, idempotent CPU jobs, single-slot leasing & fencing |
+| `002.sql` | Nullable `selected_gpu_id` on `attempts` | Opt-in NVIDIA GPU v1 placement |
+| `003.sql` | `checkpoints`, `job_controls` (`checkpoint_ids`) | Cooperative checkpointing (`CHECKPOINTING`/`PAUSED`), manual pause/resume |
+| `004.sql` | `blobs`, `snapshots`, `snapshot_blobs`, `upload_sessions`, `upload_session_blobs`, `artifacts`, `artifact_uploads`, `audit_events` | Immutable workspace snapshots, resumable chunked transfers, fenced artifacts, audit log |
+| `005.sql` | Nullable `profile_revision`, `image_digest` on `attempts` | Isolated offline `go-test` container execution provenance |
+| `006.sql` | `approvals` (`approval_ids`), cancellation & `project_alias` columns | Delegated MCP identities, explicit job cancellation, single-use human approvals |
+| `007.sql` | `agent_sessions`, `job_telemetry`, `agent_session_usage` (`agent_session_ids`), `session_id`/`trace_id` correlation | Durable agent sessions (`AS<n>`), end-to-end trace correlation, p50/p95 monitoring |
+| `008.sql` | `services`, `service_instances`, `service_health_events`, `service_controls` (`service_ids`, `service_instance_ids`) | Owner-controlled private service registry, health probes, bounded restarts, capacity reservation |
 
-The proposed worker transport is gRPC with mutual TLS (mTLS). Workers initiate secure outbound connections so a home router can keep inbound ports closed. Tailscale or an existing secure network is an option. Payload transfers can bypass the controller. Store artifacts locally or in S3-compatible storage, and use structured logs and OpenTelemetry for observability.
+> [!NOTE]
+> Step 14 (`OpenAPI v1.8.0`: `GET /v1/jobs`, `jobs:admin`, `compute_ms`), Step 15 (Desktop Tray & offline local controls), and Step 16 (installer, `fabric init`, benchmarks) all run cleanly on schema version `8` with zero database migrations.
 
-The first test topology has a laptop client, an Oracle Linux VPS controller with an optional CPU worker, and a home Windows worker with an RTX 4060 Ti (8 GB VRAM) and 32 GB RAM. Verify the VPS architecture, available capacity, and network permissions. Reserve CPU and RAM separately for colocated controller and worker processes. VPS uptime is an assumption to test.
+---
 
-## Implemented v1 Controller
+## 4. Job Lifecycle, Leasing & Fencing
 
-The [Step 2 implementation plan](plans/controller-step-2.md) builds the Controller for the first CPU job. HTTPS receives job submissions, device discovery, job lookups, and enrollment requests. A separate gRPC listener authenticates Workers through mutual TLS. The Controller is a single Go process using an eight-connection PostgreSQL pool.
+```mermaid
+stateDiagram-v2
+  [*] --> QUEUED : POST /v1/jobs (Idempotency-Key)
+  QUEUED --> LEASED : ClaimWork (10 s offer, fencing_token++)
+  LEASED --> QUEUED : Offer expired / RejectAttempt (pre-launch)
+  LEASED --> RUNNING : AcceptAttempt (30 s lease, budget charged)
+  RUNNING --> QUEUED : RejectAttempt (confirmed_never_launched, refund)
+  RUNNING --> RUNNING : RenewLease (sequential, +30 s)
+  RUNNING --> CHECKPOINTING : Owner activity / manual pause (batch)
+  CHECKPOINTING --> PAUSED : CommitCheckpoint (verified + exited, refund)
+  PAUSED --> QUEUED : Owner idle again / POST /v1/jobs/{id}/resume
+  RUNNING --> SUCCEEDED : ReportResult (EXITED code 0)
+  RUNNING --> FAILED : ReportResult (error/timeout/stop, no retry)
+  RUNNING --> QUEUED : ReportResult / Lease expiry (retry budget left)
+  RUNNING --> LOST : Lease expired (no loss retry)
+  QUEUED --> CANCELLED : POST /v1/jobs/{id}/cancel
+  LEASED --> CANCELLED : POST /v1/jobs/{id}/cancel
+  PAUSED --> CANCELLED : POST /v1/jobs/{id}/cancel
+  RUNNING --> CANCELLED : Cancel confirmed / unreachable
+  SUCCEEDED --> [*]
+  FAILED --> [*]
+  LOST --> [*]
+  CANCELLED --> [*]
+```
 
-| Go package | Responsibility |
-| --- | --- |
-| `cmd/controller` | Validate configuration, start listeners, run periodic recovery, drain and shut down |
-| `internal/transport` | Validate and decode HTTP requests, authenticate the gRPC connection, map protocol errors |
-| `internal/identity` | Caller scope checks, certificate signing and Worker identity |
-| `internal/scheduler` | CPU eligibility, retry rules, identifier and lease semantics |
-| `internal/store` | Migrations, durable jobs and registrations, assignment transactions, expiry and result persistence |
+### Fixed v1 Timing & Lease Invariants
 
-The client submits a job with an idempotency key and can disconnect immediately. A fresh, ready Worker polls for work and gets a ten-second offer for the oldest eligible job. Acceptance charges the execution budget and grants a 30-second lease. The Worker renews the lease while running and supplies its result after execution. The Controller stores that result and releases the reservation in the same transaction. A lookup after restart retrieves the durable result.
+| Parameter | Value | Enforcement |
+| --- | --- | --- |
+| Heartbeat / Freshness | `5 s` interval / `< 15 s` fresh | Heartbeat freshness governs admission; active attempts rely on their own lease. |
+| Offer lifetime | `10 s` | Authorizes acceptance only; never consumes execution budget. |
+| Running lease | `30 s` | Renewed every `10 s` with strictly sequential `renewal_sequence`. |
+| Local stop margin | `5 s` | Worker computes `local_deadline = monotonic_request_start + remaining_ms - 5000ms` (no wall-clock dependency). |
+| Fencing tokens | Monotonic `1..999999999999999999` | Every attempt update validates `(worker_id, attempt_id, fencing_token, unexpired)`. Superseded attempts always fail with `FAILED_PRECONDITION`. |
+| Reconciliation | Startup, pre-op, and every `1 s` | Database clock equality (`now >= expires_at`) expires leases before late updates can commit. |
 
-Each assignment has its own attempt ID and a monotonically increasing per-job fencing token. A superseded token cannot update the current job. The Controller reconciles expired attempts at startup, before state operations, and every second. PostgreSQL serializes transactions through one advisory lock, with unique constraints independently enforcing submission identities and live job/device reservations. This simple serialization strategy is appropriate for the initial CPU milestone. A higher-throughput scheduler can later replace it with narrower locks while retaining the invariants.
+---
 
-Follow the [local Controller guide](controller-local.md) to run the service and PostgreSQL acceptance suite. Worker process execution, owner-priority enforcement, and the remote deployment remain subsequent tasks.
+## 5. Scheduling, Owner Priority & Capacity Isolation
 
-## Scheduling and owner priority
+1. **Eligibility filtering:** Active mTLS registration, fresh heartbeat (`< 15 s`), `AVAILABILITY_READY`, matching owner, unreserved job slot, compatible OS/architecture, required command/workspace/capability version (`gpu_version`, `checkpoint_version`, `workspace_version`, `container_version`, `cancel_version`), and sufficient remaining CPU/RAM after subtracting active private service reservations (`reserved_service_cpu_cores`, `reserved_service_memory_mib`).
+2. **Deterministic placement:** Selects the oldest eligible queued job by numeric job ID. GPU jobs deterministically bind one stable NVIDIA UUID (`CUDA_PTX_60`, `>= 256 MiB` allocatable VRAM after reserve) and **never** fall back to CPU.
+3. **Owner-idle admission (`ADR-003`, `ADR-012`):**
+   - `IdleGate` samples Windows `GetLastInputInfo` every `100 ms` independently of heartbeats and RPCs.
+   - Requires the active unlocked console session, default input desktop, continuous idle duration (default `5 m`), and `2 s` recovery cooldown.
+   - Reserves 1 logical CPU (when `> 1` available), `512 MiB` RAM, and `256 MiB` VRAM.
+   - Local `policy.json` hot-reloads every `200 ms` (supporting quiet hours and optional foreground `.exe` basename guards) and fails closed to `POLICY_ERROR` if malformed.
+4. **Cooperative checkpoint & resume (`ADR-004`):**
+   - On owner activity or manual pause (`POST /v1/jobs/{id}/pause`), `batch` writes immutable record segments and an atomic manifest within a bounded save grace period (`4 s` default), exits, and commits `CHECKPOINTED`/`PAUSED` (refunding the execution charge).
+   - Owner-activity pauses automatically requeue when the bound Worker becomes idle again; manual pauses require explicit `POST /v1/jobs/{id}/resume` (and respect owner `jobs:admin` holds).
 
-1. Filter by reachability, OS, architecture, runtime, authorization, local policy, GPU type, and required VRAM.
-2. Rank eligible workers by wait time, available resources, data locality, cost, and interruption risk.
-3. Reserve a worker with a lease. The worker rechecks current local conditions and may reject the assignment, returning the job to the queue.
-4. On local activity, an idle-only worker immediately blocks new work. It gives running work a bounded grace period to stop or checkpoint, then terminates it if necessary.
+---
 
-| Policy | Admission rule |
-| --- | --- |
-| Idle-only | Admit after the configured idle interval and yield when the owner returns |
-| Adaptive | Admit limited work within owner-defined reserves and activity thresholds |
-| Always-on | Continuously accept eligible work while reserving resources for services |
-| Scheduled / on-demand | Admit during configured windows or after a manual trigger |
-| Overflow | Use an alternative worker when primary devices are unavailable |
+## 6. Workspaces, Containers, Agents & Private Services
 
-Signals may include time since input, active application category, CPU/GPU/RAM/VRAM usage, temperature, disk, battery or power, connectivity, and blocked hours. Availability varies by platform. Use hysteresis or cooldowns to avoid rapid switching. Five minutes idle followed by preemption on game launch is an example policy. GPU utilization limits depend on device and runtime support. The proposed hardware adapters include NVIDIA NVML and platform-specific OS/Apple adapters.
+- **Immutable workspace snapshots & artifacts (`ADR-005`):** Clients capture sorted relative POSIX manifests (`S<n>`, SHA-256 `manifest_digest`), excluding `.git`, `.env*`, and keys prior to reading bytes, and stream only missing blobs via resumable HTTP `PATCH`. Workers stage inputs over mTLS gRPC (`32 KiB` chunks) and commit declared output artifacts (`R<n>`) atomically inside `ReportResult`.
+- **Isolated `go-test` containers (`ADR-006`):** Runs `go test -json -count=1 ./...` in a preloaded digest-pinned Linux/AMD64 image with `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, non-root `65532:65532`, cgroup v2 CPU/RAM/PIDs limits, and the static Linux PID-1 `watchdog` enforcing lease expiry autonomously even if the Windows Worker crashes.
+- **Coding-agent MCP & automatic compute selection (`ADR-007`, `ADR-008`, `ADR-009`):** `fabric-mcp` exposes 12 strictly bounded tools over stdio using an out-of-repo owner config and private operation journal. `fabric_discover_profiles` returns deterministic read-only route recommendations (`local`, `fabric`, `wait`, `blocked`, `unsupported`, `no_op`), `fabric_session` manages durable `AS<n>` sessions with optimistic locking and secret rejection, and every tool call propagates a fresh `X-Fabric-Trace-Id`.
+- **Private services (`ADR-010`):** Managed by a dedicated `ServiceSupervisor` (`SyncServices` / `ReportServiceStatus`) completely separate from the single preemptible job slot. Services bind strictly to `127.0.0.1:<port>` on an ICC-disabled Worker bridge, run HTTP health probes with bounded exponential restart backoff (`1 s -> 60 s`) and `CRASH_LOOP_BACKOFF` circuit breaking, and tear down immediately on `worker stop` or device revocation.
 
-## Durable execution
+---
 
-| Mode | What happens on interruption |
-| --- | --- |
-| Restartable | Stop and run from the beginning on the next attempt |
-| Suspendable | Freeze the process temporarily. It may retain RAM and VRAM |
-| Checkpointable | The application saves progress, then exits to release resources |
-| Migratable | Resume on another worker with a compatible runtime and checkpoint format |
+## 7. Further Reading
 
-Normal execution follows `QUEUED → LEASED → RUNNING → SUCCEEDED / FAILED`. Cooperative preemption follows `RUNNING → CHECKPOINTING → PAUSED → QUEUED` in the later GPU milestone. In the first CPU contract, heartbeat loss blocks new assignments, while running lease expiry determines when an accepted attempt becomes `LOST`. Record transitions transactionally, reconcile after scheduler restart, and reject late results from superseded leases using fencing tokens. Retry only when the job policy permits it. External effects require idempotency handling and appropriate approval because an attempt may execute more than once.
-
-### Checkpoint and resume protocol
-
-1. The application receives an SDK checkpoint request. It writes versioned output files and an atomic manifest containing job ID, attempt ID, format version, progress, runtime, and checksum.
-2. The worker transfers the complete checkpoint to durable storage or registers a verified local copy. The controller marks the job paused only after commit.
-3. Resume creates a new attempt with the last verified checkpoint as input. If no compatible worker can access and restore it, wait or restart from the beginning when policy permits.
-4. If the grace period expires, terminate the process to honor owner priority. Recovery can preserve progress through the last durable checkpoint.
-
-Example checkpoint contents include completed record IDs for embeddings, model and optimizer state plus training step for PyTorch, or completed media segments. General process snapshots, CUDA checkpointing, and CRIU are research topics. Cross-platform resume depends on workload compatibility.
-
-## Runtime, workspaces, and services
-
-Start with a controlled process runner for trusted owner code. Later options include Linux containers, WSL2/Docker on Windows, and a platform-specific macOS runtime. Select OCI images by target architecture. A CUDA workload needs an explicitly compatible target to resume.
-
-Each job defines a working directory, input manifest, dependency versions or image digest, resource request, environment references, and output directory. Verify files by content hash. Plan incremental sync, transfer size limits, interrupted upload recovery, and cleanup. Apply access controls and retention to logs, model weights, reports, screenshots produced by jobs, and checkpoints.
-
-Batch work fits idle-only or adaptive policies. Workflows add dependency graphs and retries. Development environments reserve resources, and background agents require persistent state and permissions. Long-running services such as FastAPI, Node.js, or Ollama need a registry, health checks, restart policy, port forwarding, and authenticated private endpoints. Separate always-on services from preemptible jobs. Stateful databases require explicit volume persistence, backup, and consistency design before relocation.
-
-## Identity, privacy, and isolation
-
-- Enroll devices with short-lived, single-use tokens. Authenticate devices with certificates and mTLS, and support credential rotation and revocation.
-- Default file access to denied. Grant only the job workspace and allowlisted files. Run workers under limited accounts with platform-specific privileges.
-- Use short-lived secret access, encryption at rest, redacted logs, and artifacts free of plaintext secrets. Apply egress policy, timeouts, CPU/RAM/disk limits, and supported GPU controls.
-- Use trusted images, signed releases, checksums, dependency scans, security updates, and audit events free of sensitive data.
-- Keep emergency stop and owner-priority enforcement local during disconnection. Collect only necessary activity signals, exclude keystroke contents and personal screenshots, and provide retention and deletion controls.
-- The initial trust boundary covers the owner's devices and trusted code. Third-party code would require stronger isolation such as VMs or microVMs, distinct identities, and stricter network and file boundaries.
-
-## Domain model and proposed repository layout
-
-| Object | Core data or role |
-| --- | --- |
-| Device | Identity, OS/architecture, capabilities, policy, heartbeat |
-| JobSpec | Command, workspace, resources, interruption mode, retry policy, priority |
-| Attempt / Lease | Assigned worker, expiry, fencing token, execution state |
-| Checkpoint | Manifest, artifact reference, compatibility metadata |
-| Artifact | Digest, storage URI, retention |
-| Policy, Agent, Approval, Service, AuditEvent | Owner rules, scoped callers, human decisions, service registration, and accountability |
-
-The proposed monorepo groups binaries in `cmd/{controller,worker,fabric}/`; private packages in `internal/{scheduler,execution,policy,identity,store,transport,artifact,checkpoint,telemetry}/`; and protocol definitions in `proto/` and `api/`. SDKs would live in `sdk/{python,typescript}/`, with `integrations/mcp/`, `apps/{dashboard,tray}/`, `deploy/`, and `tests/{integration,e2e,faults}/` alongside `docs/`.
-
-Source: [Turkish design v1.0](../Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf), pp. 4–9, 12, 16.
+- [Security Architecture, Trust Boundaries & Privacy Model](security-and-privacy.md)
+- [Owner Web Dashboard & Desktop Tray Guide](dashboard-and-tray.md)
+- [Configuration, Binaries & Scopes Reference](configuration.md)
+- [Controller v1 Wire Contract](contracts/controller-v1.md) & [OpenAPI v1.8.0](../api/v1/openapi.yaml)
+- [Development, Testing & Release Guide](development.md)
+- [Original Turkish Product & Technical Design v1.0](../Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf)
