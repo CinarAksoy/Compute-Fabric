@@ -101,6 +101,19 @@
 
 ## Verification record (2026-12-31)
 
+- **Clean release commit:** `c0eb8d97da213a7021a44889538a86e7c6e3de9a` (`c0eb8d9`, `git_dirty: false`, `CGO_ENABLED=0 -trimpath -buildvcs=true`, built `2026-12-30T21:36:43Z`).
+- **Verified release bundles (`SHA256SUMS.txt`, `TestVerifyChecksumFile` with `FABRIC_RELEASE_DIR`):**
+  - `compute-fabric-0.5.0-beta.1-linux-arm64.tar.gz` (`controller-client-full-worker`, `36699994` B): `7209903fcd0cde043d791d0f9cd48ea85b71cccf89c1e31cf5aeaa1155dc096a`
+  - `compute-fabric-0.5.0-beta.1-linux-amd64.tar.gz` (`controller-client-full-worker`, `40720857` B): `a7623208036bb7eee4ccb7a19173c9618c42d574b07575155f3b1710635d7627`
+  - `compute-fabric-0.5.0-beta.1-windows-amd64.zip` (`full-client-worker-tray`, `41328924` B): `88abc8e518a37701dd7497ca45c17847d39b919681b019bf29bd7fe429cdff8a`
+  - `compute-fabric-0.5.0-beta.1-darwin-arm64.tar.gz` (`client-mcp-dashboard-only`, `15388226` B): `dbb24748bb988d4e8156c9b758313644edce62699a87906c8a07db370c01cd94`
+  - `compute-fabric-0.5.0-beta.1-darwin-amd64.tar.gz` (`client-mcp-dashboard-only`, `16686792` B): `816693a36d029b28c934bc1ae01b09ed25de87b6eff595c9acc9905969d60967`
+- **Release binary SHA-256 digests (`release-manifest.json` from `c0eb8d9`):**
+  - `linux-arm64`: `worker` `0f1a609ba829ff2fdd70485fc21031684fcfb62291a5fcc419821c06b7e87540`, `sum` `8225a21caa1acd2802a78ed284abb419daa388e94763bc8b0b3f7cc2c35c99b0`, `batch` `1f3353975e226ccc12bd3a452908236ee3b44174cc8c95120c0765bb29ba3b39`, `inventory` `cd3e0da0255f5e3db8eda4ed7418d08e30854614f63c0825358b640da230c1cf`, `watchdog` `ed7a3b501275cee63c6f4693ec8cb4165e6324db6a43e1b28dd32600977abcdb`, `fabric` `2f10a4da833970eea7636a6932ef3cc6717b41eaa2ed4f3cbd3daeeee97eea2c`, `controller` `78184ba78dc71817a50402e51b6eeba5027c52b7f7820caf895ee9b3223cccd7`.
+  - `linux-amd64`: `worker` `75045e62215b902976673ce5ee281713583793ac58f2080f4baeca8d0ecef21a`, `sum` `be86709f9f8c2cb69a5f5f3a892e5efcac688405e25cbe19410808be2eafed15`, `batch` `cdd143e474bad2e4ebaa5bc7114598e7398c0513aa25751525605028fdbce16b`, `inventory` `52b1b4a7d660b87f52ee2ff5f5190db0a5b2e92973994f326e50e76bf03a2aa8`.
+  - `windows-amd64`: `worker.exe` `e706a3395551ceb30f962b00613703185e5c38f2dd055484212d7ba836a32c5a`.
+- **Live Oracle installer smoke test (`linux-arm64.tar.gz`):** `install-linux.sh` installed all `12` files cleanly into `/tmp/s17-inst-check/bin` (`sum 1 100 -> 5050`, `worker version -> commit=c0eb8d97da213a7021a44889538a86e7c6e3de9a`), and `uninstall-linux.sh --purge-data --force` removed all `12` installed files while preserving `unrelated-file.txt`.
+- **Live Oracle trial binaries (pre-commit working tree identical to `c0eb8d9`):** `linux-arm64/worker` `3b66c3fc68b5b2a7e6cddfe8f000e64ea351eed665c1d0cd7a7c3770e3243ded` (rebuilt after `DOCKER_LINUX` bind-mount fix), `win-amd64/worker.exe` `9545ad1f769f3dd282d301d090d1bc663edeabf9f1cc278cf48e7c4c40ab6e3a`, `sum` `1f51a3cb2ae4137f4f7119e83e57b63dbafa8b7b42ea57db265f6018332cc440`, `batch` `a7e6b406585f4004330789e079ba2d0cb042f8fbfab92de21689f83bacc806a9`, `inventory` `42a7cf812be823ef1807259a5e571d57e42dccde3a56a227e29df09b38216c29`, `watchdog` `3dde37d865c91745178ee0533c27b70241381b0cbbc954ac0f2348c29d6aa0fd`.
 - **Host & runtime:** Oracle ARM64 `instance-20261206-1510` (`Linux 6.8.0-1071-oracle #75~22.04.1-Ubuntu aarch64`, unprivileged `uid=1001(ubuntu)`, `4` vCPUs, `23980 MiB` RAM total / `6466 MiB` available, Docker `OSType=linux Arch=aarch64 CgroupVersion=2 MemLimit=true PidsLimit=true seccomp`).
 - **Controller:** Live `:step14` Oracle ARM64 Controller (`schema 8`, zero migration, zero redeploy, zero `worker.proto`/`OpenAPI v1.8.0` change).
 - **Supervision mode:** `pgid_only` (Oracle session cgroup `/sys/fs/cgroup/user.slice/user-1001.slice/session-*.scope` is owned by `root:root` without user delegation; Worker truthfully reports `supervision_mode: "pgid_only"` in startup logs and `status.json`).
