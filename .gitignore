@@ -37,3 +37,6 @@ go.work.sum
 # (production embedded bundle lives in internal/dashboard/dist/)
 apps/dashboard/node_modules/
 apps/dashboard/dist/
+
+# Reproducible release bundles (built out-of-tree or under dist/release/)
+dist/

@@ -14,8 +14,11 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/buildinfo"
+	"github.com/CinarAksoy/Compute-Fabric/internal/client"
 	"github.com/CinarAksoy/Compute-Fabric/internal/dashboard"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
+	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
 )
 
 const callerTokenEnv = "FABRIC_CALLER_TOKEN"
@@ -42,11 +45,33 @@ func run(args []string) error {
 	devProxy := fs.String("dev-proxy", "", "Development-only loopback Vite dev server URL")
 	workerState := fs.String("worker-state", os.Getenv("FABRIC_WORKER_STATE"), "Optional local Worker state directory for same-host controls")
 	dockerBin := fs.String("docker-bin", strings.TrimSpace(os.Getenv("FABRIC_DOCKER_BIN")), "Optional Docker CLI path for local emergency stop container sweep")
+	showVersion := fs.Bool("version", false, "Print version metadata and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *showVersion {
+		fmt.Println(buildinfo.String("fabric-dashboard"))
+		return nil
+	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
+	}
+	if *controllerURL == "" || *trustedCA == "" || (*tokenFile == "" && os.Getenv(callerTokenEnv) == "") {
+		if cliDir, derr := localstate.Directory("FABRIC_CLI_STATE", "cli"); derr == nil {
+			if prof, ok, perr := client.LoadProfile(cliDir); perr != nil {
+				return perr
+			} else if ok {
+				if *controllerURL == "" {
+					*controllerURL = prof.ControllerURL
+				}
+				if *trustedCA == "" {
+					*trustedCA = prof.TrustedCA
+				}
+				if *tokenFile == "" && os.Getenv(callerTokenEnv) == "" {
+					*tokenFile = prof.TokenFile
+				}
+			}
+		}
 	}
 	var localWorkerDir string
 	if ws := strings.TrimSpace(*workerState); ws != "" {

@@ -272,3 +272,13 @@ Remove-Item Env:CGO_ENABLED
 The tray uses a named mutex in the logon session's `Local\` namespace (`Local\ComputeFabricTray-<state-hash>`) so duplicate launches in the same session exit cleanly with code `0`, renders dynamic Green/Blue/Amber/Red/Gray status icons and tooltips, provides one-click **Pause/Resume Work**, **Emergency Stop Now**, **Owner Policy** presets (idle-only on/off, idle threshold, quiet hours, edit `policy.json`), **Open Owner Dashboard**, and **Quit Tray** (leaving a running Worker active). **Emergency Stop Now** reports "completed" only after the Worker confirms; otherwise it reports "Emergency stop requested; waiting for worker exit".
 
 To expose optional same-host controls inside the Owner Web Dashboard as well, pass `--worker-state` (or set `FABRIC_WORKER_STATE`) to `fabric-dashboard.exe`; all `/api/local-worker/*` routes stay strictly gated behind Step 14's loopback `Host`, launch-token session cookie, `Origin`/`Sec-Fetch-Site`, and `X-Fabric-CSRF` protections.
+
+## 10. Platform compatibility & macOS prototype matrix
+
+See [quickstart.md](quickstart.md) for guided installation (`install-windows.ps1` / `fabric init`) and release checksum verification.
+
+| Target | Client / MCP / Dashboard | Worker runtime | Notes |
+| --- | --- | --- | --- |
+| Windows AMD64 | Supported (verified) | Supported (verified CPU, Job Objects, tray, offline stop) | Physical NVIDIA RTX CUDA/`gpu_demo` ([Step 5](plans/controller-step-5.md)) and Docker WSL2 concurrent `go-test` + service ([Step 13](plans/controller-step-13.md)) remain open hardware trials. |
+| Linux ARM64 & AMD64 | Cross-compiled; Controller verified on ARM64 | Private Docker services verified on ARM64; native job runner **blocked** | `internal/execution/runner_other.go` blocks native host job execution until a cgroup/process-group supervisor is implemented. |
+| macOS ARM64 & AMD64 | Cross-compiled (`CGO_ENABLED=0`); physical Mac smoke test **open** | **Prototype / Blocked** | Uses `~/Library/Application Support/ComputeFabric/` (`os.UserConfigDir()`). Worker requires a `launchd`/process-group supervisor, `IOHIDSystem` `HIDIdleTime` idle probe, and container runtime validation before job execution can be enabled. |

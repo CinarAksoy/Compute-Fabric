@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/buildinfo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/client"
 	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
@@ -41,7 +42,11 @@ func main() {
 }
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("worker enroll [--replace] | start | stop | status [--json] | pause [--no-checkpoint] [--reason <text>] | resume | policy <show|set|reset>")
+		fmt.Println("worker enroll [--replace] | start | stop | status [--json] | pause [--no-checkpoint] [--reason <text>] | resume | policy <show|set|reset> | version")
+		return nil
+	}
+	if args[0] == "version" {
+		fmt.Println(buildinfo.String("worker"))
 		return nil
 	}
 	dir, err := localstate.Directory("FABRIC_WORKER_STATE", "worker")

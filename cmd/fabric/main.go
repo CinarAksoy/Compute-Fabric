@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/buildinfo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/client"
 	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
@@ -127,23 +128,50 @@ func randomKey() (string, error) {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("fabric devices | jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C] | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id> | dashboard")
+		fmt.Println("fabric init <client|worker> | version | devices | jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C] | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id> | dashboard")
 		return nil
+	}
+	if args[0] == "version" {
+		fmt.Println(buildinfo.String("fabric"))
+		return nil
+	}
+	if args[0] == "init" {
+		return runInit(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	}
 	if args[0] == "dashboard" {
 		fmt.Println("Run the loopback-only Owner Web Dashboard with:")
 		fmt.Println("  fabric-dashboard --listen 127.0.0.1:18080 --open")
-		fmt.Println("Uses FABRIC_CONTROLLER_URL, FABRIC_TRUSTED_CA, and FABRIC_CALLER_TOKEN_FILE (or FABRIC_CALLER_TOKEN) strictly server-side.")
+		fmt.Println("Uses FABRIC_CONTROLLER_URL, FABRIC_TRUSTED_CA, and FABRIC_CALLER_TOKEN_FILE (or the saved client.json from `fabric init client`) strictly server-side.")
 		fmt.Println("Open the one-time launch URL it prints (--open does this); the token mints the browser session once.")
 		return nil
 	}
-	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
+	ctrlURL := os.Getenv("FABRIC_CONTROLLER_URL")
+	caPath := os.Getenv("FABRIC_TRUSTED_CA")
+	token := os.Getenv("FABRIC_CALLER_TOKEN")
+	tokenFile := os.Getenv("FABRIC_CALLER_TOKEN_FILE")
+	if ctrlURL == "" || caPath == "" || (token == "" && tokenFile == "") {
+		if cliDir, derr := localstate.Directory("FABRIC_CLI_STATE", "cli"); derr == nil {
+			if prof, ok, perr := client.LoadProfile(cliDir); perr != nil {
+				return perr
+			} else if ok {
+				if ctrlURL == "" {
+					ctrlURL = prof.ControllerURL
+				}
+				if caPath == "" {
+					caPath = prof.TrustedCA
+				}
+				if token == "" && tokenFile == "" {
+					tokenFile = prof.TokenFile
+				}
+			}
+		}
+	}
+	h, err := client.NewHTTP(ctrlURL, caPath)
 	if err != nil {
 		return err
 	}
-	token := os.Getenv("FABRIC_CALLER_TOKEN")
-	if path := os.Getenv("FABRIC_CALLER_TOKEN_FILE"); path != "" {
-		data, err := os.ReadFile(path)
+	if tokenFile != "" {
+		data, err := os.ReadFile(tokenFile)
 		if err != nil {
 			return errors.New("caller token file unavailable")
 		}

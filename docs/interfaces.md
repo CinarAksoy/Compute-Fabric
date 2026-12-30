@@ -5,6 +5,9 @@ The implemented Controller contract lives in the versioned [HTTP API](../api/v1/
 ## CLI (`cmd/fabric`)
 
 ```sh
+fabric init client [--controller-url URL] [--ca PATH] [--token-stdin] [--smoke-test] [--yes]
+fabric init worker [--controller-url URL] [--grpc-address HOST:PORT] [--ca PATH] [--device-name NAME] [--profile personal|server] [--idle-threshold 5m] [--bin-dir DIR] [--token-stdin] [--yes]
+fabric version
 fabric devices
 fabric jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C]
 fabric run sum 1 100
@@ -34,6 +37,8 @@ fabric monitor job J1
 fabric audit [--limit 25] [--action approval.approve] [--subject codex-agent]
 fabric dashboard
 ```
+
+For guided end-to-end onboarding and release checksum verification, see [quickstart.md](quickstart.md). `worker version`, `fabric-dashboard --version`, and `fabric-bench --version` print the same reproducible `buildinfo` version/commit metadata embedded at release build time.
 
 Owner approval review/decision (`fabric approvals ...`), owner-wide job inspection/intervention (`jobs:admin`), session administration (`fabric sessions ...`), private service management (`fabric services deploy|stop|start ...`), operational monitoring (`fabric monitor ...`), and audit inspection (`fabric audit`) run under owner-authenticated human credentials outside the coding agent's MCP toolset.
 
