@@ -441,8 +441,14 @@ func selectServicePlacement(ctx context.Context, tx pgx.Tx, now time.Time, owner
 		if err != nil {
 			return servicePlacement{}, err
 		}
-		maxCPU := min(sc.MaxServiceCpu, caps.LogicalCpuCores)
-		maxMem := min(sc.MaxServiceMemoryMib, caps.MemoryMib)
+		maxCPU := sc.MaxServiceCpu
+		if caps.LogicalCpuCores > 0 {
+			maxCPU = min(maxCPU, caps.LogicalCpuCores)
+		}
+		maxMem := sc.MaxServiceMemoryMib
+		if caps.MemoryMib > 0 {
+			maxMem = min(maxMem, caps.MemoryMib)
+		}
 		if usedCPU+cpu > maxCPU || usedMem+mem > maxMem {
 			if targetDeviceID != nil {
 				return servicePlacement{}, status.Error(codes.FailedPrecondition, "Insufficient service capacity on target Worker")
