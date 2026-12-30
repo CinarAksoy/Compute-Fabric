@@ -219,6 +219,11 @@ func (s *Store) migrate(ctx context.Context) error {
 				return err
 			}
 		}
+		// Databases that applied the first Step 13 draft of 008.sql (the Oracle
+		// trial) lack the dispatch timestamp that 008.sql now creates.
+		if _, err = tx.Exec(ctx, schema8Repair); err != nil {
+			return err
+		}
 	default:
 		return errors.New("unsupported schema version")
 	}
@@ -229,6 +234,8 @@ const schema7Indexes = `
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_active_expiry ON agent_sessions (expires_at) WHERE state IN ('ACTIVE', 'IDLE');
 CREATE INDEX IF NOT EXISTS idx_audit_events_owner_resource ON audit_events(owner, resource_id, occurred_at DESC, id DESC);
 `
+
+const schema8Repair = `ALTER TABLE service_instances ADD COLUMN IF NOT EXISTS dispatched_at timestamptz;`
 
 // Every state operation holds the same transaction-scoped database lock.
 // No state is read or mutated before it is acquired. PostgreSQL supplies time

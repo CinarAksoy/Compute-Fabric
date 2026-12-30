@@ -187,12 +187,20 @@ func (w *Worker) capabilities() *pb.Capabilities {
 			c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: scheduler.ProfileIDGoTest, WorkspaceId: "demo"})
 		}
 	}
-	if w.Services != nil {
+	if w.Services != nil && !w.servicesWithdrawn() {
 		if sc := w.Services.Capabilities(); sc != nil {
 			c.Service = sc
 		}
 	}
 	return c
+}
+
+// servicesWithdrawn reports an owner stop, authority denial, or expired
+// identity, after which the Worker stops advertising capabilities.service so
+// the Controller places no new service on it. It deliberately ignores unsafe
+// and runner readiness: a service-only Linux Worker is always BLOCKED for jobs.
+func (w *Worker) servicesWithdrawn() bool {
+	return Stopped(w.Runner.State) || w.denied.Load() || !time.Now().Before(w.Expires)
 }
 func (w *Worker) refreshContainerCapabilities(ctx context.Context) *pb.ContainerCapabilities {
 	if w.Container == nil || !w.Container.Configured() {
@@ -561,12 +569,14 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	// The owner-stop marker and cancellation also apply during an active run.
 	w.denied.Store(true)
-	if w.Services != nil && (Stopped(w.Runner.State) || w.denied.Load()) && Stopped(w.Runner.State) {
-		_ = w.Services.EmergencyStop(context.Background())
-	}
+	// Cancelling the supervisor tears down every managed service container
+	// before it returns: after an owner stop it confirms them STOPPED, and on
+	// a normal shutdown it keeps desired-RUNNING services journaled for the
+	// next start (see ADR-010).
 	cancel()
 	<-svcDone
 	<-done
+	// denied is set, so this final BLOCKED heartbeat carries no service capability.
 	call, stop := context.WithTimeout(context.Background(), rpcTimeout)
 	_, _ = w.Client.Heartbeat(call, &pb.HeartbeatRequest{Capabilities: w.capabilities(), Availability: pb.Availability_AVAILABILITY_BLOCKED})
 	stop()
@@ -617,7 +627,7 @@ func grantDeadline(start time.Duration, g *pb.LeaseGrant, maximum time.Duration)
 	return start + time.Duration(g.RemainingMs)*time.Millisecond
 }
 func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) bool {
-	if w.available(ctx, false) != pb.Availability_AVAILABILITY_READY || !policy.Matches(j, w.capabilities(), selected) || j.TimeoutSeconds < 1 || j.TimeoutSeconds > 300 {
+	if w.available(ctx, false) != pb.Availability_AVAILABILITY_READY || !policy.Matches(j, w.jobCapabilities(), selected) || j.TimeoutSeconds < 1 || j.TimeoutSeconds > 300 {
 		return false
 	}
 	switch j.CommandId {
@@ -653,6 +663,16 @@ func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) b
 		return err == nil
 	}
 }
+
+// jobCapabilities is the capacity left for a job beside the services this
+// Worker has journaled. The Controller subtracts its own view of the service
+// reservations; this local recheck holds even when that view is stale.
+func (w *Worker) jobCapabilities() *pb.Capabilities {
+	caps := w.capabilities()
+	cpu, mem := w.Services.Reservations()
+	return scheduler.SubtractServiceCapacity(caps, cpu, mem)
+}
+
 func (w *Worker) refreshJob(ctx context.Context, j *pb.JobSpec, selected string) bool {
 	if !w.validJob(ctx, j, selected) {
 		return false

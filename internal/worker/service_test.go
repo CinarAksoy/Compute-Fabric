@@ -31,7 +31,13 @@ type fakeServiceRuntime struct {
 	nextCID     int
 	startErr    error
 	probeErr    error
+	removeErr   error // fails StopAndRemove and ForceRemove, leaving the container
+	listErr     error
 	defaultExit int
+	// inspectGate blocks the first Inspect call (ignoring ctx, outside f.mu)
+	// until closed; inspectEntered is closed when that call arrives.
+	inspectGate    chan struct{}
+	inspectEntered chan struct{}
 }
 
 func newFakeServiceRuntime(p execution.ServiceProfile) *fakeServiceRuntime {
@@ -54,6 +60,9 @@ func (f *fakeServiceRuntime) Probe(context.Context) (string, []execution.Service
 func (f *fakeServiceRuntime) ListOwned(context.Context) ([]execution.OwnedServiceContainer, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	var out []execution.OwnedServiceContainer
 	for _, c := range f.containers {
 		out = append(out, *c)
@@ -62,6 +71,14 @@ func (f *fakeServiceRuntime) ListOwned(context.Context) ([]execution.OwnedServic
 }
 
 func (f *fakeServiceRuntime) Inspect(_ context.Context, cid string) (execution.ServiceContainerState, bool, error) {
+	f.mu.Lock()
+	gate, entered := f.inspectGate, f.inspectEntered
+	f.inspectGate = nil
+	f.mu.Unlock()
+	if gate != nil {
+		close(entered)
+		<-gate
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c, ok := f.containers[cid]
@@ -99,15 +116,28 @@ func (f *fakeServiceRuntime) Start(_ context.Context, spec execution.ServiceLaun
 	return cid, nil
 }
 
-func (f *fakeServiceRuntime) StopAndRemove(_ context.Context, cid string) error {
+func (f *fakeServiceRuntime) remove(cid string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.unrelated[cid] {
 		return fmt.Errorf("BUG: attempted to touch unrelated container %s", cid)
 	}
+	if f.removeErr != nil {
+		return f.removeErr
+	}
 	delete(f.containers, cid)
 	f.removedIDs = append(f.removedIDs, cid)
 	return nil
+}
+
+func (f *fakeServiceRuntime) StopAndRemove(_ context.Context, cid string) error { return f.remove(cid) }
+
+func (f *fakeServiceRuntime) ForceRemove(_ context.Context, cid string) error { return f.remove(cid) }
+
+func (f *fakeServiceRuntime) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.containers)
 }
 
 func (f *fakeServiceRuntime) kill(cid string, code int) {
@@ -121,15 +151,36 @@ func (f *fakeServiceRuntime) kill(cid string, code int) {
 
 type fakeWorkerRPC struct {
 	pb.WorkerServiceClient
-	mu        sync.Mutex
-	desired   []*pb.DesiredServiceAssignment
-	reports   []*pb.ReportServiceStatusRequest
-	offline   bool
-	denyErr   error
-	respState pb.ServiceDesiredState
+	mu            sync.Mutex
+	desired       []*pb.DesiredServiceAssignment
+	reports       []*pb.ReportServiceStatusRequest
+	offline       bool
+	denyErr       error
+	reportDenyErr error // denies ReportServiceStatus only
+	respState     pb.ServiceDesiredState
+	// syncGate makes SyncServices block until the gate closes or the call's
+	// context ends; syncCancelled records a context cancellation.
+	syncGate      chan struct{}
+	syncEntered   chan struct{}
+	syncCancelled bool
 }
 
-func (f *fakeWorkerRPC) SyncServices(context.Context, *pb.SyncServicesRequest, ...grpc.CallOption) (*pb.SyncServicesResponse, error) {
+func (f *fakeWorkerRPC) SyncServices(ctx context.Context, _ *pb.SyncServicesRequest, _ ...grpc.CallOption) (*pb.SyncServicesResponse, error) {
+	f.mu.Lock()
+	gate, entered := f.syncGate, f.syncEntered
+	f.syncGate = nil
+	f.mu.Unlock()
+	if gate != nil {
+		close(entered)
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			f.mu.Lock()
+			f.syncCancelled = true
+			f.mu.Unlock()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.denyErr != nil {
@@ -147,6 +198,9 @@ func (f *fakeWorkerRPC) ReportServiceStatus(_ context.Context, req *pb.ReportSer
 	if f.denyErr != nil {
 		return nil, f.denyErr
 	}
+	if f.reportDenyErr != nil {
+		return nil, f.reportDenyErr
+	}
 	if f.offline {
 		return nil, status.Error(codes.Unavailable, "controller offline")
 	}
@@ -156,6 +210,17 @@ func (f *fakeWorkerRPC) ReportServiceStatus(_ context.Context, req *pb.ReportSer
 		ds = pb.ServiceDesiredState_SERVICE_DESIRED_STATE_RUNNING
 	}
 	return &pb.ReportServiceStatusResponse{Accepted: true, DesiredState: ds}, nil
+}
+
+func (f *fakeWorkerRPC) confirmedStopped(instanceID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.reports {
+		if r.InstanceId == instanceID && r.State == pb.ServiceState_SERVICE_STATE_STOPPED && r.GetConfirmedStopped() {
+			return true
+		}
+	}
+	return false
 }
 
 func loopbackPort(t *testing.T, srv *httptest.Server) uint32 {

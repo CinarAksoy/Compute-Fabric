@@ -6,6 +6,7 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -15,26 +16,58 @@ import (
 	"time"
 )
 
-func main() {
-	bind := strings.TrimSpace(os.Getenv("SERVICE_DEMO_BIND"))
-	if bind == "" {
+type config struct {
+	bind       string
+	failHealth bool
+	token      string
+	crashAfter time.Duration
+}
+
+// loadConfig reads the service environment. When FABRIC_SERVICE_AUTH_REQUIRED
+// is true it refuses an empty token instead of serving every request open.
+func loadConfig(getenv func(string) string) (config, error) {
+	cfg := config{
+		bind:       strings.TrimSpace(getenv("SERVICE_DEMO_BIND")),
+		failHealth: strings.EqualFold(strings.TrimSpace(getenv("SERVICE_DEMO_FAIL_HEALTH")), "true"),
+		token:      strings.TrimSpace(getenv("FABRIC_SERVICE_TOKEN")),
+	}
+	if cfg.bind == "" {
 		// Default to loopback when invoked standalone on a host. Inside a
 		// container, the owner-approved profile sets SERVICE_DEMO_BIND=:8080
 		// while Docker publishes strictly 127.0.0.1:<host_port>:8080.
-		bind = "127.0.0.1:8080"
+		cfg.bind = "127.0.0.1:8080"
 	}
-	failHealth := strings.EqualFold(strings.TrimSpace(os.Getenv("SERVICE_DEMO_FAIL_HEALTH")), "true")
-	token := strings.TrimSpace(os.Getenv("FABRIC_SERVICE_TOKEN"))
-	startedAt := time.Now().UTC()
-
-	if rawCrash := strings.TrimSpace(os.Getenv("SERVICE_DEMO_CRASH_AFTER_MS")); rawCrash != "" {
+	switch strings.ToLower(strings.TrimSpace(getenv("FABRIC_SERVICE_AUTH_REQUIRED"))) {
+	case "", "false":
+	case "true":
+		if cfg.token == "" {
+			return cfg, errors.New("FABRIC_SERVICE_AUTH_REQUIRED=true but FABRIC_SERVICE_TOKEN is empty; refusing to serve without auth")
+		}
+	default:
+		return cfg, errors.New("FABRIC_SERVICE_AUTH_REQUIRED must be true or false")
+	}
+	if rawCrash := strings.TrimSpace(getenv("SERVICE_DEMO_CRASH_AFTER_MS")); rawCrash != "" {
 		ms, err := strconv.Atoi(rawCrash)
 		if err != nil || ms < 50 || ms > 600000 {
-			log.Fatalf("invalid SERVICE_DEMO_CRASH_AFTER_MS")
+			return cfg, errors.New("invalid SERVICE_DEMO_CRASH_AFTER_MS")
 		}
+		cfg.crashAfter = time.Duration(ms) * time.Millisecond
+	}
+	return cfg, nil
+}
+
+func main() {
+	cfg, err := loadConfig(os.Getenv)
+	if err != nil {
+		log.Fatalf("service_demo: %v", err)
+	}
+	bind, failHealth, token := cfg.bind, cfg.failHealth, cfg.token
+	startedAt := time.Now().UTC()
+
+	if cfg.crashAfter > 0 {
 		go func() {
-			time.Sleep(time.Duration(ms) * time.Millisecond)
-			log.Printf("service_demo exiting on configured crash timer (%dms)", ms)
+			time.Sleep(cfg.crashAfter)
+			log.Printf("service_demo exiting on configured crash timer (%dms)", cfg.crashAfter.Milliseconds())
 			os.Exit(1)
 		}()
 	}

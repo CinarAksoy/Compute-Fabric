@@ -60,7 +60,7 @@
   - Device revocation (`UNAUTHENTICATED`/`PERMISSION_DENIED`) or Controller desired state `STOPPED` triggers immediate container teardown and confirmed `STOPPED` reporting.
   - On `CRASH_LOOP_BACKOFF`, halt automatic restarts and surface the failure to the owner rather than looping indefinitely.
 
-**Exit check.** Worker and Docker WSL2 tests verify startup reconciliation, bounded restart backoff after container kill, circuit breaking into `CRASH_LOOP_BACKOFF`, immediate teardown on `worker stop` during Controller outage, and zero collision with concurrent `go-test`/`batch` jobs.
+**Exit check.** Worker unit tests (`internal/worker/service_test.go`, `service_fixes_test.go`, fake runtime) verify startup reconciliation, bounded restart backoff after container exit, circuit breaking into `CRASH_LOOP_BACKOFF`, non-blocking emergency-stop teardown during a hung RPC/probe, revocation teardown, `worker stop` container sweep, and fail-closed auth; live Oracle ARM64 Docker verified hardened launch, forced `docker kill` restart recovery, and connected `worker stop` teardown. Concurrent `go-test` + service container execution on Docker WSL2 remains unverified while Docker Desktop is stopped locally.
 
 ## 13.5 Add CLI controls, private endpoint access, and read-only MCP discovery
 
@@ -70,7 +70,7 @@
   - `fabric services inspect <SVn>`
   - `fabric services stop <SVn> [--key <key>]`
   - `fabric services events <SVn> [--limit 20]`
-- [x] Document authenticated private access patterns in [worker-local.md](../worker-local.md) and [agent-client.md](../agent-client.md) (local loopback binding + SSH port-forwarding or private tailnet access; zero public port exposure; bounded service log retrieval via persisted/redacted diagnostics).
+- [x] Document authenticated private access patterns in [worker-local.md](../worker-local.md) and [agent-client.md](../agent-client.md) (local loopback binding + SSH port-forwarding or local proxy; zero public port exposure; redacted operator diagnostics hidden from delegated callers).
 - [x] Add read-only service discovery to `integrations/mcp/` (`fabric_discover_services`, gated on `services:read` and explicit `allowed_services` in `DelegationPolicy`):
   - Exposes only permitted service aliases, health status (`HEALTHY` / `UNHEALTHY` / `STOPPED`), profile ID, target Worker availability, and safe private access hints (never raw host paths, tokens, or unpermitted services).
   - Agents cannot deploy, modify, or stop services over MCP in v1 (`services:manage` remains owner-only, consistent with [ADR-007](../adr/0007-mcp-server-and-delegated-permissions.md)).
@@ -81,12 +81,12 @@
 
 | Acceptance case | Passing evidence |
 | --- | --- |
-| `ServiceLifecycleAndRestart` | Service deploys on `always-on` Worker, transitions `STARTING` -> `HEALTHY`, survives one forced container kill via bounded restart back to `HEALTHY`, and stops cleanly via `fabric services stop` (`0` residual containers) |
-| `ServiceCapacityIsolation` | Active service reserves CPU/RAM; preemptible `go-test` fitting in remaining headroom runs concurrently without disrupting service health; over-budget job stays `QUEUED` |
-| `ServicePolicyAndEmergencyStop` | `idle-only` Worker refuses always-on service; `worker stop` during Controller network partition terminates local service container immediately and reports `STOPPED` on reconnect |
-| `ServiceCrashLoopAndRecovery` | Failing service hits restart cap -> `CRASH_LOOP_BACKOFF` (stops thrashing); Worker crash + restart reconciles orphaned service container cleanly while leaving unrelated containers untouched |
-| `ServiceMCPDiscoveryBoundary` | Delegated agent discovers allowlisted healthy service via `fabric_discover_services`, cannot see non-allowlisted services, and cannot mutate services (`403 FORBIDDEN`) |
-| `OraclePrivateServiceWorkflow` | Oracle upgraded `:step12` -> `:step13` (schema `7 -> 8`, isolated precheck & `:step12` rollback verified); private service registered and health-checked end-to-end; clean teardown and `verify-storage` pass |
+| `ServiceLifecycleAndRestart` | **Measured on Oracle ARM64 Docker** (`W27`, `SV1`/`SI1`) + **simulated Worker tests:** deploys on `always-on` Worker, transitions `STARTING` -> `HEALTHY`, survives forced `docker kill` via bounded restart back to `HEALTHY` (`restarts=1`), stops cleanly (`0` residual containers) |
+| `ServiceCapacityIsolation` | **Real PostgreSQL 17 integration tests** (`TestStep13ServiceRegistryCapacityPolicyAndMCPBoundary`, `TestStep13ReviewFixesStoreAndHTTPBoundaries`): bidirectional CPU/RAM reservation accounting blocks over-budget jobs (`QUEUED`) and over-budget services (`409`); live concurrent `go-test` + service Docker WSL2 trial remains pending when Docker Desktop is active |
+| `ServicePolicyAndEmergencyStop` | **Real PostgreSQL 17 + simulated Worker tests** (`TestServiceSupervisorEmergencyStopDuringPartitionAndOrphanReconcile`, `service_fixes_test.go`) + **measured Oracle connected `worker stop`:** `idle-only` Worker refuses always-on service; non-blocking stop watcher terminates containers immediately even during blocked RPC/partition and reports confirmed `STOPPED` only after verified removal (real network-partitioned Docker `worker stop` remains simulated locally) |
+| `ServiceCrashLoopAndRecovery` | **Simulated Worker unit tests** (`service_test.go`, `service_fixes_test.go`): failing service hits restart cap -> `CRASH_LOOP_BACKOFF`; Worker shutdown/crash + restart reconciles orphaned service containers under launch gates while leaving unrelated containers untouched |
+| `ServiceMCPDiscoveryBoundary` | **Real PostgreSQL 17 + stdio `fabric-mcp` tests + Oracle ARM64 trial:** delegated agent discovers allowlisted healthy service via `fabric_discover_services` (12 tools), cannot see non-allowlisted services or operator diagnostics (`GET /v1/services*` + `/events` redacted), and cannot mutate services (`403 FORBIDDEN`) |
+| `OraclePrivateServiceWorkflow` | **Measured on Oracle ARM64:** `:step12` -> `:step13` (schema `7 -> 8`, isolated paired-artifact precheck & `:step12` rollback `IDENTICAL`), hardened Docker `service-demo` verified end-to-end with bearer auth, `docker kill` recovery, MCP discovery, clean teardown, and `verify-storage` pass |
 
 - [x] Upgrade Oracle ARM64 Controller (`:step12` -> `:step13`) using the standard backup, isolated `7 -> 8` migration precheck, `:step12` rollback check, live switch, remote acceptance test, and cleanup procedure in [controller-oracle.md](../controller-oracle.md).
 - [x] Run full regression verification: `gofmt`, `go build ./...`, `go vet ./...`, `tests/contracts/validate_step1.py`, unit/MCP/faults tests, disposable local PostgreSQL 17 integration suite (`1..7 -> 8`), and live Oracle ARM64 hardened Docker private-service acceptance.

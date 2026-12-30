@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
@@ -22,7 +24,62 @@ const (
 	MaxServiceEventsLimit     = 100
 	DefaultServiceEventsLimit = 20
 	RetainedEventsPerService  = 100
+	minServiceMemoryMiB       = 32
+	// maxServiceBackoffUnixMS is 9999-12-31T23:59:59.999Z, inside the timestamptz range.
+	maxServiceBackoffUnixMS = 253402300799999
+	lostResolvedDiagnostic  = "owner resolved LOST on revoked/offline device; container stop unconfirmed"
 )
+
+var (
+	windowsPathPattern = regexp.MustCompile(`(?:[A-Za-z]:[\\/]|\\\\)[^\s"'<>|]*`)
+	posixPathPattern   = regexp.MustCompile(`(?:/[A-Za-z0-9._~+-]+){2,}/?`)
+)
+
+// redactHostPaths removes absolute host paths from Worker-reported
+// diagnostics, including those sent by Workers older than the bounded
+// diagnostic codes.
+func redactHostPaths(diag string) string {
+	diag = windowsPathPattern.ReplaceAllString(diag, "<path>")
+	return posixPathPattern.ReplaceAllString(diag, "<path>")
+}
+
+func serviceAccessHint(port uint32) string {
+	return fmt.Sprintf("loopback 127.0.0.1:%d on the Worker host only; remote access requires an owner-authorized SSH port-forward or local proxy", port)
+}
+
+// redactServiceView keeps operator diagnostics with non-delegated owners.
+// Delegated agents see state, counters, and endpoint metadata only.
+func redactServiceView(caller identity.Caller, v *ServiceView) {
+	if caller.IsDelegated() && v.Instance != nil {
+		v.Instance.LastDiagnostic = ""
+	}
+}
+
+// serviceOnlyWorker reports whether a Worker structurally cannot run jobs, so
+// its job availability is always BLOCKED (the Linux service-only Worker). The
+// conditions mirror policy.Availability.
+func serviceOnlyWorker(c *pb.Capabilities) bool {
+	return c.LogicalCpuCores < 1 || c.MemoryMib < 64 || len(c.SupportedCommands) == 0
+}
+
+// activeJobReservation returns the CPU and memory requested by the job holding
+// the Worker's single slot, so service placement cannot overcommit the host.
+func activeJobReservation(ctx context.Context, tx pgx.Tx, deviceID int64) (uint32, uint32, error) {
+	var spec []byte
+	err := tx.QueryRow(ctx, `SELECT j.spec FROM attempts a JOIN jobs j ON j.id = a.job
+		WHERE a.device=$1 AND a.state IN ('OFFERED','RUNNING','CHECKPOINTING') LIMIT 1`, deviceID).Scan(&spec)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	parsed, err := scheduler.ParseSpec(spec)
+	if err != nil {
+		return 0, 0, err
+	}
+	return parsed.Requirements.CPU, parsed.Requirements.Memory, nil
+}
 
 type DeployServiceInput struct {
 	Alias           string `json:"alias"`
@@ -306,7 +363,7 @@ func buildServiceView(ctx context.Context, tx pgx.Tx, now time.Time, s serviceRo
 			Port:         s.EndpointPort,
 			HealthPath:   s.HealthPath,
 			AuthRequired: s.AuthRequired,
-			AccessHint:   fmt.Sprintf("loopback 127.0.0.1:%d via owner-authorized SSH tunnel or private tailnet", s.EndpointPort),
+			AccessHint:   serviceAccessHint(s.EndpointPort),
 		},
 		CreatedAt: s.CreatedAt,
 		UpdatedAt: s.UpdatedAt,
@@ -327,7 +384,7 @@ func buildServiceView(ctx context.Context, tx pgx.Tx, now time.Time, s serviceRo
 		v.State = inst.State
 		v.TargetDeviceID = ID("W", inst.DeviceID)
 		v.Endpoint.Port = inst.HostPort
-		v.Endpoint.AccessHint = fmt.Sprintf("loopback 127.0.0.1:%d via owner-authorized SSH tunnel or private tailnet", inst.HostPort)
+		v.Endpoint.AccessHint = serviceAccessHint(inst.HostPort)
 		if dev, derr := scanDevice(tx.QueryRow(ctx, "SELECT "+deviceFields+" FROM devices WHERE id=$1", inst.DeviceID)); derr == nil {
 			if dev.fresh(now) {
 				v.TargetAvailability = dev.Availability
@@ -391,6 +448,16 @@ func selectServicePlacement(ctx context.Context, tx pgx.Tx, now time.Time, owner
 			}
 			continue
 		}
+		// A job-capable Worker reports BLOCKED for owner activity, owner stop,
+		// denial, or unsafe cleanup. A service-only Worker always reports BLOCKED
+		// for jobs, so it withdraws capabilities.service when stopped instead.
+		if d.Availability == "BLOCKED" && !serviceOnlyWorker(&caps) {
+			if targetDeviceID != nil {
+				return servicePlacement{}, status.Error(codes.FailedPrecondition, "Target Worker is blocked by owner policy or emergency stop")
+			}
+			lastReason = status.Error(codes.FailedPrecondition, "Eligible Workers are blocked by owner policy or emergency stop")
+			continue
+		}
 		var matched *pb.ServiceProfileCapability
 		for _, prof := range sc.Profiles {
 			if prof == nil || prof.ProfileId != profileID {
@@ -431,6 +498,13 @@ func selectServicePlacement(ctx context.Context, tx pgx.Tx, now time.Time, owner
 		if mem == 0 {
 			mem = matched.DefaultMemoryMib
 		}
+		if cpu < 1 || mem < minServiceMemoryMiB {
+			// The Worker advertised defaults outside the reservation bounds.
+			if targetDeviceID != nil {
+				return servicePlacement{}, status.Error(codes.FailedPrecondition, "Target Worker advertises an invalid service profile default")
+			}
+			continue
+		}
 		if cpu > matched.MaxCpuCores || mem > matched.MaxMemoryMib {
 			if targetDeviceID != nil {
 				return servicePlacement{}, status.Error(codes.InvalidArgument, "Requested CPU or memory exceeds service profile maximum")
@@ -441,15 +515,18 @@ func selectServicePlacement(ctx context.Context, tx pgx.Tx, now time.Time, owner
 		if err != nil {
 			return servicePlacement{}, err
 		}
-		maxCPU := sc.MaxServiceCpu
-		if caps.LogicalCpuCores > 0 {
-			maxCPU = min(maxCPU, caps.LogicalCpuCores)
+		jobCPU, jobMem, err := activeJobReservation(ctx, tx, d.ID)
+		if err != nil {
+			return servicePlacement{}, err
 		}
-		maxMem := sc.MaxServiceMemoryMib
-		if caps.MemoryMib > 0 {
-			maxMem = min(maxMem, caps.MemoryMib)
-		}
-		if usedCPU+cpu > maxCPU || usedMem+mem > maxMem {
+		// Services are bounded by the Worker's service reserve, and services
+		// plus the job holding the slot are bounded by the host capacity. A
+		// service-only Worker advertises zero job capacity, so only its
+		// service reserve applies.
+		overService := usedCPU+cpu > sc.MaxServiceCpu || usedMem+mem > sc.MaxServiceMemoryMib
+		overHost := (caps.LogicalCpuCores > 0 && usedCPU+jobCPU+cpu > caps.LogicalCpuCores) ||
+			(caps.MemoryMib > 0 && usedMem+jobMem+mem > caps.MemoryMib)
+		if overService || overHost {
 			if targetDeviceID != nil {
 				return servicePlacement{}, status.Error(codes.FailedPrecondition, "Insufficient service capacity on target Worker")
 			}
@@ -527,7 +604,9 @@ func (s *Store) DeployService(ctx context.Context, caller identity.Caller, key s
 		}
 		targetDevID = &id
 	}
-	if in.CPUCores > 64 || in.MemoryMiB > scheduler.MaxMemoryMiB {
+	// Zero selects the profile default; explicit values must satisfy the
+	// database bounds so a bad request is 400, never a CHECK failure (503).
+	if in.CPUCores > 64 || in.MemoryMiB > scheduler.MaxMemoryMiB || (in.MemoryMiB != 0 && in.MemoryMiB < minServiceMemoryMiB) {
 		return out, scheduler.Invalid()
 	}
 	canonicalReq, err := json.Marshal(struct {
@@ -675,6 +754,7 @@ func (s *Store) ListServices(ctx context.Context, caller identity.Caller, stateF
 			if stateFilter != "" && v.State != stateFilter {
 				continue
 			}
+			redactServiceView(caller, &v)
 			out = append(out, v)
 		}
 		return nil
@@ -695,6 +775,7 @@ func (s *Store) GetService(ctx context.Context, caller identity.Caller, serviceI
 			return missing()
 		}
 		out, err = buildServiceView(ctx, tx, now, svc)
+		redactServiceView(caller, &out)
 		return err
 	})
 	return
@@ -748,7 +829,7 @@ func (s *Store) ListServiceEvents(ctx context.Context, caller identity.Caller, s
 			if prev != nil {
 				ev.PrevState = *prev
 			}
-			if diag != nil {
+			if diag != nil && !caller.IsDelegated() {
 				ev.Diagnostic = *diag
 			}
 			if trace != nil {
@@ -804,14 +885,39 @@ func (s *Store) StopService(ctx context.Context, caller identity.Caller, service
 			case "STOPPED":
 				nextState = "STOPPED"
 			case "LOST":
-				// Never claim confirmed container stop while Worker heartbeat is stale.
-				nextState = "LOST"
-				if err := recordServiceEvent(ctx, tx, now, svc.ID, &inst.ID, &inst.DeviceID, "STOP_REQUESTED", inst.State, "LOST", inst.RestartCount, nil, nil, "stop requested while worker offline; awaiting reconnect confirmation", traceID); err != nil {
+				dev, derr := scanDevice(tx.QueryRow(ctx, "SELECT "+deviceFields+" FROM devices WHERE id=$1", inst.DeviceID))
+				if derr != nil {
+					return derr
+				}
+				if dev.fresh(now) {
+					// The Worker is back but has not reported yet; it receives
+					// desired STOPPED on its next sync and confirms the stop.
+					nextState = "STOPPING"
+					if _, err := tx.Exec(ctx, "UPDATE service_instances SET state='STOPPING', updated_at=$1 WHERE id=$2", now, inst.ID); err != nil {
+						return err
+					}
+					if err := recordServiceEvent(ctx, tx, now, svc.ID, &inst.ID, &inst.DeviceID, "STOP_REQUESTED", inst.State, "STOPPING", inst.RestartCount, nil, nil, "owner requested service stop", traceID); err != nil {
+						return err
+					}
+					break
+				}
+				// The owner resolves LOST on a revoked, expired, or offline Worker.
+				// The stop is not confirmed: a Worker that reconnects removes any
+				// surviving container because the instance is no longer assigned.
+				nextState = "STOPPED"
+				if _, err := tx.Exec(ctx, "UPDATE service_instances SET state='STOPPED', stopped_at=$1, updated_at=$1, last_diagnostic=$2 WHERE id=$3", now, lostResolvedDiagnostic, inst.ID); err != nil {
+					return err
+				}
+				if err := recordServiceEvent(ctx, tx, now, svc.ID, &inst.ID, &inst.DeviceID, "STOPPED", inst.State, "STOPPED", inst.RestartCount, nil, nil, lostResolvedDiagnostic, traceID); err != nil {
 					return err
 				}
 			case "PENDING":
-				if inst.LastReportedAt == nil {
-					// Never dispatched to Worker yet.
+				var dispatchedAt *time.Time
+				if err := tx.QueryRow(ctx, "SELECT dispatched_at FROM service_instances WHERE id=$1", inst.ID).Scan(&dispatchedAt); err != nil {
+					return err
+				}
+				if inst.LastReportedAt == nil && dispatchedAt == nil {
+					// Never handed to the Worker, so no container can exist.
 					nextState = "STOPPED"
 					if _, err := tx.Exec(ctx, "UPDATE service_instances SET state='STOPPED', stopped_at=$1, updated_at=$1, last_diagnostic='stopped before launch' WHERE id=$2", now, inst.ID); err != nil {
 						return err
@@ -985,6 +1091,7 @@ func (s *Store) SyncServices(ctx context.Context, w identity.Worker, r *pb.SyncS
 		}
 		defer rows.Close()
 		var assignments []*pb.DesiredServiceAssignment
+		var dispatched []int64
 		seenSvc := map[int64]bool{}
 		for rows.Next() {
 			var iid, sid, gen int64
@@ -1022,9 +1129,19 @@ func (s *Store) SyncServices(ctx context.Context, w identity.Worker, r *pb.SyncS
 				a.TraceId = trace
 			}
 			assignments = append(assignments, a)
+			dispatched = append(dispatched, iid)
 		}
 		if err := rows.Err(); err != nil {
 			return err
+		}
+		rows.Close()
+		// Once an instance has been handed to the Worker, a container may exist
+		// even before the first status report, so a stop must wait for the
+		// Worker's confirmation.
+		if len(dispatched) > 0 {
+			if _, err := tx.Exec(ctx, "UPDATE service_instances SET dispatched_at=$1 WHERE id = ANY($2) AND dispatched_at IS NULL", now, dispatched); err != nil {
+				return err
+			}
 		}
 		out = &pb.SyncServicesResponse{
 			ServerTime: timestamppb.New(now),
@@ -1060,6 +1177,12 @@ func (s *Store) ReportServiceStatus(ctx context.Context, w identity.Worker, r *p
 			return scheduler.Invalid()
 		}
 		if r.Diagnostic != nil && !scheduler.ValidBoundedASCII(*r.Diagnostic, 256) {
+			return scheduler.Invalid()
+		}
+		// Reject values the integer and timestamp columns cannot hold before
+		// any write, so they surface as INVALID_ARGUMENT rather than 503.
+		if r.GetRestartCount() > math.MaxInt32 || r.GetConsecutiveFailures() > math.MaxInt32 ||
+			(r.LastProbeMs != nil && r.GetLastProbeMs() > math.MaxInt32) || r.GetBackoffUntilUnixMs() > maxServiceBackoffUnixMS {
 			return scheduler.Invalid()
 		}
 		inst, err := scanServiceInstance(tx.QueryRow(ctx,
@@ -1104,7 +1227,7 @@ func (s *Store) ReportServiceStatus(ctx context.Context, w identity.Worker, r *p
 		}
 		var diagPtr *string = inst.LastDiagnostic
 		if r.Diagnostic != nil {
-			dcopy := *r.Diagnostic
+			dcopy := redactHostPaths(*r.Diagnostic)
 			diagPtr = &dcopy
 		}
 		var backoffUntil *time.Time
@@ -1117,6 +1240,12 @@ func (s *Store) ReportServiceStatus(ctx context.Context, w identity.Worker, r *p
 			stoppedAt = &now
 		}
 
+		if svc.DesiredState == "STOPPED" && newState != "STOPPED" {
+			// A report sent before the Worker processed the stop never moves
+			// the instance back to a live state; it stays STOPPING until the
+			// Worker confirms the container is gone.
+			newState = "STOPPING"
+		}
 		prevState := inst.State
 		restarted := r.GetRestartCount() > inst.RestartCount
 		if _, err := tx.Exec(ctx, `UPDATE service_instances SET

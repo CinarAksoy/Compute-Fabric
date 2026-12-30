@@ -457,6 +457,54 @@ func (m *multiCapture) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// jobCreateArgs builds the hardened docker create arguments for a job
+// container. The kind=job label keeps job and service recovery disjoint.
+func (c *ContainerRunner) jobCreateArgs(req ContainerRunRequest, rev, hash, cname string, cpus, memMiB uint32, timeout time.Duration) []string {
+	createArgs := []string{
+		"create",
+		"--pull=never",
+		"--name", cname,
+		"--platform", req.Profile.PlatformString(),
+		"--restart=no",
+		"--network=" + req.Profile.NetworkMode,
+		"--read-only",
+		"--user", req.Profile.User,
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges:true",
+		"--cpus=" + strconv.FormatUint(uint64(cpus), 10),
+		fmt.Sprintf("--memory=%dm", memMiB),
+		fmt.Sprintf("--memory-swap=%dm", memMiB),
+		"--pids-limit=" + strconv.FormatUint(uint64(req.Profile.MaxPIDs), 10),
+		fmt.Sprintf("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=%dm", req.Profile.TmpMiB),
+		fmt.Sprintf("--tmpfs=/cache/go-build:rw,noexec,nosuid,nodev,size=%dm", req.Profile.CacheMiB),
+		"-v", req.InputDir + ":/workspace/src:ro",
+		"-v", req.ControlDir + ":/run/fabric-control:ro",
+		"-v", c.WatchdogBinary + ":/run/fabric-bin/watchdog:ro",
+		"-w", "/workspace/src",
+		"--label", labelManaged + "=true",
+		"--label", labelKind + "=job",
+		"--label", labelStateHash + "=" + hash,
+		"--label", labelDeviceID + "=" + c.DeviceID,
+		"--label", labelJobID + "=" + req.JobID,
+		"--label", labelAttemptID + "=" + req.AttemptID,
+		"--label", labelProfileID + "=" + req.Profile.ID,
+		"--label", labelProfileRv + "=" + rev,
+		"--entrypoint", "/run/fabric-bin/watchdog",
+	}
+	for _, envKV := range req.Profile.EnvAllowlist {
+		createArgs = append(createArgs, "-e", envKV)
+	}
+	createArgs = append(createArgs, "-e", "GOMAXPROCS="+strconv.FormatUint(uint64(cpus), 10))
+	createArgs = append(createArgs,
+		req.Profile.ImageRef,
+		"--control-dir", "/run/fabric-control",
+		"--max-runtime-ms", strconv.FormatInt(timeout.Milliseconds(), 10),
+		"--",
+	)
+	createArgs = append(createArgs, req.Profile.Command...)
+	return createArgs
+}
+
 func writeControlDeadline(controlDir string, unixMs int64) error {
 	return localstate.Write(filepath.Join(controlDir, "deadline"), []byte(strconv.FormatInt(unixMs, 10)))
 }
@@ -501,46 +549,7 @@ func (c *ContainerRunner) Run(ctx context.Context, req ContainerRunRequest, guar
 	hash := c.stateHash()
 	cname := fmt.Sprintf("fabric-%s-%s", hash[:12], req.AttemptID)
 
-	createArgs := []string{
-		"create",
-		"--name", cname,
-		"--platform", req.Profile.PlatformString(),
-		"--restart=no",
-		"--network=" + req.Profile.NetworkMode,
-		"--read-only",
-		"--user", req.Profile.User,
-		"--cap-drop=ALL",
-		"--security-opt=no-new-privileges:true",
-		"--cpus=" + strconv.FormatUint(uint64(cpus), 10),
-		fmt.Sprintf("--memory=%dm", memMiB),
-		fmt.Sprintf("--memory-swap=%dm", memMiB),
-		"--pids-limit=" + strconv.FormatUint(uint64(req.Profile.MaxPIDs), 10),
-		fmt.Sprintf("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=%dm", req.Profile.TmpMiB),
-		fmt.Sprintf("--tmpfs=/cache/go-build:rw,noexec,nosuid,nodev,size=%dm", req.Profile.CacheMiB),
-		"-v", req.InputDir + ":/workspace/src:ro",
-		"-v", req.ControlDir + ":/run/fabric-control:ro",
-		"-v", c.WatchdogBinary + ":/run/fabric-bin/watchdog:ro",
-		"-w", "/workspace/src",
-		"--label", labelManaged + "=true",
-		"--label", labelStateHash + "=" + hash,
-		"--label", labelDeviceID + "=" + c.DeviceID,
-		"--label", labelJobID + "=" + req.JobID,
-		"--label", labelAttemptID + "=" + req.AttemptID,
-		"--label", labelProfileID + "=" + req.Profile.ID,
-		"--label", labelProfileRv + "=" + rev,
-		"--entrypoint", "/run/fabric-bin/watchdog",
-	}
-	for _, envKV := range req.Profile.EnvAllowlist {
-		createArgs = append(createArgs, "-e", envKV)
-	}
-	createArgs = append(createArgs, "-e", "GOMAXPROCS="+strconv.FormatUint(uint64(cpus), 10))
-	createArgs = append(createArgs,
-		req.Profile.ImageRef,
-		"--control-dir", "/run/fabric-control",
-		"--max-runtime-ms", strconv.FormatInt(timeout.Milliseconds(), 10),
-		"--",
-	)
-	createArgs = append(createArgs, req.Profile.Command...)
+	createArgs := c.jobCreateArgs(req, rev, hash, cname, cpus, memMiB, timeout)
 
 	rawID, cerr := c.dockerOutput(ctx, 10*time.Second, createArgs...)
 	if cerr != nil {

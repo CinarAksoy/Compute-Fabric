@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -110,7 +111,7 @@ func (p ContainerProfile) Validate() error {
 	if p.NetworkMode != "none" || !p.ReadOnlyRoot || !p.DropAllCaps || !p.NoNewPrivileges {
 		return errors.New("profile must enforce network=none, read-only root, drop-all caps, and no-new-privileges")
 	}
-	if p.User == "" || p.User == "0" || strings.HasPrefix(p.User, "0:") || strings.HasPrefix(p.User, "root") {
+	if !validNonRootUser(p.User) {
 		return errors.New("profile must run as a non-root user")
 	}
 	if p.MaxCPUCores < 1 || p.MaxCPUCores > 64 {
@@ -158,4 +159,25 @@ func (p ContainerProfile) Revision() (string, error) {
 // PlatformString returns the Docker --platform string (e.g. "linux/amd64").
 func (p ContainerProfile) PlatformString() string {
 	return fmt.Sprintf("%s/%s", strings.ToLower(p.TargetOS), strings.ToLower(p.TargetArch))
+}
+
+// validNonRootUser accepts only a numeric "uid" or "uid:gid" whose IDs are
+// non-zero, so "0", "00", "0:0", "1000:0", and user names that an image could
+// map to UID 0 are refused.
+func validNonRootUser(user string) bool {
+	uid, gid, hasGID := strings.Cut(user, ":")
+	return validNonZeroID(uid) && (!hasGID || validNonZeroID(gid))
+}
+
+func validNonZeroID(id string) bool {
+	if id == "" || len(id) > 10 {
+		return false
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	n, err := strconv.ParseUint(id, 10, 32)
+	return err == nil && n > 0
 }

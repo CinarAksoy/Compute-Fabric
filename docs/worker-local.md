@@ -233,6 +233,6 @@ Every managed service container enforces `--read-only`, `--cap-drop=ALL`, `--sec
 ssh -i $key -o ExitOnForwardFailure=yes -N -L 127.0.0.1:19100:127.0.0.1:19100 ubuntu@<worker-host>
 ```
 
-- **Private overlay (Tailscale / WireGuard):** Bind access strictly to private owner-controlled tunnel links; never publish `0.0.0.0:<port>` or expose services to the public internet.
+- **Remote private access (SSH port-forward or local proxy):** Because services bind strictly to `127.0.0.1:<port>` on the Worker host (and run inside a dedicated ICC-disabled Docker bridge network), remote clients on a private network or tailnet must reach them through an owner-authorized SSH port-forward or local reverse proxy—never publish `0.0.0.0:<port>` or expose services to the public internet.
 - **Bounded redacted diagnostics:** Retrieve lifecycle transitions, restart counts, HTTP probe status, and bounded redacted diagnostics (`<= 256` ASCII chars) with `fabric services inspect <SVn>` and `fabric services events <SVn> [--limit 20]`.
 - **Emergency stop:** `worker stop` immediately terminates and removes all local managed service containers (`label=com.computefabric.kind=service`) even while disconnected from the Controller, without touching unrelated host containers, and reports `STOPPED` on reconnect.

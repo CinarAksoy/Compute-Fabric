@@ -27,6 +27,10 @@ const (
 
 	ServiceBackoffBase = 1 * time.Second
 	ServiceBackoffMax  = 60 * time.Second
+
+	// ServiceAuthRequiredEnv tells the service to refuse to serve when its
+	// bearer token is missing instead of falling back to open access.
+	ServiceAuthRequiredEnv = "FABRIC_SERVICE_AUTH_REQUIRED"
 )
 
 var (
@@ -155,7 +159,7 @@ func (p ServiceProfile) Validate() error {
 	if p.RestartFlag != "no" {
 		return errors.New("service profile restart_flag must be 'no' so the Worker owns restart backoff")
 	}
-	if p.User == "" || p.User == "0" || strings.HasPrefix(p.User, "0:") || strings.HasPrefix(p.User, "root") {
+	if !validNonRootUser(p.User) {
 		return errors.New("service profile must run as a non-root user")
 	}
 	if p.MaxCPUCores < 1 || p.MaxCPUCores > 64 || p.DefaultCPUCores < 1 || p.DefaultCPUCores > p.MaxCPUCores {
@@ -192,8 +196,8 @@ func (p ServiceProfile) Validate() error {
 		if !ok || !serviceEnvKeyRegex.MatchString(k) {
 			return fmt.Errorf("invalid env_allowlist entry key %q", k)
 		}
-		if k == "FABRIC_SERVICE_TOKEN" {
-			return errors.New("service secrets must be supplied via Worker-local token file, never env_allowlist")
+		if k == "FABRIC_SERVICE_TOKEN" || k == ServiceAuthRequiredEnv {
+			return errors.New("service secrets and auth mode come from the Worker-local token file, never env_allowlist")
 		}
 	}
 	return nil

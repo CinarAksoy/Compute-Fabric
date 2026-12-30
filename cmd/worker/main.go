@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/client"
@@ -45,7 +46,7 @@ func run(args []string) error {
 		return err
 	}
 	if args[0] == "stop" && len(args) == 1 {
-		return localstate.Write(filepath.Join(dir, "stop"), []byte("owner stop"))
+		return ownerStop(context.Background(), dir, serviceSweepRuntime(dir), os.Stdout)
 	}
 	unlock, err := localstate.Lock(dir)
 	if err != nil {
@@ -56,7 +57,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	switch args[0] {
 	case "enroll":
@@ -225,6 +226,10 @@ func run(args []string) error {
 				if !filepath.IsAbs(tokFile) {
 					return errors.New("FABRIC_SERVICE_TOKEN_FILE must be an absolute path")
 				}
+				// Fail closed: an empty token would otherwise start the service open.
+				if err := execution.ValidateServiceTokenFile(tokFile); err != nil {
+					return fmt.Errorf("invalid FABRIC_SERVICE_TOKEN_FILE: %w", err)
+				}
 				sprof.AuthRequired = true
 			}
 			if err := sprof.Validate(); err != nil {
@@ -264,6 +269,10 @@ func run(args []string) error {
 			return errors.New("cannot configure Worker connection")
 		}
 		defer conn.Close()
+		serviceSupervisor, err = prepareServices(ctx, dir, identity.Device, serviceSweepRuntime(dir), serviceSupervisor)
+		if err != nil {
+			return err
+		}
 		if err = os.Remove(filepath.Join(dir, "stop")); err != nil && !os.IsNotExist(err) {
 			return errors.New("cannot clear owner stop")
 		}
@@ -281,4 +290,81 @@ func run(args []string) error {
 	default:
 		return errors.New("unknown Worker command")
 	}
+}
+
+func serviceSweepRuntime(dir string) *execution.DockerServiceRuntime {
+	return &execution.DockerServiceRuntime{State: dir, DockerBinary: strings.TrimSpace(os.Getenv("FABRIC_DOCKER_BIN"))}
+}
+
+// ownerStop records the stop marker first, so a running Worker stops even if
+// the sweep fails, then force-removes this Worker's labeled service containers
+// whether or not the Worker or its service supervisor is running. It runs
+// without the state lock and never writes the service journal.
+func ownerStop(ctx context.Context, dir string, rt execution.ServiceRuntime, out io.Writer) error {
+	if err := localstate.Write(filepath.Join(dir, "stop"), []byte("owner stop")); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	removed, err := execution.SweepOwnedServices(ctx, rt)
+	switch {
+	case err == nil:
+		fmt.Fprintf(out, "owner stop recorded; removed %d managed service containers\n", len(removed))
+		return nil
+	case errors.Is(err, execution.ErrUncertain):
+		return fmt.Errorf("owner stop recorded, but managed service container removal is unverified: %w", err)
+	default:
+		// Without a reachable Docker daemon nothing can be listed. The marker
+		// stays, and the next Worker start sweeps again before clearing it.
+		fmt.Fprintln(out, "owner stop recorded; Docker unreachable, service container sweep deferred to the next Worker start")
+		return nil
+	}
+}
+
+// prepareServices runs under the Worker state lock before the stop marker is
+// cleared. After an owner stop, or whenever services are disabled, it sweeps
+// every labeled service container so none survives into this run. After an
+// owner stop it also turns journaled instances into STOPPED tombstones. When
+// services are disabled but service state remains, it returns a drain-only
+// supervisor that confirms the leftovers STOPPED to the Controller and exits.
+func prepareServices(ctx context.Context, dir, device string, rt *execution.DockerServiceRuntime, configured *runtimeworker.ServiceSupervisor) (*runtimeworker.ServiceSupervisor, error) {
+	ownerStopped := runtimeworker.Stopped(dir)
+	if !ownerStopped && configured != nil {
+		// The supervisor reconciles running containers against the Controller.
+		return configured, nil
+	}
+	sweepCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	removed, err := execution.SweepOwnedServices(sweepCtx, rt)
+	cancel()
+	if err != nil {
+		if ownerStopped && errors.Is(err, execution.ErrUncertain) {
+			return nil, fmt.Errorf("owner stop is in effect and managed service containers could not be removed; remove them, then start again: %w", err)
+		}
+		slog.Warn("managed service container sweep unavailable at startup", "error", err.Error())
+	} else if len(removed) > 0 {
+		slog.Warn("removed managed service containers at startup", "count", len(removed), "owner_stop", ownerStopped)
+	}
+	if ownerStopped {
+		if _, terr := runtimeworker.TombstoneServiceJournal(dir, device, "emergency stop terminated local service"); terr != nil {
+			return nil, fmt.Errorf("cannot record owner stop in service journal: %w", terr)
+		}
+	}
+	if configured != nil {
+		return configured, nil
+	}
+	leftover, serr := runtimeworker.HasServiceState(dir, device)
+	if serr != nil {
+		return nil, serr
+	}
+	if !leftover && len(removed) == 0 {
+		return nil, nil
+	}
+	rt.DeviceID = device
+	return &runtimeworker.ServiceSupervisor{
+		Runtime:  rt,
+		StateDir: dir,
+		Device:   device,
+		Policy:   execution.ServicePolicyDisabled,
+		Drain:    true,
+	}, nil
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,8 +61,28 @@ type ServiceRuntime interface {
 	ListOwned(ctx context.Context) ([]OwnedServiceContainer, error)
 	Inspect(ctx context.Context, containerID string) (ServiceContainerState, bool, error)
 	Start(ctx context.Context, spec ServiceLaunchSpec) (containerID string, err error)
+	// StopAndRemove stops gracefully, then removes, and returns nil only after
+	// the container is verified gone.
 	StopAndRemove(ctx context.Context, containerID string) error
+	// ForceRemove kills and removes at once (emergency stop) and returns nil
+	// only after the container is verified gone.
+	ForceRemove(ctx context.Context, containerID string) error
 }
+
+var (
+	// ErrServiceTokenUnavailable reports a required service token that is not
+	// configured, unreadable, empty, or malformed. Messages never include its path.
+	ErrServiceTokenUnavailable = errors.New("service token unavailable")
+	// ErrServiceNetworkUnavailable reports that the dedicated service network
+	// could not be created or lacks the expected isolation and ownership.
+	ErrServiceNetworkUnavailable = errors.New("service network unavailable")
+)
+
+const (
+	serviceNetworkKind = "service-network"
+	serviceNetworkICC  = "com.docker.network.bridge.enable_icc"
+	maxServiceTokenLen = 4096
+)
 
 // DockerServiceRuntime manages hardened, loopback-only, digest-pinned private service
 // containers strictly isolated from job containers and unrelated host containers.
@@ -70,6 +91,8 @@ type DockerServiceRuntime struct {
 	DeviceID     string
 	DockerBinary string
 	Profiles     []ServiceProfile
+	// docker replaces the Docker CLI in tests.
+	docker func(ctx context.Context, args ...string) ([]byte, error)
 }
 
 func (d *DockerServiceRuntime) dockerBin() string {
@@ -87,8 +110,15 @@ func (d *DockerServiceRuntime) stateHash() string {
 func (d *DockerServiceRuntime) dockerOutput(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if d.docker != nil {
+		return d.docker(callCtx, args...)
+	}
 	cmd := exec.CommandContext(callCtx, d.dockerBin(), args...)
 	return cmd.CombinedOutput()
+}
+
+func (d *DockerServiceRuntime) owns(labels map[string]string) bool {
+	return labels[labelManaged] == "true" && labels[labelKind] == "service" && labels[labelStateHash] == d.stateHash()
 }
 
 // Probe verifies Docker Engine controls and returns configured service profiles
@@ -166,7 +196,7 @@ func (d *DockerServiceRuntime) ListOwned(ctx context.Context) ([]OwnedServiceCon
 		"--filter", "label="+labelStateHash+"="+hash,
 	)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: docker ps failed: %w", ErrRuntimeUnavailable, err)
 	}
 	var list []OwnedServiceContainer
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -181,7 +211,7 @@ func (d *DockerServiceRuntime) ListOwned(ctx context.Context) ([]OwnedServiceCon
 		if !exists {
 			continue
 		}
-		if st.Labels[labelManaged] != "true" || st.Labels[labelKind] != "service" || st.Labels[labelStateHash] != hash {
+		if !d.owns(st.Labels) {
 			continue
 		}
 		gen, _ := strconv.ParseUint(st.Labels[labelServiceGeneration], 10, 64)
@@ -246,44 +276,106 @@ func (d *DockerServiceRuntime) Inspect(ctx context.Context, cid string) (Service
 	return st, true, nil
 }
 
-// Start creates and starts a hardened, loopback-only managed service container.
-func (d *DockerServiceRuntime) Start(ctx context.Context, spec ServiceLaunchSpec) (string, error) {
-	p := spec.Profile
-	if err := p.Validate(); err != nil {
-		return "", err
+// readServiceToken loads the Worker-local bearer token. Errors never include
+// the file path, because they can reach Controller diagnostics.
+func readServiceToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("%w: token file unreadable", ErrServiceTokenUnavailable)
 	}
-	if p.BindHost != "127.0.0.1" {
-		return "", errors.New("non-loopback service binding refused")
+	tok := strings.TrimSpace(string(raw))
+	switch {
+	case tok == "":
+		return "", fmt.Errorf("%w: token file is empty", ErrServiceTokenUnavailable)
+	case len(tok) > maxServiceTokenLen || strings.ContainsAny(tok, "\r\n\x00"):
+		return "", fmt.Errorf("%w: token file must contain one line of at most %d bytes", ErrServiceTokenUnavailable, maxServiceTokenLen)
 	}
-	if spec.HostPort < 1024 || spec.HostPort > 65535 {
-		return "", errors.New("invalid service host_port")
+	return tok, nil
+}
+
+// ValidateServiceTokenFile checks a configured token file at Worker startup.
+func ValidateServiceTokenFile(path string) error {
+	_, err := readServiceToken(path)
+	return err
+}
+
+func (d *DockerServiceRuntime) serviceNetworkName() string {
+	return "fabric-svc-" + d.stateHash()[:12]
+}
+
+type dockerNetworkInspect struct {
+	Name    string            `json:"Name"`
+	Driver  string            `json:"Driver"`
+	Options map[string]string `json:"Options"`
+	Labels  map[string]string `json:"Labels"`
+}
+
+func (d *DockerServiceRuntime) inspectServiceNetwork(ctx context.Context, name string) (dockerNetworkInspect, bool, error) {
+	raw, err := d.dockerOutput(ctx, 5*time.Second, "network", "inspect", name)
+	if err != nil {
+		lower := strings.ToLower(string(raw))
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such network") {
+			return dockerNetworkInspect{}, false, nil
+		}
+		return dockerNetworkInspect{}, false, fmt.Errorf("%w: network inspect failed", ErrServiceNetworkUnavailable)
 	}
-	rev, err := p.Revision()
+	var list []dockerNetworkInspect
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &list); err != nil || len(list) != 1 {
+		return dockerNetworkInspect{}, false, fmt.Errorf("%w: invalid network inspect response", ErrServiceNetworkUnavailable)
+	}
+	return list[0], true, nil
+}
+
+// ensureServiceNetwork returns this Worker's dedicated service bridge and
+// creates it on first use. The bridge disables inter-container traffic, so
+// containers on it cannot reach each other by bridge IP, and Docker keeps
+// separate bridges apart. It fails closed when an existing network lacks the
+// isolation option or this Worker's ownership labels.
+func (d *DockerServiceRuntime) ensureServiceNetwork(ctx context.Context) (string, error) {
+	name := d.serviceNetworkName()
+	hash := d.stateHash()
+	n, exists, err := d.inspectServiceNetwork(ctx, name)
 	if err != nil {
 		return "", err
 	}
-	if err := d.verifyProfileImage(ctx, p); err != nil {
-		return "", err
-	}
-	cpus := min(max(spec.CPUCores, 1), p.MaxCPUCores)
-	memMiB := min(max(spec.MemoryMiB, 32), p.MaxMemoryMiB)
-	hash := d.stateHash()
-	cname := fmt.Sprintf("fabric-svc-%s-%s-g%d", hash[:12], spec.ServiceInstanceID, spec.Generation)
-
-	// Remove any stale stopped container with the exact deterministic name owned by this Worker.
-	if existing, exists, ierr := d.Inspect(ctx, cname); ierr == nil && exists {
-		if existing.Labels[labelManaged] == "true" && existing.Labels[labelKind] == "service" && existing.Labels[labelStateHash] == hash {
-			_ = d.StopAndRemove(ctx, existing.ID)
-		} else {
-			return "", errors.New("container name conflict with unmanaged container")
+	if !exists {
+		// A concurrent create fails here; the inspect below decides.
+		_, _ = d.dockerOutput(ctx, 10*time.Second, "network", "create",
+			"--driver", "bridge",
+			"--opt", serviceNetworkICC+"=false",
+			"--label", labelManaged+"=true",
+			"--label", labelKind+"="+serviceNetworkKind,
+			"--label", labelStateHash+"="+hash,
+			name,
+		)
+		if n, exists, err = d.inspectServiceNetwork(ctx, name); err != nil {
+			return "", err
+		}
+		if !exists {
+			return "", fmt.Errorf("%w: network create failed", ErrServiceNetworkUnavailable)
 		}
 	}
+	if n.Driver != "bridge" || n.Options[serviceNetworkICC] != "false" ||
+		n.Labels[labelManaged] != "true" || n.Labels[labelKind] != serviceNetworkKind || n.Labels[labelStateHash] != hash {
+		return "", fmt.Errorf("%w: existing network lacks ICC isolation or ownership labels", ErrServiceNetworkUnavailable)
+	}
+	return name, nil
+}
 
+// serviceCreateArgs builds the hardened docker create arguments for a service
+// container. The token itself travels only in envFile.
+func (d *DockerServiceRuntime) serviceCreateArgs(spec ServiceLaunchSpec, rev, cname, network, envFile string, authRequired bool) []string {
+	p := spec.Profile
+	hash := d.stateHash()
+	cpus := min(max(spec.CPUCores, 1), p.MaxCPUCores)
+	memMiB := min(max(spec.MemoryMiB, 32), p.MaxMemoryMiB)
 	args := []string{
 		"create",
+		"--pull=never",
 		"--name", cname,
 		"--platform", p.PlatformString(),
 		"--restart=no",
+		"--network=" + network,
 		"--read-only",
 		"--user", p.User,
 		"--cap-drop=ALL",
@@ -307,36 +399,90 @@ func (d *DockerServiceRuntime) Start(ctx context.Context, spec ServiceLaunchSpec
 	for _, kv := range p.EnvAllowlist {
 		args = append(args, "-e", kv)
 	}
-	var envFile string
-	if spec.TokenFile != "" {
-		rawTok, rerr := os.ReadFile(spec.TokenFile)
-		if rerr != nil {
-			return "", fmt.Errorf("service token file unreadable: %w", rerr)
+	if authRequired {
+		args = append(args, "-e", ServiceAuthRequiredEnv+"=true", "--env-file", envFile)
+	}
+	return append(args, p.ImageRef)
+}
+
+// boundedOutput trims Docker CLI output for local Worker logs only.
+func boundedOutput(raw []byte) string {
+	out := strings.TrimSpace(string(raw))
+	if len(out) > 512 {
+		out = out[:512]
+	}
+	return out
+}
+
+// Start creates and starts a hardened, loopback-only managed service container.
+// When the profile requires auth or a token file is configured, it refuses to
+// launch without a non-empty token instead of starting the service open.
+func (d *DockerServiceRuntime) Start(ctx context.Context, spec ServiceLaunchSpec) (string, error) {
+	p := spec.Profile
+	if err := p.Validate(); err != nil {
+		return "", err
+	}
+	if p.BindHost != "127.0.0.1" {
+		return "", errors.New("non-loopback service binding refused")
+	}
+	if spec.HostPort < 1024 || spec.HostPort > 65535 {
+		return "", errors.New("invalid service host_port")
+	}
+	rev, err := p.Revision()
+	if err != nil {
+		return "", err
+	}
+	authRequired := p.AuthRequired || spec.TokenFile != ""
+	var token string
+	if authRequired {
+		if spec.TokenFile == "" {
+			return "", fmt.Errorf("%w: profile requires auth but no token file is configured", ErrServiceTokenUnavailable)
 		}
-		tok := strings.TrimSpace(string(rawTok))
-		if tok != "" {
-			if strings.ContainsAny(tok, "\r\n") {
-				return "", errors.New("service token file must contain a single line")
-			}
-			tmpFile, terr := os.CreateTemp(d.State, ".svc-env-*")
-			if terr != nil {
-				return "", terr
-			}
-			envFile = tmpFile.Name()
-			defer os.Remove(envFile)
-			if _, werr := tmpFile.WriteString("FABRIC_SERVICE_TOKEN=" + tok + "\n"); werr != nil {
-				_ = tmpFile.Close()
-				return "", werr
-			}
-			_ = tmpFile.Close()
-			args = append(args, "--env-file", envFile)
+		if token, err = readServiceToken(spec.TokenFile); err != nil {
+			return "", err
 		}
 	}
-	args = append(args, p.ImageRef)
+	if err := d.verifyProfileImage(ctx, p); err != nil {
+		return "", err
+	}
+	network, err := d.ensureServiceNetwork(ctx)
+	if err != nil {
+		return "", err
+	}
+	hash := d.stateHash()
+	cname := fmt.Sprintf("fabric-svc-%s-%s-g%d", hash[:12], spec.ServiceInstanceID, spec.Generation)
+
+	// Remove any stale stopped container with the exact deterministic name owned by this Worker.
+	if existing, exists, ierr := d.Inspect(ctx, cname); ierr == nil && exists {
+		if !d.owns(existing.Labels) {
+			return "", errors.New("container name conflict with unmanaged container")
+		}
+		if rerr := d.StopAndRemove(ctx, existing.ID); rerr != nil {
+			return "", rerr
+		}
+	}
+
+	var envFile string
+	if authRequired {
+		tmpFile, terr := os.CreateTemp(d.State, ".svc-env-*")
+		if terr != nil {
+			return "", fmt.Errorf("%w: cannot stage token", ErrServiceTokenUnavailable)
+		}
+		envFile = tmpFile.Name()
+		defer os.Remove(envFile)
+		_, werr := tmpFile.WriteString("FABRIC_SERVICE_TOKEN=" + token + "\n")
+		if cerr := tmpFile.Close(); werr != nil || cerr != nil {
+			return "", fmt.Errorf("%w: cannot stage token", ErrServiceTokenUnavailable)
+		}
+	}
+	args := d.serviceCreateArgs(spec, rev, cname, network, envFile, authRequired)
 
 	rawID, cerr := d.dockerOutput(ctx, 10*time.Second, args...)
 	if cerr != nil {
-		return "", fmt.Errorf("%w: docker create failed: %s", ErrRuntimeUnavailable, strings.TrimSpace(string(rawID)))
+		// Docker output stays in the local Worker log; the returned error is
+		// reported to the Controller and carries no host detail.
+		slog.Warn("docker create failed for service container", "instance", spec.ServiceInstanceID, "output", boundedOutput(rawID))
+		return "", fmt.Errorf("%w: docker create failed", ErrRuntimeUnavailable)
 	}
 	cid := strings.TrimSpace(string(rawID))
 	if idx := strings.LastIndex(cid, "\n"); idx >= 0 {
@@ -346,8 +492,9 @@ func (d *DockerServiceRuntime) Start(ctx context.Context, spec ServiceLaunchSpec
 		return "", ErrRuntimeUnavailable
 	}
 	if rawStart, serr := d.dockerOutput(ctx, 10*time.Second, "start", cid); serr != nil {
-		_ = d.StopAndRemove(context.Background(), cid)
-		return "", fmt.Errorf("%w: docker start failed: %s", ErrRuntimeUnavailable, strings.TrimSpace(string(rawStart)))
+		slog.Warn("docker start failed for service container", "instance", spec.ServiceInstanceID, "output", boundedOutput(rawStart))
+		_ = d.ForceRemove(context.Background(), cid)
+		return "", fmt.Errorf("%w: docker start failed", ErrRuntimeUnavailable)
 	}
 	return cid, nil
 }
@@ -358,7 +505,6 @@ func (d *DockerServiceRuntime) StopAndRemove(ctx context.Context, cid string) er
 	if cid == "" {
 		return nil
 	}
-	hash := d.stateHash()
 	st, exists, err := d.Inspect(ctx, cid)
 	if err != nil {
 		return err
@@ -366,7 +512,7 @@ func (d *DockerServiceRuntime) StopAndRemove(ctx context.Context, cid string) er
 	if !exists {
 		return nil
 	}
-	if st.Labels[labelManaged] != "true" || st.Labels[labelKind] != "service" || st.Labels[labelStateHash] != hash {
+	if !d.owns(st.Labels) {
 		return errors.New("refusing to remove container without matching service ownership labels")
 	}
 	if st.Running {
@@ -401,4 +547,55 @@ func (d *DockerServiceRuntime) StopAndRemove(ctx context.Context, cid string) er
 		return ErrUncertain
 	}
 	return nil
+}
+
+// ForceRemove kills and removes an owned managed service container at once
+// and confirms it no longer exists.
+func (d *DockerServiceRuntime) ForceRemove(ctx context.Context, cid string) error {
+	if cid == "" {
+		return nil
+	}
+	st, exists, err := d.Inspect(ctx, cid)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	if !d.owns(st.Labels) {
+		return errors.New("refusing to remove container without matching service ownership labels")
+	}
+	_, _ = d.dockerOutput(ctx, 10*time.Second, "rm", "-f", cid)
+	if _, stillThere, err := d.Inspect(ctx, cid); err != nil || stillThere {
+		return ErrUncertain
+	}
+	return nil
+}
+
+// SweepOwnedServices force-removes every container that carries this Worker's
+// service ownership labels, whether or not services are configured. A missing
+// Docker CLI means no service container can exist. Any other error leaves the
+// sweep unverified: ErrRuntimeUnavailable when containers cannot be listed and
+// ErrUncertain when a listed container survived removal.
+func SweepOwnedServices(ctx context.Context, rt ServiceRuntime) ([]OwnedServiceContainer, error) {
+	owned, err := rt.ListOwned(ctx)
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var removed []OwnedServiceContainer
+	failed := 0
+	for _, c := range owned {
+		if rerr := rt.ForceRemove(ctx, c.ID); rerr != nil {
+			failed++
+			continue
+		}
+		removed = append(removed, c)
+	}
+	if failed > 0 {
+		return removed, fmt.Errorf("%w: %d managed service containers survived removal", ErrUncertain, failed)
+	}
+	return removed, nil
 }

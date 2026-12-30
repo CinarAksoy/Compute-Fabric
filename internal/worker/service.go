@@ -3,9 +3,12 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +24,17 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+)
+
+// A journaled record whose DesiredState is localTombstone must never be
+// relaunched. The supervisor keeps retrying its teardown and reports confirmed
+// STOPPED only once no container for the instance can exist.
+const localTombstone = "STOPPED"
+
+const (
+	diagOwnerStop = "emergency stop terminated local service"
+	diagRevoked   = "worker authority revoked; local service terminated"
+	diagShutdown  = "worker shutdown stopped local service"
 )
 
 type managedServiceRecord struct {
@@ -54,6 +68,12 @@ type managedServiceRecord struct {
 	TraceID             string  `json:"trace_id,omitempty"`
 }
 
+func (r *managedServiceRecord) tombstone(diag string) {
+	r.DesiredState = localTombstone
+	r.State = "STOPPING"
+	r.LastDiagnostic = diag
+}
+
 type pendingServiceReport struct {
 	Key     string `json:"key"`
 	Payload []byte `json:"payload"`
@@ -74,20 +94,28 @@ type ServiceSupervisor struct {
 	PortRangeStart uint32
 	PortRangeEnd   uint32
 	TokenFile      string
-	SyncInterval   time.Duration
-	BackoffBase    time.Duration
-	BackoffMax     time.Duration
-	ProbeClient    *http.Client
-	Now            func() time.Time
-	Stopped        func() bool
-	OnDenied       func()
-	OnCapsChanged  func()
+	// Drain makes Run return once no local or Controller-assigned service is
+	// left. It is used with Policy DISABLED to confirm leftover services STOPPED.
+	Drain         bool
+	SyncInterval  time.Duration
+	BackoffBase   time.Duration
+	BackoffMax    time.Duration
+	ProbeClient   *http.Client
+	Now           func() time.Time
+	Stopped       func() bool
+	OnDenied      func()
+	OnCapsChanged func()
 
 	mu      sync.Mutex
 	records map[string]*managedServiceRecord // keyed by instance_id
 	pending []pendingServiceReport
 	orphans map[string]execution.OwnedServiceContainer // keyed by container ID
-	caps    atomic.Value                               // *pb.ServiceCapabilities
+	// discovered is set once owned containers have been listed, so every
+	// container the journal does not track is known before a confirmed STOPPED.
+	discovered bool
+	caps       atomic.Value  // *pb.ServiceCapabilities
+	reserved   atomic.Uint64 // CPU cores << 32 | memory MiB of journaled services
+	stopping   atomic.Bool   // owner stop or revocation observed; no further launches
 }
 
 func (s *ServiceSupervisor) now() time.Time {
@@ -104,13 +132,17 @@ func (s *ServiceSupervisor) isStopped() bool {
 	return Stopped(s.StateDir)
 }
 
-func (s *ServiceSupervisor) journalPath() string {
-	return filepath.Join(s.StateDir, "services-"+s.Device+".json")
+func serviceJournalPath(dir, device string) string {
+	return filepath.Join(dir, "services-"+device+".json")
 }
 
-func (s *ServiceSupervisor) pendingPath() string {
-	return filepath.Join(s.StateDir, "services-pending-"+s.Device+".json")
+func servicePendingPath(dir, device string) string {
+	return filepath.Join(dir, "services-pending-"+device+".json")
 }
+
+func (s *ServiceSupervisor) journalPath() string { return serviceJournalPath(s.StateDir, s.Device) }
+
+func (s *ServiceSupervisor) pendingPath() string { return servicePendingPath(s.StateDir, s.Device) }
 
 func (s *ServiceSupervisor) syncInterval() time.Duration {
 	if s.SyncInterval > 0 {
@@ -155,6 +187,25 @@ func (s *ServiceSupervisor) Capabilities() *pb.ServiceCapabilities {
 	return v
 }
 
+// Reservations reports the CPU cores and MiB held by journaled services
+// without taking s.mu, so a job lease check never waits behind a slow Step.
+func (s *ServiceSupervisor) Reservations() (uint32, uint32) {
+	if s == nil {
+		return 0, 0
+	}
+	v := s.reserved.Load()
+	return uint32(v >> 32), uint32(v)
+}
+
+func (s *ServiceSupervisor) publishReservationsLocked() {
+	var cpu, mem uint64
+	for _, r := range s.records {
+		cpu += uint64(r.CPUCores)
+		mem += uint64(r.MemoryMiB)
+	}
+	s.reserved.Store(min(cpu, math.MaxUint32)<<32 | min(mem, math.MaxUint32))
+}
+
 func (s *ServiceSupervisor) policyProto() pb.ServicePolicyMode {
 	switch s.Policy {
 	case execution.ServicePolicyAlwaysOn:
@@ -172,7 +223,7 @@ func (s *ServiceSupervisor) policyProto() pb.ServicePolicyMode {
 // RefreshCapabilities probes the local container runtime and advertises
 // service capabilities only when policy is enabled and probes pass.
 func (s *ServiceSupervisor) RefreshCapabilities(ctx context.Context) *pb.ServiceCapabilities {
-	if s == nil || s.Runtime == nil || s.Policy == "" || s.Policy == execution.ServicePolicyDisabled {
+	if s == nil || s.Runtime == nil || s.Policy == "" || s.Policy == execution.ServicePolicyDisabled || s.stopping.Load() {
 		s.caps.Store((*pb.ServiceCapabilities)(nil))
 		return nil
 	}
@@ -181,7 +232,7 @@ func (s *ServiceSupervisor) RefreshCapabilities(ctx context.Context) *pb.Service
 		return nil
 	}
 	runtimeName, ready, err := s.Runtime.Probe(ctx)
-	if err != nil || len(ready) == 0 {
+	if err != nil || len(ready) == 0 || s.stopping.Load() {
 		s.caps.Store((*pb.ServiceCapabilities)(nil))
 		return nil
 	}
@@ -244,30 +295,91 @@ func (s *ServiceSupervisor) findProfile(id string, ver uint32, rev string) (exec
 	return execution.ServiceProfile{}, false
 }
 
+func readServiceJournal(dir, device string) (map[string]*managedServiceRecord, error) {
+	records := map[string]*managedServiceRecord{}
+	data, err := os.ReadFile(serviceJournalPath(dir, device))
+	if os.IsNotExist(err) {
+		return records, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if jerr := json.Unmarshal(data, &records); jerr != nil {
+		return nil, fmt.Errorf("invalid service journal: %w", jerr)
+	}
+	if records == nil {
+		records = map[string]*managedServiceRecord{}
+	}
+	return records, nil
+}
+
+func readPendingServiceReports(dir, device string) ([]pendingServiceReport, error) {
+	var pending []pendingServiceReport
+	data, err := os.ReadFile(servicePendingPath(dir, device))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if jerr := json.Unmarshal(data, &pending); jerr != nil {
+		return nil, fmt.Errorf("invalid pending service reports: %w", jerr)
+	}
+	return pending, nil
+}
+
+// HasServiceState reports whether the Worker state directory holds journaled
+// service instances or unsent service reports for the device.
+func HasServiceState(dir, device string) (bool, error) {
+	records, err := readServiceJournal(dir, device)
+	if err != nil {
+		return false, err
+	}
+	pending, err := readPendingServiceReports(dir, device)
+	if err != nil {
+		return false, err
+	}
+	return len(records) > 0 || len(pending) > 0, nil
+}
+
+// TombstoneServiceJournal marks every journaled service instance as locally
+// stopped after an owner stop. The caller must hold the Worker state lock.
+// The supervisor then reports each instance STOPPED once its container is
+// verified gone, instead of relaunching it.
+func TombstoneServiceJournal(dir, device, diag string) (int, error) {
+	records, err := readServiceJournal(dir, device)
+	if err != nil || len(records) == 0 {
+		return 0, err
+	}
+	for _, rec := range records {
+		rec.tombstone(diag)
+	}
+	data, err := json.Marshal(records)
+	if err != nil {
+		return 0, err
+	}
+	return len(records), localstate.Write(serviceJournalPath(dir, device), data)
+}
+
 func (s *ServiceSupervisor) loadState() error {
-	s.records = map[string]*managedServiceRecord{}
+	records, err := readServiceJournal(s.StateDir, s.Device)
+	if err != nil {
+		return err
+	}
+	pending, err := readPendingServiceReports(s.StateDir, s.Device)
+	if err != nil {
+		return err
+	}
+	s.records = records
+	s.pending = pending
 	s.orphans = map[string]execution.OwnedServiceContainer{}
-	if data, err := os.ReadFile(s.journalPath()); err == nil {
-		if jerr := json.Unmarshal(data, &s.records); jerr != nil {
-			return fmt.Errorf("invalid service journal: %w", jerr)
-		}
-		if s.records == nil {
-			s.records = map[string]*managedServiceRecord{}
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if data, err := os.ReadFile(s.pendingPath()); err == nil {
-		if jerr := json.Unmarshal(data, &s.pending); jerr != nil {
-			return fmt.Errorf("invalid pending service reports: %w", jerr)
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
+	s.discovered = false
+	s.publishReservationsLocked()
 	return nil
 }
 
 func (s *ServiceSupervisor) saveJournalLocked() error {
+	s.publishReservationsLocked()
 	data, err := json.Marshal(s.records)
 	if err != nil {
 		return err
@@ -318,69 +430,267 @@ func (s *ServiceSupervisor) sanitizeDiag(msg string) string {
 	return s_
 }
 
+// serviceStartDiagnostic maps a launch failure to a bounded code. The Docker
+// output, image references, and host paths in err stay in the local log.
+func serviceStartDiagnostic(err error) string {
+	switch {
+	case errors.Is(err, execution.ErrServiceTokenUnavailable):
+		return "start failed: SERVICE_TOKEN_UNAVAILABLE"
+	case errors.Is(err, execution.ErrServiceNetworkUnavailable):
+		return "start failed: SERVICE_NETWORK_UNAVAILABLE"
+	case errors.Is(err, execution.ErrProfileUnavailable):
+		return "start failed: PROFILE_UNAVAILABLE"
+	case errors.Is(err, execution.ErrRuntimeUnavailable):
+		return "start failed: RUNTIME_UNAVAILABLE"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "start failed: INTERRUPTED"
+	default:
+		return "start failed: START_FAILED"
+	}
+}
+
+// probeDiagnostic maps a health probe transport error to a bounded code.
+func probeDiagnostic(err error) string {
+	var netErr net.Error
+	lower := strings.ToLower(err.Error())
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		return "health probe error: TIMEOUT"
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "actively refused"):
+		return "health probe error: CONNECTION_REFUSED"
+	case strings.Contains(lower, "connection reset") || strings.Contains(lower, "forcibly closed") || errors.Is(err, io.EOF):
+		return "health probe error: CONNECTION_RESET"
+	default:
+		return "health probe error: PROBE_FAILED"
+	}
+}
+
 func (s *ServiceSupervisor) authDenied(err error) bool {
 	code := status.Code(err)
 	return code == codes.Unauthenticated || code == codes.PermissionDenied
 }
 
-// EmergencyStop immediately terminates and removes all local managed service
-// containers—even when disconnected from the Controller—and persists STOPPED
-// confirmations to flush on reconnect.
+// untrackedContainerPossible reports whether a container for the instance may
+// exist outside the journal, which forbids a confirmed STOPPED report.
+func (s *ServiceSupervisor) untrackedContainerPossible(instanceID string) bool {
+	if !s.discovered {
+		return true
+	}
+	for _, c := range s.orphans {
+		if c.ServiceInstanceID == instanceID {
+			return true
+		}
+	}
+	return false
+}
+
+// discoverLocked lists labeled service containers. Containers the journal does
+// not track (a crash between docker create and the journal write, or a Worker
+// restart after a crash) become orphans for the next reconciliation.
+func (s *ServiceSupervisor) discoverLocked(ctx context.Context) {
+	owned, err := s.Runtime.ListOwned(ctx)
+	if err != nil {
+		return
+	}
+	s.discovered = true
+	for _, c := range owned {
+		matched := false
+		for _, rec := range s.records {
+			if rec.ContainerID == c.ID {
+				matched = true
+				break
+			}
+			if rec.ContainerID == "" && rec.ServiceInstanceIDMatches(c) {
+				rec.ContainerID = c.ID
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			s.orphans[c.ID] = c
+		}
+	}
+	_ = s.saveJournalLocked()
+}
+
+func stoppedReport(serviceID, instanceID string, generation uint64, restarts uint32, diag string) *pb.ReportServiceStatusRequest {
+	confirmed := true
+	return &pb.ReportServiceStatusRequest{
+		ServiceId:        serviceID,
+		InstanceId:       instanceID,
+		Generation:       generation,
+		State:            pb.ServiceState_SERVICE_STATE_STOPPED,
+		RestartCount:     restarts,
+		ConfirmedStopped: &confirmed,
+		Diagnostic:       &diag,
+	}
+}
+
+// EmergencyStop force-removes every local managed service container, even
+// while disconnected from the Controller, and journals confirmed STOPPED
+// reports for the instances whose containers are verified gone.
 func (s *ServiceSupervisor) EmergencyStop(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.emergencyStopLocked(ctx, diagOwnerStop, true)
+}
+
+// emergencyStopLocked is EmergencyStop for callers that already hold s.mu. An
+// instance is confirmed STOPPED and dropped only after its container is
+// verified gone and a label sweep found no other container for it. Otherwise
+// it stays journaled as a tombstone so a later pass or the next Worker start
+// retries. flush is false when the Controller already denied this Worker.
+func (s *ServiceSupervisor) emergencyStopLocked(ctx context.Context, diag string, flush bool) error {
+	s.stopping.Store(true)
+	s.caps.Store((*pb.ServiceCapabilities)(nil))
 	if s.records == nil {
-		_ = s.loadState()
+		if err := s.loadState(); err != nil {
+			return err
+		}
 	}
 	var firstErr error
-	// Stop every journaled managed service container.
-	for instID, rec := range s.records {
-		if rec.ContainerID != "" {
-			if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil && firstErr == nil {
-				firstErr = err
-			} else {
-				rec.ContainerID = ""
+	note := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	survivors := map[string]bool{}
+	owned, listErr := s.Runtime.ListOwned(ctx)
+	note(listErr)
+	if listErr == nil {
+		s.discovered = true
+		for _, c := range owned {
+			if err := s.Runtime.ForceRemove(ctx, c.ID); err != nil {
+				note(err)
+				survivors[c.ServiceInstanceID] = true
+				continue
 			}
+			delete(s.orphans, c.ID)
+			if _, tracked := s.records[c.ServiceInstanceID]; tracked || c.ServiceID == "" || c.ServiceInstanceID == "" || c.Generation == 0 {
+				continue
+			}
+			note(s.enqueueReportLocked(stoppedReport(c.ServiceID, c.ServiceInstanceID, c.Generation, 0, "emergency stop removed untracked service container")))
 		}
-		confirmed := true
-		diag := "emergency stop terminated local service"
-		req := &pb.ReportServiceStatusRequest{
-			ServiceId:        rec.ServiceID,
-			InstanceId:       rec.InstanceID,
-			Generation:       rec.Generation,
-			State:            pb.ServiceState_SERVICE_STATE_STOPPED,
-			RestartCount:     rec.RestartCount,
-			ConfirmedStopped: &confirmed,
-			Diagnostic:       &diag,
+	}
+	for instID, rec := range s.records {
+		rec.tombstone(diag)
+		if rec.ContainerID != "" {
+			if err := s.Runtime.ForceRemove(ctx, rec.ContainerID); err != nil {
+				note(err)
+				continue
+			}
+			rec.ContainerID = ""
 		}
-		_ = s.enqueueReportLocked(req)
+		if listErr != nil || survivors[instID] {
+			continue
+		}
+		if err := s.enqueueReportLocked(stoppedReport(rec.ServiceID, rec.InstanceID, rec.Generation, rec.RestartCount, diag)); err != nil {
+			note(err)
+			continue
+		}
 		delete(s.records, instID)
 	}
-	// Stop any owned service containers discovered via labels (even if not in journal).
-	if owned, err := s.Runtime.ListOwned(ctx); err == nil {
-		for _, c := range owned {
-			if terr := s.Runtime.StopAndRemove(ctx, c.ID); terr != nil && firstErr == nil {
-				firstErr = terr
-			}
-			if c.ServiceID != "" && c.ServiceInstanceID != "" && c.Generation > 0 {
-				confirmed := true
-				diag := "emergency stop removed orphaned service container"
-				_ = s.enqueueReportLocked(&pb.ReportServiceStatusRequest{
-					ServiceId:        c.ServiceID,
-					InstanceId:       c.ServiceInstanceID,
-					Generation:       c.Generation,
-					State:            pb.ServiceState_SERVICE_STATE_STOPPED,
-					ConfirmedStopped: &confirmed,
-					Diagnostic:       &diag,
-				})
-			}
+	note(s.saveJournalLocked())
+	if flush {
+		s.flushPendingLocked(ctx, 1500*time.Millisecond)
+	}
+	return firstErr
+}
+
+// shutdownLocked stops every managed service container when the Worker exits
+// normally, so no container outlives the Worker process. Desired-RUNNING
+// records stay journaled without a container and are relaunched when the
+// Worker next starts; the Controller shows them LOST in the meantime.
+func (s *ServiceSupervisor) shutdownLocked(ctx context.Context) error {
+	s.caps.Store((*pb.ServiceCapabilities)(nil))
+	var firstErr error
+	note := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	s.orphans = map[string]execution.OwnedServiceContainer{}
-	_ = s.saveJournalLocked()
-	// Best-effort quick flush if Controller happens to be reachable.
+	for _, rec := range s.records {
+		if rec.ContainerID == "" {
+			continue
+		}
+		if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
+			// The journaled container is adopted or removed at the next start.
+			note(err)
+			continue
+		}
+		rec.ContainerID = ""
+		if rec.DesiredState != localTombstone {
+			rec.State = "PENDING"
+			rec.LastDiagnostic = diagShutdown
+			rec.LastReportedState = ""
+			rec.LastProbeAtMS = 0
+			rec.ConsecutiveFailures = 0
+		}
+	}
+	if owned, err := s.Runtime.ListOwned(ctx); err == nil {
+		for _, c := range owned {
+			if rerr := s.Runtime.StopAndRemove(ctx, c.ID); rerr != nil {
+				note(rerr)
+				continue
+			}
+			delete(s.orphans, c.ID)
+		}
+	} else {
+		note(err)
+	}
+	note(s.saveJournalLocked())
 	s.flushPendingLocked(ctx, 1500*time.Millisecond)
 	return firstErr
+}
+
+// finishOwnerStop reconciles the journal after an owner stop, retrying the
+// teardown briefly. Anything still unverified stays journaled as a tombstone
+// for the sweep at the next Worker start.
+func (s *ServiceSupervisor) finishOwnerStop() error {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		s.mu.Lock()
+		err = s.emergencyStopLocked(context.Background(), diagOwnerStop, true)
+		remaining := len(s.records)
+		s.mu.Unlock()
+		if err == nil && remaining == 0 {
+			return nil
+		}
+		time.Sleep(time.Second)
+	}
+	slog.Error("owner stop left service teardown unverified; the next Worker start retries", "error", fmt.Sprint(err))
+	return err
+}
+
+// watchStop polls the owner stop marker independently of Step and s.mu. On
+// detection it cancels in-flight RPCs, probes, and Docker calls, then
+// force-removes every labeled service container without waiting for Step.
+func (s *ServiceSupervisor) watchStop(ctx context.Context, cancelStep context.CancelFunc, stopped chan<- struct{}) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !s.isStopped() {
+				continue
+			}
+			s.stopping.Store(true)
+			s.caps.Store((*pb.ServiceCapabilities)(nil))
+			cancelStep()
+			sweepCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			removed, err := execution.SweepOwnedServices(sweepCtx, s.Runtime)
+			cancel()
+			if err != nil {
+				slog.Error("emergency stop sweep incomplete; retrying under the supervisor lock", "removed", len(removed), "error", err.Error())
+			} else {
+				slog.Warn("emergency stop removed managed service containers", "count", len(removed))
+			}
+			close(stopped)
+			return
+		}
+	}
 }
 
 func (s *ServiceSupervisor) flushPendingLocked(ctx context.Context, timeout time.Duration) bool {
@@ -418,7 +728,8 @@ func (s *ServiceSupervisor) flushPendingLocked(ctx context.Context, timeout time
 }
 
 // Run starts the service supervision loop. It blocks until ctx is cancelled,
-// emergency stop triggers, or the Worker identity is revoked.
+// emergency stop triggers, or the Worker identity is revoked, and tears down
+// every managed service container before returning.
 func (s *ServiceSupervisor) Run(ctx context.Context) error {
 	if s == nil || s.Runtime == nil {
 		<-ctx.Done()
@@ -429,32 +740,33 @@ func (s *ServiceSupervisor) Run(ctx context.Context) error {
 		s.mu.Unlock()
 		return err
 	}
+	s.mu.Unlock()
 	if s.isStopped() {
-		s.mu.Unlock()
-		_ = s.EmergencyStop(context.Background())
-		return nil
+		return s.finishOwnerStop()
 	}
-	// Discover any already-running owned service containers from before a Worker crash.
-	if owned, err := s.Runtime.ListOwned(ctx); err == nil {
-		for _, c := range owned {
-			matched := false
-			for _, rec := range s.records {
-				if rec.ContainerID == c.ID || (rec.ServiceInstanceIDMatches(c)) {
-					rec.ContainerID = c.ID
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				s.orphans[c.ID] = c
-			}
-		}
-		_ = s.saveJournalLocked()
-	}
+
+	// Step and capability probes run under stepCtx so the stop watcher can
+	// cancel whatever they are blocked on.
+	stepCtx, cancelStep := context.WithCancel(ctx)
+	defer cancelStep()
+	stopped := make(chan struct{})
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		s.watchStop(watchCtx, cancelStep, stopped)
+	}()
+	defer func() {
+		cancelWatch()
+		<-watchDone
+	}()
+
+	s.mu.Lock()
+	s.discoverLocked(stepCtx)
 	s.mu.Unlock()
 
 	lastProfCount := -1
-	if cc := s.RefreshCapabilities(ctx); cc != nil {
+	if cc := s.RefreshCapabilities(stepCtx); cc != nil {
 		lastProfCount = len(cc.Profiles)
 	}
 	if s.OnCapsChanged != nil {
@@ -462,32 +774,33 @@ func (s *ServiceSupervisor) Run(ctx context.Context) error {
 	}
 
 	// Execute one immediate cycle before waiting on tickers.
-	if s.Step(ctx) {
-		return nil
+	if s.Step(stepCtx) {
+		return s.afterTerminalStep()
 	}
 
 	syncTicker := time.NewTicker(s.syncInterval())
 	defer syncTicker.Stop()
-	stopTicker := time.NewTicker(100 * time.Millisecond)
-	defer stopTicker.Stop()
 	probeTicker := time.NewTicker(3 * time.Second)
 	defer probeTicker.Stop()
 
 	for {
 		select {
+		case <-stopped:
+			slog.Warn("emergency stop detected; terminating all local managed services")
+			return s.finishOwnerStop()
 		case <-ctx.Done():
 			if s.isStopped() {
-				_ = s.EmergencyStop(context.Background())
+				return s.finishOwnerStop()
+			}
+			s.mu.Lock()
+			err := s.shutdownLocked(context.Background())
+			s.mu.Unlock()
+			if err != nil {
+				slog.Error("worker shutdown could not verify service container removal", "error", err.Error())
 			}
 			return nil
-		case <-stopTicker.C:
-			if s.isStopped() {
-				slog.Warn("emergency stop detected; terminating all local managed services")
-				_ = s.EmergencyStop(context.Background())
-				return nil
-			}
 		case <-probeTicker.C:
-			cc := s.RefreshCapabilities(ctx)
+			cc := s.RefreshCapabilities(stepCtx)
 			n := 0
 			if cc != nil {
 				n = len(cc.Profiles)
@@ -499,26 +812,71 @@ func (s *ServiceSupervisor) Run(ctx context.Context) error {
 				}
 			}
 		case <-syncTicker.C:
-			if s.isStopped() {
-				slog.Warn("emergency stop detected; terminating all local managed services")
-				_ = s.EmergencyStop(context.Background())
-				return nil
-			}
-			if s.Step(ctx) {
-				return nil
+			if s.Step(stepCtx) {
+				return s.afterTerminalStep()
 			}
 		}
 	}
+}
+
+// afterTerminalStep finishes an owner stop that Step detected; a revocation or
+// a completed drain needs no further work.
+func (s *ServiceSupervisor) afterTerminalStep() error {
+	if s.isStopped() {
+		return s.finishOwnerStop()
+	}
+	return nil
 }
 
 func (r *managedServiceRecord) ServiceInstanceIDMatches(c execution.OwnedServiceContainer) bool {
 	return r.InstanceID == c.ServiceInstanceID && r.Generation == c.Generation
 }
 
+// launchRefusal returns why local policy refuses to run an assignment, or "".
+// The same gates apply to fresh launches, journaled records, and orphaned
+// containers left by a previous Worker run.
+func (s *ServiceSupervisor) launchRefusal(a *pb.DesiredServiceAssignment) string {
+	switch {
+	case s.Policy == "" || s.Policy == execution.ServicePolicyDisabled:
+		return "services disabled on this worker"
+	case s.IdleOnly && scheduler.ServiceRestartPolicy(a.RestartPolicy) == execution.ServiceRestartAlways:
+		return "idle-only worker refuses always-on service"
+	case a.HostPort < s.PortRangeStart || a.HostPort > s.PortRangeEnd:
+		return "assigned port outside worker approved loopback range"
+	}
+	if _, ok := s.findProfile(a.ProfileId, a.ProfileVersion, a.ProfileRevision); !ok {
+		return "approved service profile revision unavailable locally"
+	}
+	return ""
+}
+
+func (s *ServiceSupervisor) adoptable(a *pb.DesiredServiceAssignment, c execution.OwnedServiceContainer) bool {
+	return a.Generation == c.Generation &&
+		a.DesiredState == pb.ServiceDesiredState_SERVICE_DESIRED_STATE_RUNNING &&
+		c.ProfileID == a.ProfileId && c.ProfileRevision == a.ProfileRevision &&
+		!s.stopping.Load() && s.launchRefusal(a) == ""
+}
+
+// finishStoppedLocked confirms a record whose container is gone, unless a
+// container for it could still exist outside the journal; then the record
+// stays a tombstone and a later pass confirms it.
+func (s *ServiceSupervisor) finishStoppedLocked(instID string, rec *managedServiceRecord) *pb.ReportServiceStatusRequest {
+	if rec.DesiredState != localTombstone {
+		rec.tombstone(rec.LastDiagnostic)
+	}
+	if rec.ContainerID != "" || s.untrackedContainerPossible(instID) {
+		return nil
+	}
+	rec.State = "STOPPED"
+	delete(s.records, instID)
+	return s.buildReport(rec, true)
+}
+
 // Step performs one reconciliation, health-probe, restart, and reporting pass.
-// Returns true if supervision terminated due to emergency stop or authority denial.
+// Returns true if supervision terminated due to emergency stop, authority
+// denial, or a completed drain.
 func (s *ServiceSupervisor) Step(ctx context.Context) bool {
-	if s.isStopped() {
+	if s.stopping.Load() || s.isStopped() {
 		_ = s.EmergencyStop(context.Background())
 		return true
 	}
@@ -531,12 +889,15 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 			return false
 		}
 	}
+	if !s.discovered {
+		s.discoverLocked(ctx)
+	}
 	if s.flushPendingLocked(ctx, rpcTimeout) {
+		_ = s.emergencyStopLocked(context.Background(), diagRevoked, false)
 		s.mu.Unlock()
 		if s.OnDenied != nil {
 			s.OnDenied()
 		}
-		_ = s.EmergencyStop(context.Background())
 		return true
 	}
 	s.mu.Unlock()
@@ -550,10 +911,12 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 		cancel()
 		if err != nil {
 			if s.authDenied(err) {
+				s.mu.Lock()
+				_ = s.emergencyStopLocked(context.Background(), diagRevoked, false)
+				s.mu.Unlock()
 				if s.OnDenied != nil {
 					s.OnDenied()
 				}
-				_ = s.EmergencyStop(context.Background())
 				return true
 			}
 			slog.Debug("service sync unavailable; continuing local supervision", "code", status.Code(err).String())
@@ -572,42 +935,37 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 		for _, a := range synced {
 			desiredByInst[a.InstanceId] = a
 		}
-		// Reconcile orphaned containers discovered on startup: adopt if desired RUNNING, remove otherwise.
+		// Reconcile orphaned containers from a previous run: adopt only what local
+		// policy would launch now, and remove everything else.
 		for cid, c := range s.orphans {
 			a, ok := desiredByInst[c.ServiceInstanceID]
-			if ok && a.Generation == c.Generation && a.DesiredState == pb.ServiceDesiredState_SERVICE_DESIRED_STATE_RUNNING {
+			if ok && s.adoptable(a, c) {
 				if _, exists := s.records[a.InstanceId]; !exists {
-					s.records[a.InstanceId] = s.newRecord(a)
-					s.records[a.InstanceId].ContainerID = cid
-					s.records[a.InstanceId].State = "STARTING"
-					s.records[a.InstanceId].StartedAtMS = s.now().UnixMilli()
-					slog.Info("adopted running service container after worker restart", "service", a.ServiceId, "instance", a.InstanceId, "container", cid[:min(12, len(cid))])
-				}
-				delete(s.orphans, cid)
-			} else {
-				slog.Info("removing orphaned managed service container", "container", cid[:min(12, len(cid))], "instance", c.ServiceInstanceID)
-				if err := s.Runtime.StopAndRemove(ctx, cid); err == nil {
+					rec := s.newRecord(a)
+					rec.ContainerID = cid
+					rec.State = "STARTING"
+					rec.StartedAtMS = s.now().UnixMilli()
+					s.records[a.InstanceId] = rec
 					delete(s.orphans, cid)
-					if ok && a.Generation == c.Generation && a.DesiredState == pb.ServiceDesiredState_SERVICE_DESIRED_STATE_STOPPED {
-						confirmed := true
-						diag := "orphaned container removed on worker reconciliation"
-						toReport = append(toReport, &pb.ReportServiceStatusRequest{
-							ServiceId:        a.ServiceId,
-							InstanceId:       a.InstanceId,
-							Generation:       a.Generation,
-							State:            pb.ServiceState_SERVICE_STATE_STOPPED,
-							ConfirmedStopped: &confirmed,
-							Diagnostic:       &diag,
-						})
-					}
+					slog.Info("adopted running service container after worker restart", "service", a.ServiceId, "instance", a.InstanceId, "container", cid[:min(12, len(cid))])
+					continue
 				}
 			}
+			slog.Info("removing orphaned managed service container", "container", cid[:min(12, len(cid))], "instance", c.ServiceInstanceID)
+			if err := s.Runtime.StopAndRemove(ctx, cid); err != nil {
+				slog.Warn("orphaned service container removal unverified", "container", cid[:min(12, len(cid))], "error", err.Error())
+				continue
+			}
+			delete(s.orphans, cid)
 		}
 
 		for _, a := range synced {
 			rec, exists := s.records[a.InstanceId]
 			if a.DesiredState == pb.ServiceDesiredState_SERVICE_DESIRED_STATE_STOPPED {
 				if exists {
+					if rec.DesiredState != localTombstone {
+						rec.tombstone("service stopped and removed")
+					}
 					if rec.ContainerID != "" {
 						if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
 							slog.Error("failed to stop service container", "instance", a.InstanceId, "error", err.Error())
@@ -615,85 +973,61 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 						}
 						rec.ContainerID = ""
 					}
-					delete(s.records, a.InstanceId)
+					if req := s.finishStoppedLocked(a.InstanceId, rec); req != nil {
+						toReport = append(toReport, req)
+					}
+					continue
 				}
-				confirmed := true
-				diag := "service stopped and removed"
-				toReport = append(toReport, &pb.ReportServiceStatusRequest{
-					ServiceId:        a.ServiceId,
-					InstanceId:       a.InstanceId,
-					Generation:       a.Generation,
-					State:            pb.ServiceState_SERVICE_STATE_STOPPED,
-					ConfirmedStopped: &confirmed,
-					Diagnostic:       &diag,
-				})
+				if !s.untrackedContainerPossible(a.InstanceId) {
+					toReport = append(toReport, stoppedReport(a.ServiceId, a.InstanceId, a.Generation, 0, "service stopped and removed"))
+				}
 				continue
 			}
 
 			// Desired RUNNING:
+			if exists && rec.DesiredState == localTombstone {
+				// Never relaunch a locally stopped instance; teardown finishes below.
+				continue
+			}
 			if exists && rec.Generation != a.Generation {
 				if rec.ContainerID != "" {
-					_ = s.Runtime.StopAndRemove(ctx, rec.ContainerID)
+					if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
+						slog.Error("failed to stop superseded service container", "instance", a.InstanceId, "error", err.Error())
+						continue
+					}
 				}
 				delete(s.records, a.InstanceId)
 				exists = false
 			}
-			if !exists {
-				// Enforce local policy gates strictly.
-				if s.Policy == "" || s.Policy == execution.ServicePolicyDisabled || (s.IdleOnly && scheduler.ServiceRestartPolicy(a.RestartPolicy) == execution.ServiceRestartAlways) {
-					confirmed := true
-					diag := "idle-only or disabled worker refuses always-on service"
-					toReport = append(toReport, &pb.ReportServiceStatusRequest{
-						ServiceId:        a.ServiceId,
-						InstanceId:       a.InstanceId,
-						Generation:       a.Generation,
-						State:            pb.ServiceState_SERVICE_STATE_STOPPED,
-						ConfirmedStopped: &confirmed,
-						Diagnostic:       &diag,
-					})
-					continue
+			reason := s.launchRefusal(a)
+			if exists {
+				if reason != "" {
+					// Policy changed since launch (for example, services disabled).
+					rec.tombstone(reason)
 				}
-				if a.HostPort < s.PortRangeStart || a.HostPort > s.PortRangeEnd {
-					confirmed := true
-					diag := "assigned port outside worker approved loopback range"
-					toReport = append(toReport, &pb.ReportServiceStatusRequest{
-						ServiceId:        a.ServiceId,
-						InstanceId:       a.InstanceId,
-						Generation:       a.Generation,
-						State:            pb.ServiceState_SERVICE_STATE_STOPPED,
-						ConfirmedStopped: &confirmed,
-						Diagnostic:       &diag,
-					})
-					continue
-				}
-				if _, ok := s.findProfile(a.ProfileId, a.ProfileVersion, a.ProfileRevision); !ok {
-					confirmed := true
-					diag := "approved service profile revision unavailable locally"
-					toReport = append(toReport, &pb.ReportServiceStatusRequest{
-						ServiceId:        a.ServiceId,
-						InstanceId:       a.InstanceId,
-						Generation:       a.Generation,
-						State:            pb.ServiceState_SERVICE_STATE_STOPPED,
-						ConfirmedStopped: &confirmed,
-						Diagnostic:       &diag,
-					})
-					continue
-				}
-				rec = s.newRecord(a)
-				s.records[a.InstanceId] = rec
+				continue
 			}
+			if reason != "" {
+				if !s.untrackedContainerPossible(a.InstanceId) {
+					toReport = append(toReport, stoppedReport(a.ServiceId, a.InstanceId, a.Generation, 0, reason))
+				}
+				continue
+			}
+			s.records[a.InstanceId] = s.newRecord(a)
 		}
 
 		// Stop any local record no longer present in Controller desired RUNNING set.
 		for instID, rec := range s.records {
-			if _, ok := desiredByInst[instID]; !ok {
-				if rec.ContainerID != "" {
-					if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
-						continue
-					}
-				}
-				delete(s.records, instID)
+			if _, ok := desiredByInst[instID]; ok {
+				continue
 			}
+			if rec.ContainerID != "" {
+				if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
+					slog.Error("failed to stop unassigned service container", "instance", instID, "error", err.Error())
+					continue
+				}
+			}
+			delete(s.records, instID)
 		}
 	}
 
@@ -702,6 +1036,24 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 
 	// Supervise every active local service record.
 	for instID, rec := range s.records {
+		if s.stopping.Load() {
+			// The stop watcher already swept the containers; the emergency
+			// teardown reconciles the journal after this pass.
+			break
+		}
+		if rec.DesiredState == localTombstone {
+			if rec.ContainerID != "" {
+				if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
+					slog.Error("service teardown unverified; retrying", "instance", instID, "error", err.Error())
+					continue
+				}
+				rec.ContainerID = ""
+			}
+			if req := s.finishStoppedLocked(instID, rec); req != nil {
+				toReport = append(toReport, req)
+			}
+			continue
+		}
 		if rec.State == "CRASH_LOOP_BACKOFF" {
 			// Circuit breaker tripped: halt automatic restarts until owner intervenes.
 			if rec.LastReportedState != "CRASH_LOOP_BACKOFF" {
@@ -711,14 +1063,17 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 		}
 		prof, ok := s.findProfile(rec.ProfileID, rec.ProfileVersion, rec.ProfileRevision)
 		if !ok {
+			rec.tombstone("service profile no longer available locally")
 			if rec.ContainerID != "" {
-				_ = s.Runtime.StopAndRemove(ctx, rec.ContainerID)
+				if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
+					slog.Error("service teardown unverified; retrying", "instance", instID, "error", err.Error())
+					continue
+				}
 				rec.ContainerID = ""
 			}
-			rec.State = "STOPPED"
-			rec.LastDiagnostic = "service profile no longer available locally"
-			toReport = append(toReport, s.buildReport(rec, true))
-			delete(s.records, instID)
+			if req := s.finishStoppedLocked(instID, rec); req != nil {
+				toReport = append(toReport, req)
+			}
 			continue
 		}
 
@@ -727,7 +1082,7 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 			if rec.BackoffUntilMS > nowMS {
 				continue
 			}
-			if s.isStopped() {
+			if s.stopping.Load() || s.isStopped() {
 				break
 			}
 			cid, err := s.Runtime.Start(ctx, execution.ServiceLaunchSpec{
@@ -741,11 +1096,19 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 				TokenFile:         s.TokenFile,
 			})
 			if err != nil {
-				rec.LastDiagnostic = s.sanitizeDiag("start failed: " + err.Error())
+				slog.Warn("service container launch failed", "instance", rec.InstanceID, "error", err.Error())
+				// A failed launch may leave a created container behind; list again
+				// before any confirmed STOPPED report.
+				s.discovered = false
+				if ctx.Err() != nil {
+					continue
+				}
+				rec.LastDiagnostic = serviceStartDiagnostic(err)
 				s.handleContainerExitLocked(rec, prof, 1, false, now)
 				if rec.State == "STOPPED" {
-					toReport = append(toReport, s.buildReport(rec, true))
-					delete(s.records, instID)
+					if req := s.finishStoppedLocked(instID, rec); req != nil {
+						toReport = append(toReport, req)
+					}
 				} else {
 					toReport = append(toReport, s.buildReport(rec, false))
 				}
@@ -764,6 +1127,9 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 
 		// Inspect running container state.
 		st, exists, ierr := s.Runtime.Inspect(ctx, rec.ContainerID)
+		if s.stopping.Load() || s.isStopped() {
+			break
+		}
 		if ierr != nil {
 			continue
 		}
@@ -773,14 +1139,18 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 			if exists {
 				exitCode = st.ExitCode
 				oom = st.OOMKilled
-				_ = s.Runtime.StopAndRemove(ctx, rec.ContainerID)
+				if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
+					slog.Error("exited service container removal unverified; retrying", "instance", instID, "error", err.Error())
+					continue
+				}
 			}
 			rec.ContainerID = ""
 			rec.LastDiagnostic = s.sanitizeDiag(fmt.Sprintf("container exited (code=%d oom=%t)", exitCode, oom))
 			s.handleContainerExitLocked(rec, prof, exitCode, oom, now)
 			if rec.State == "STOPPED" {
-				toReport = append(toReport, s.buildReport(rec, true))
-				delete(s.records, instID)
+				if req := s.finishStoppedLocked(instID, rec); req != nil {
+					toReport = append(toReport, req)
+				}
 			} else {
 				toReport = append(toReport, s.buildReport(rec, false))
 			}
@@ -794,6 +1164,10 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 		}
 		prevState := rec.State
 		statusCode, probeMS, probeErr := s.probeLoopback(ctx, rec.HostPort, prof.HealthPath, time.Duration(prof.HealthTimeoutS)*time.Second)
+		if probeErr != nil && ctx.Err() != nil {
+			// Cancelled by emergency stop; not a health signal.
+			continue
+		}
 		rec.LastProbeAtMS = nowMS
 		ms := uint32(max(probeMS, 0))
 		rec.LastProbeMS = &ms
@@ -812,7 +1186,7 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 			} else {
 				ps := int32(0)
 				rec.LastProbeStatus = &ps
-				rec.LastDiagnostic = s.sanitizeDiag("health probe error: " + probeErr.Error())
+				rec.LastDiagnostic = probeDiagnostic(probeErr)
 			}
 			graceElapsed := nowMS-rec.StartedAtMS >= int64(prof.StartupGraceS)*1000
 			if rec.State == "STARTING" && !graceElapsed {
@@ -828,9 +1202,12 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 
 	_ = s.saveJournalLocked()
 
-	// Send status reports (queueing any transient failures for reconnect).
+	// Send status reports. After the first transient failure the Controller is
+	// treated as unreachable for this pass and the rest are queued unsent, so a
+	// partition never holds s.mu for one RPC timeout per report.
+	offline := s.Client == nil
 	for _, req := range toReport {
-		if s.Client == nil {
+		if offline {
 			_ = s.enqueueReportLocked(req)
 			continue
 		}
@@ -839,44 +1216,53 @@ func (s *ServiceSupervisor) Step(ctx context.Context) bool {
 		cancel()
 		if err != nil {
 			if s.authDenied(err) {
+				// s.mu is held: use the locked teardown, never EmergencyStop.
+				_ = s.emergencyStopLocked(context.Background(), diagRevoked, false)
 				if s.OnDenied != nil {
 					s.OnDenied()
 				}
 				return true
 			}
-			_ = s.enqueueReportLocked(req)
+			if transient(err) || ctx.Err() != nil {
+				offline = true
+				_ = s.enqueueReportLocked(req)
+				continue
+			}
+			slog.Warn("dropping rejected service report", "instance", req.InstanceId, "code", status.Code(err).String())
 			continue
 		}
 		if rec, ok := s.records[req.InstanceId]; ok {
 			rec.LastReportedState = scheduler.ServiceState(req.State)
 			rec.LastReportedRestart = req.RestartCount
 		}
-		if resp.GetDesiredState() == pb.ServiceDesiredState_SERVICE_DESIRED_STATE_STOPPED {
-			if rec, ok := s.records[req.InstanceId]; ok {
-				if rec.ContainerID != "" {
-					_ = s.Runtime.StopAndRemove(ctx, rec.ContainerID)
-				}
-				delete(s.records, req.InstanceId)
-				confirmed := true
-				diag := "service stopped on controller command"
-				stopReq := &pb.ReportServiceStatusRequest{
-					ServiceId:        req.ServiceId,
-					InstanceId:       req.InstanceId,
-					Generation:       req.Generation,
-					State:            pb.ServiceState_SERVICE_STATE_STOPPED,
-					RestartCount:     req.RestartCount,
-					ConfirmedStopped: &confirmed,
-					Diagnostic:       &diag,
-				}
-				callCtx2, cancel2 := context.WithTimeout(ctx, rpcTimeout)
-				if _, err2 := s.Client.ReportServiceStatus(callCtx2, stopReq); err2 != nil {
-					_ = s.enqueueReportLocked(stopReq)
-				}
-				cancel2()
+		if resp.GetDesiredState() != pb.ServiceDesiredState_SERVICE_DESIRED_STATE_STOPPED {
+			continue
+		}
+		rec, ok := s.records[req.InstanceId]
+		if !ok {
+			continue
+		}
+		if rec.DesiredState != localTombstone {
+			rec.tombstone("service stopped on controller command")
+		}
+		if rec.ContainerID != "" {
+			if err := s.Runtime.StopAndRemove(ctx, rec.ContainerID); err != nil {
+				slog.Error("failed to stop service container", "instance", req.InstanceId, "error", err.Error())
+				continue
 			}
+			rec.ContainerID = ""
+		}
+		if stopReq := s.finishStoppedLocked(req.InstanceId, rec); stopReq != nil {
+			// Flushed at the start of the next pass.
+			_ = s.enqueueReportLocked(stopReq)
 		}
 	}
 	_ = s.saveJournalLocked()
+
+	if s.Drain && syncOK && len(synced) == 0 && len(s.records) == 0 && len(s.orphans) == 0 && len(s.pending) == 0 && s.discovered {
+		slog.Info("service drain complete; no managed services remain")
+		return true
+	}
 	return false
 }
 

@@ -374,55 +374,61 @@ func TestStep13SchemaUpgradeFrom1To8(t *testing.T) {
 	must(t, err)
 	defer admin.Close(ctx)
 
-	schema := fmt.Sprintf("fabric_s13_mig_%d", time.Now().UnixNano())
-	_, err = admin.Exec(ctx, "CREATE SCHEMA "+schema)
-	must(t, err)
-	defer func() { _, _ = admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") }()
+	for _, startVer := range []int{1, 7} {
+		t.Run(fmt.Sprintf("schema_%d_to_8", startVer), func(t *testing.T) {
+			schema := fmt.Sprintf("fabric_s13_mig_%d_%d", startVer, time.Now().UnixNano())
+			_, err := admin.Exec(ctx, "CREATE SCHEMA "+schema)
+			must(t, err)
+			defer func() { _, _ = admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") }()
 
-	u, err := url.Parse(base)
-	must(t, err)
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
-	dsn := u.String()
+			u, err := url.Parse(base)
+			must(t, err)
+			q := u.Query()
+			q.Set("search_path", schema)
+			u.RawQuery = q.Encode()
+			dsn := u.String()
 
-	conn, err := pgx.Connect(ctx, dsn)
-	must(t, err)
-	defer conn.Close(ctx)
+			conn, err := pgx.Connect(ctx, dsn)
+			must(t, err)
+			defer conn.Close(ctx)
 
-	// Explicitly apply 001..007 first to simulate a live Step 12 schema 7 database.
-	_, err = conn.Exec(ctx, "CREATE TABLE fabric_schema (version integer PRIMARY KEY)")
-	must(t, err)
-	for v := 1; v <= 7; v++ {
-		sqlBytes, rerr := os.ReadFile(fmt.Sprintf("../../internal/store/%03d.sql", v))
-		must(t, rerr)
-		_, err = conn.Exec(ctx, string(sqlBytes))
-		must(t, err)
-		_, err = conn.Exec(ctx, "INSERT INTO fabric_schema VALUES ($1)", v)
-		must(t, err)
-	}
-	// Seed a pre-existing device and job.
-	_, err = conn.Exec(ctx, "INSERT INTO devices(id,owner,name,fingerprint,expires) VALUES(nextval('worker_ids'),'owner','legacy',decode('01','hex'),clock_timestamp()+interval '1 day')")
-	must(t, err)
+			_, err = conn.Exec(ctx, "CREATE TABLE fabric_schema (version integer PRIMARY KEY)")
+			must(t, err)
+			for v := 1; v <= startVer; v++ {
+				sqlBytes, rerr := os.ReadFile(fmt.Sprintf("../../internal/store/%03d.sql", v))
+				must(t, rerr)
+				_, err = conn.Exec(ctx, string(sqlBytes))
+				must(t, err)
+				_, err = conn.Exec(ctx, "INSERT INTO fabric_schema VALUES ($1)", v)
+				must(t, err)
+			}
+			_, err = conn.Exec(ctx, "INSERT INTO devices(id,owner,name,fingerprint,expires) VALUES(nextval('worker_ids'),'owner','legacy',decode('01','hex'),clock_timestamp()+interval '1 day')")
+			must(t, err)
 
-	st, err := store.Open(ctx, dsn)
-	must(t, err)
-	defer st.Close()
+			st, err := store.Open(ctx, dsn)
+			must(t, err)
+			defer st.Close()
 
-	var maxVer int
-	must(t, conn.QueryRow(ctx, "SELECT max(version) FROM fabric_schema").Scan(&maxVer))
-	equal(t, maxVer, 8)
+			var maxVer int
+			must(t, conn.QueryRow(ctx, "SELECT max(version) FROM fabric_schema").Scan(&maxVer))
+			equal(t, maxVer, 8)
 
-	// Verify unique partial indexes exist and legacy device is preserved.
-	var devCount int
-	must(t, conn.QueryRow(ctx, "SELECT count(*) FROM devices").Scan(&devCount))
-	equal(t, devCount, 1)
+			var devCount int
+			must(t, conn.QueryRow(ctx, "SELECT count(*) FROM devices").Scan(&devCount))
+			equal(t, devCount, 1)
 
-	for _, idx := range []string{"idx_service_instances_live_service", "idx_service_instances_live_port", "idx_service_health_events_service"} {
-		var exists bool
-		must(t, conn.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname=$1 AND indexname=$2)", schema, idx).Scan(&exists))
-		if !exists {
-			t.Fatalf("missing index %s after 7->8 migration", idx)
-		}
+			for _, idx := range []string{"idx_service_instances_live_service", "idx_service_instances_live_port", "idx_service_health_events_service"} {
+				var exists bool
+				must(t, conn.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname=$1 AND indexname=$2)", schema, idx).Scan(&exists))
+				if !exists {
+					t.Fatalf("missing index %s after %d->8 migration", idx, startVer)
+				}
+			}
+			var hasDispatchedAt bool
+			must(t, conn.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='service_instances' AND column_name='dispatched_at')", schema).Scan(&hasDispatchedAt))
+			if !hasDispatchedAt {
+				t.Fatalf("missing dispatched_at column after %d->8 migration", startVer)
+			}
+		})
 	}
 }

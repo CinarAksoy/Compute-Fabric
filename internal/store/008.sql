@@ -46,6 +46,7 @@ CREATE TABLE service_instances (
     last_probe_ms integer,
     last_diagnostic text,
     last_reported_at timestamptz,
+    dispatched_at timestamptz,
     backoff_until timestamptz,
     created_at timestamptz NOT NULL,
     updated_at timestamptz NOT NULL,
