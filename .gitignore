@@ -40,3 +40,11 @@ apps/dashboard/dist/
 
 # Reproducible release bundles (built out-of-tree or under dist/release/)
 dist/
+
+# SDK build artifacts, caches, and dev dependencies
+sdk/typescript/node_modules/
+sdk/typescript/dist/
+sdk/python/*.egg-info/
+sdk/python/build/
+**/__pycache__/
+*.pyc

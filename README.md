@@ -187,6 +187,7 @@ One root `go.mod` builds all 13 Go executables alongside the embedded React dash
 | `cmd/{sum,gpu_demo,batch,inventory,service_demo}` | Trusted allowlisted CPU, NVIDIA CUDA PTX, cooperative checkpoint, snapshot inventory, and private HTTP service workloads |
 | `internal/` | 18 private Go packages (`artifact`, `buildinfo`, `checkpoint`, `client`, `dashboard`, `demo`, `execution`, `gotest`, `identity`, `localcontrol`, `localstate`, `policy`, `scheduler`, `store`, `telemetry`, `transport`, `worker`, `workspace`) |
 | `apps/dashboard/` & `apps/tray/` | React 19 + TypeScript + Vite Owner Web Dashboard SPA and platform-neutral tray presenter/icons |
+| `sdk/python/` & `sdk/typescript/` | Zero-runtime-dependency Python 3.10+ SDK (with Go-compatible `compute_fabric.checkpoint`) and strict ESM TypeScript SDK (Node 24) over `OpenAPI v1.8.0` ([ADR-014](docs/adr/0014-python-and-typescript-sdks.md)) |
 | `integrations/mcp/` | MCP server implementation, strict tool schemas, automatic compute selection, and durable operation journal |
 | `api/v1/openapi.yaml` & `proto/` | Versioned HTTP OpenAPI 3.1 contract (`v1.8.0`) and gRPC `WorkerService` protobuf definitions |
 | `deploy/` | Reproducible release builders (`deploy/release/`), non-elevated Windows/Linux installers (`deploy/installer/`), and Oracle ARM64 Docker Compose stack (`deploy/oracle-step4/`) |
@@ -219,7 +220,7 @@ One root `go.mod` builds all 13 Go executables alongside the embedded React dash
 | **CLI, HTTP & MCP** | [Client Interfaces](docs/interfaces.md) · [Agent Client & MCP Guide](docs/agent-client.md) · [OpenAPI v1.8.0](api/v1/openapi.yaml) · [Worker Protobuf](proto/fabric/worker/v1/worker.proto) · [Controller v1 Contract](docs/contracts/controller-v1.md) |
 | **Development & Releases** | [Development, Testing & Release Guide](docs/development.md) · [Contributor Guidelines](CLAUDE.md) |
 | **Benchmarks & Beta** | [Phase 5 Benchmark Baseline](docs/benchmarks/phase5-baseline.md) · [Delivery & Beta Gates](docs/roadmap.md) · [External Beta Feedback Template](docs/templates/beta-feedback.md) |
-| **Design & ADRs** | [Product Design](docs/product.md) · [ADR-001](docs/adr/0001-controller-and-worker-boundaries.md)–[ADR-013](docs/adr/0013-linux-worker-job-runner-and-overflow.md) · [Original Turkish Design v1.0 (PDF)](Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf) |
+| **Design & ADRs** | [Product Design](docs/product.md) · [ADR-001](docs/adr/0001-controller-and-worker-boundaries.md)–[ADR-014](docs/adr/0014-python-and-typescript-sdks.md) · [Original Turkish Design v1.0 (PDF)](Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf) |
 
 ---
 

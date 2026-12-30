@@ -108,6 +108,7 @@ The console prints a one-time launch URL (`http://127.0.0.1:18080/#launch=<token
 
 ## 5. Optional next steps
 
+- **Python & TypeScript SDKs:** integrate directly over `OpenAPI v1.8.0` using Step 16's `client.json` profile with zero mandatory runtime dependencies via `sdk/python/` (`Client.from_profile()`, plus Go-compatible `compute_fabric.checkpoint`) and `sdk/typescript/` (`FabricClient.fromProfile()`) — see [interfaces.md](interfaces.md#programmatic-sdks-python-typescript-and-go) and [ADR-014](adr/0014-python-and-typescript-sdks.md).
 - **Coding-agent MCP integration:** configure `fabric-mcp` using [agent-client.md](agent-client.md) (12 bounded tools; human approvals stay outside MCP).
 - **Private Docker services (`service-demo`) & `go-test` containers:** follow Sections 7–8 of [worker-local.md](worker-local.md).
 - **External beta testing:** copy [beta-feedback.md](templates/beta-feedback.md) to collect structured setup timing, repeat-usage, and trust feedback.

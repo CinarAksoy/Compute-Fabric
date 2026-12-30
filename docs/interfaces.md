@@ -96,8 +96,58 @@ MCP excludes shell execution, arbitrary file reads, profile editing, and human a
    - Agent calls `fabric_prepare_snapshot({"project_alias":"calc-demo","operation_id":"snap-2"})` -> returns distinct `snapshot_id: "S5"` reusing unchanged blobs.
    - Agent submits `fabric_submit_tests({"project_alias":"calc-demo","operation_id":"run-2","snapshot_id":"S5",...})` -> `job_id: "J16"` -> `fabric_get_test_report({"job_id":"J16"})` confirms `classification: "PASSED"` while `J15` remains retrievable.
 
-## Planned SDKs
+## Programmatic SDKs (Python, TypeScript, and Go)
 
-Standalone Python and TypeScript SDKs remain planned for a later phase. Go clients use [`internal/client.AgentClient`](../internal/client/agent.go).
+Governed by [ADR-014](adr/0014-python-and-typescript-sdks.md). Both standalone SDKs cover the full `OpenAPI v1.8.0` surface with zero mandatory third-party runtime dependencies, strict HTTPS + pinned-CA TLS verification, Step 16 `client.json` profile loading, live token-file reload, secret-redacted errors, canonical snapshot exclusions, and SHA-256-verified artifact downloads.
+
+### Python SDK (`sdk/python/`)
+
+- Zero mandatory third-party runtime dependencies (Python 3.10+ stdlib `http.client` + `ssl`); compatible with `python -m unittest discover`, `pytest`, and `pip install -e sdk/python`.
+- Includes `compute_fabric.checkpoint.CheckpointHelper` wire-compatible with Go [`internal/checkpoint`](../internal/checkpoint/checkpoint.go) (`ExitCodeCheckpointed = 75`, canonical manifests, atomic segment publication).
+
+```python
+from compute_fabric import Client
+
+with Client.from_profile() as client:
+    devices = client.list_devices()
+    sub = client.submit_job({
+        "command_id": "sum",
+        "arguments": ["1", "100"],
+        "workspace_id": "demo",
+        "requirements": {"logical_cpu_cores": 1, "memory_mib": 64, "os": "ANY", "architecture": "ANY"},
+        "timeout_seconds": 60,
+        "retry_policy": {"max_execution_attempts": 1, "retry_on_failure": False, "retry_on_loss": False},
+    })
+    job = client.wait_job(sub.job_id, poll_interval=0.5, timeout=60.0)
+    print(job.state, job.stdout_text.strip())
+```
+
+Runnable examples: [sum_job.py](../sdk/python/examples/sum_job.py) and [checkpoint_batch.py](../sdk/python/examples/checkpoint_batch.py).
+
+### TypeScript SDK (`sdk/typescript/`)
+
+- Strict ESM TypeScript (`"strict": true`, `"noUncheckedIndexedAccess": true`, `"dependencies": {}`) over Node 20+/24 built-in `node:https` with per-client `https.Agent({ ca, rejectUnauthorized: true })` (never mutating `NODE_EXTRA_CA_CERTS`).
+
+```ts
+import { FabricClient, decodeOutputText } from "@compute-fabric/sdk";
+
+const client = FabricClient.fromProfile();
+try {
+  const sub = await client.submitJob({
+    command_id: "sum",
+    arguments: ["1", "100"],
+    workspace_id: "demo",
+    requirements: { logical_cpu_cores: 1, memory_mib: 64, os: "ANY", architecture: "ANY" },
+    timeout_seconds: 60,
+    retry_policy: { max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false },
+  });
+  const job = await client.waitJob(sub.job_id, { pollIntervalMs: 500, timeoutMs: 60_000 });
+  console.log(job.state, decodeOutputText(job.latest_attempt?.result?.stdout).trim());
+} finally {
+  client.close();
+}
+```
+
+Runnable example: [sum-job.ts](../sdk/typescript/examples/sum-job.ts). Go clients continue using [`internal/client.AgentClient`](../internal/client/agent.go).
 
 Source: [Turkish design v1.0](../Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf), pp. 8–10, 13.
