@@ -2,7 +2,7 @@
 
 Compute Fabric is a self-hosted distributed compute platform implemented as a single Go module (`cmd/` + `internal/` + `apps/tray/` + `integrations/mcp/`) paired with an embedded React + TypeScript + Vite Owner Web Dashboard (`apps/dashboard/` -> `internal/dashboard/dist/`). Its architecture is engineered around one non-negotiable invariant: **the local machine owner always retains priority and offline stop authority, even during a Controller outage or network partition.**
 
-All major architectural boundaries are recorded in [ADR-001](adr/0001-controller-and-worker-boundaries.md) through [ADR-012](adr/0012-desktop-tray-and-local-owner-control.md), and the wire contracts live in [OpenAPI v1.8.0](../api/v1/openapi.yaml) and [worker.proto](../proto/fabric/worker/v1/worker.proto).
+All major architectural boundaries are recorded in [ADR-001](adr/0001-controller-and-worker-boundaries.md) through [ADR-015](adr/0015-checkpoint-migration-and-replay-eval.md), the step-by-step delivery history (Phases 1–6 · Steps 1–19) is tracked in [roadmap.md](roadmap.md) and [phase-6.md](phase-6.md), and the wire contracts live in [OpenAPI v1.9.0](../api/v1/openapi.yaml) and [worker.proto](../proto/fabric/worker/v1/worker.proto) (`19` unary mTLS RPCs).
 
 ---
 
@@ -19,10 +19,10 @@ flowchart TB
   end
 
   subgraph ControlPlane["Controller (cmd/controller · Linux ARM64/AMD64 or Windows)"]
-    HTTP["HTTPS v1.8.0 API\nTLS 1.3 · Hot-Reloaded callers.json"]
-    GRPC["mTLS gRPC WorkerService\n15 Unary RPCs · Ed25519 Client Certs"]
+    HTTP["HTTPS v1.9.0 API\nTLS 1.3 · Hot-Reloaded callers.json"]
+    GRPC["mTLS gRPC WorkerService\n19 Unary RPCs · Ed25519 Client Certs"]
     Sched["Scheduler, Policy & Reconciler\n(1 s expiry loop + TX advisory lock)"]
-    PG[("PostgreSQL 17\nSchema v8 · 17 Tables")]
+    PG[("PostgreSQL 17\nSchema v9 · 21 Tables")]
     Vol[("Artifact Volume\nOpaque Content-Addressed Blobs")]
     HTTP --> Sched
     GRPC --> Sched
@@ -56,9 +56,9 @@ flowchart TB
 
 | Binary | Responsibility |
 | --- | --- |
-| `cmd/controller` | Single-process Control Plane: TLS 1.3 HTTPS API (`OpenAPI v1.8.0`), mTLS gRPC `WorkerService` (15 unary RPCs), PostgreSQL schema v8 store, scheduler, 1-second lease/service/session reconciler, artifact volume manager, and admin subcommands (`issue-token`, `inspect-token`, `revoke-token`, `revoke-device`, `verify-storage`). |
-| `cmd/worker` | Compute daemon & offline owner-control CLI (`enroll`, `start`, `stop`, `status`, `pause`, `resume`, `policy`, `version`). Enforces local owner priority, monotonic lease deadlines, Job Object supervision, cooperative checkpoints, snapshot staging, container runs, and isolated private services. |
-| `cmd/fabric` | Owner CLI: guided onboarding (`fabric init client|worker`), device discovery, job lifecycle (`run`, `retry`, `jobs`, `job`, `pause`, `resume`, `cancel`), human approvals (`approvals`), agent sessions (`sessions`), private services (`services`), monitoring (`monitor`), and audit queries (`audit`). |
+| `cmd/controller` | Single-process Control Plane: TLS 1.3 HTTPS API (`OpenAPI v1.9.0`), mTLS gRPC `WorkerService` (`19` unary RPCs), PostgreSQL schema `v9` store (`21` tables), scheduler, 1-second lease/service/session reconciler, artifact & durable checkpoint volume manager, deterministic zero-side-effect replay evaluator, and admin subcommands (`issue-token`, `inspect-token`, `revoke-token`, `revoke-device`, `verify-storage`). |
+| `cmd/worker` | Compute daemon & offline owner-control CLI (`enroll`, `start`, `stop`, `status`, `pause`, `resume`, `policy`, `version`). Enforces local owner priority, monotonic lease deadlines, Windows Job Object & Linux process-group/cgroup-v2 supervision, cooperative & portable checkpoints, snapshot staging, container runs, and isolated private services. |
+| `cmd/fabric` | Owner CLI: guided onboarding (`fabric init client|worker`), device discovery, job lifecycle (`run`, `retry`, `jobs`, `job`, `pause`, `resume`, `cancel`), human approvals (`approvals`), agent sessions (`sessions`), private services (`services`), replay evaluation (`eval`), monitoring (`monitor`), and audit queries (`audit`). |
 | `cmd/fabric-dashboard` | Loopback-only Go BFF embedding the compiled React/Vite SPA (`internal/dashboard/dist/`). Holds Controller credentials server-side, authenticates browsers via a one-time `#launch=<token>` exchange into an `HttpOnly; SameSite=Strict` cookie + CSRF token, and exposes optional same-host `--worker-state` controls. |
 | `cmd/fabric-tray` | Pure-Go zero-CGO native Windows system tray (`-H=windowsgui`) built over platform-neutral `apps/tray/` presenter/icons and `internal/localcontrol/` files. Opens zero network ports. |
 | `cmd/fabric-mcp` | Local stdio MCP server exposing 12 strictly bounded tools (`integrations/mcp/`) with out-of-repo owner config, durable operation journal, automatic compute selection, and prompt-injection output tagging. |
@@ -73,10 +73,10 @@ flowchart TB
 | `internal/transport` | HTTPS router, strict JSON validation, trace/request ID correlation, structured JSON stderr logs, mTLS gRPC `WorkerAuth` interceptor, and `WorkerService` RPC handlers. |
 | `internal/identity` | Hot-reloading `callers.json` (`ReloadableCallers`), static vs delegated caller policy enforcement, 18 granular scopes, Ed25519 CSR verification, and 30-day `urn:fabric:worker:W<n>` certificate issuance. |
 | `internal/scheduler` | Pure scheduling rules, canonical `JobSpec` normalization & SHA-256 fingerprinting, capability/GPU/checkpoint/workspace/container/service matching, capacity subtraction, retry & fencing semantics. |
-| `internal/store` | PostgreSQL 17 `pgx/v5` pool (max 8 connections), embedded migrations (`001.sql`–`008.sql`, schema version `8`), transaction advisory lock serialization, atomic assignment/checkpoint/artifact/approval/session/service transitions, and storage integrity verification. |
+| `internal/store` | PostgreSQL 17 `pgx/v5` pool (max 8 connections), embedded migrations (`001.sql`–`009.sql`, schema version `9`, `21` tables), transaction advisory lock serialization, atomic assignment/checkpoint/artifact/approval/session/service/replay transitions, and storage integrity verification. |
 | `internal/artifact` | Persistent content-addressed blob & staging volume (`FABRIC_ARTIFACT_DIR`) with opaque storage keys, atomic publish, and reader pinning against concurrent cleanup. |
 | `internal/worker` | Worker orchestration loop: heartbeats, claim/accept/renew/report state machine, cooperative checkpoint coordination, workspace staging/artifact upload, `ServiceSupervisor`, and local-control poller (`200 ms`). |
-| `internal/execution` | Host process runner (`Windows Job Objects` with `KILL_ON_JOB_CLOSE`; non-Windows stub blocked), Docker `ContainerRunner` (`go-test` v1), and `ServiceRunner` (dedicated ICC-disabled bridge, `127.0.0.1` loopback bind). |
+| `internal/execution` | Host process runner (`Windows Job Objects` with `KILL_ON_JOB_CLOSE`; Linux process-group + optional delegated cgroup v2 supervisor in `runner_linux.go`), Docker `ContainerRunner` (`go-test` v1), and `ServiceRunner` (dedicated ICC-disabled bridge, `127.0.0.1` loopback bind). |
 | `internal/policy` | Owner-idle gate (`IdleGate`, hysteresis/cooldowns, active console check) and local policy evaluation (quiet hours, foreground executable exclusions). |
 | `internal/telemetry` | Hardware & privacy-preserving activity probes: Windows `GetLastInputInfo` + active console session check, optional foreground `.exe` basename guard, CPU/RAM resources, and NVIDIA NVML GPU inventory. |
 | `internal/localcontrol` | Owner-ACL local control files (`status.json`, `pause`, `stop`, `policy.json`), PID + freshness liveness verification, emergency-stop confirmation, and fail-closed `policy.json` validation. |
@@ -91,7 +91,7 @@ flowchart TB
 
 ---
 
-## 3. Authoritative Data Model (PostgreSQL Schema v8)
+## 3. Authoritative Data Model (PostgreSQL Schema v9 · 21 Tables)
 
 PostgreSQL is the single durable writer for all coordination state. All mutable transitions acquire a PostgreSQL transaction advisory lock and sample `clock_timestamp()` under the lock, while unique constraints independently enforce idempotency and live reservations.
 
@@ -105,9 +105,10 @@ PostgreSQL is the single durable writer for all coordination state. All mutable 
 | `006.sql` | `approvals` (`approval_ids`), cancellation & `project_alias` columns | Delegated MCP identities, explicit job cancellation, single-use human approvals |
 | `007.sql` | `agent_sessions`, `job_telemetry`, `agent_session_usage` (`agent_session_ids`), `session_id`/`trace_id` correlation | Durable agent sessions (`AS<n>`), end-to-end trace correlation, p50/p95 monitoring |
 | `008.sql` | `services`, `service_instances`, `service_health_events`, `service_controls` (`service_ids`, `service_instance_ids`) | Owner-controlled private service registry, health probes, bounded restarts, capacity reservation |
+| `009.sql` | `checkpoint_uploads`, `checkpoint_upload_blobs`, `checkpoint_blobs`, `replay_evaluations` (`checkpoint_upload_ids`, `replay_evaluation_ids`), portable checkpoint & `migrated_from_device` columns | Durable content-addressed cross-device checkpoint migration (`checkpoint_version = 2`) and deterministic zero-side-effect replay/evaluation (`POST /v1/replays`, `fabric eval`) |
 
 > [!NOTE]
-> Step 14 (`OpenAPI v1.8.0`: `GET /v1/jobs`, `jobs:admin`, `compute_ms`), Step 15 (Desktop Tray & offline local controls), and Step 16 (installer, `fabric init`, benchmarks) all run cleanly on schema version `8` with zero database migrations.
+> Steps 14–18 (Owner Web Dashboard, Desktop Tray, guided installer & benchmarks, native Linux Worker runner, and zero-dependency Python/TypeScript SDKs) ran cleanly on schema version `8`; Step 19 introduced additive migration `009.sql` (`schema 9`), `OpenAPI v1.9.0`, and `4` checkpoint-blob RPCs (`19` unary RPCs total on `WorkerService`). See [roadmap.md](roadmap.md) and [phase-6.md](phase-6.md) for the complete Step 1–19 verification history.
 
 ---
 
@@ -180,6 +181,8 @@ stateDiagram-v2
 - [Security Architecture, Trust Boundaries & Privacy Model](security-and-privacy.md)
 - [Owner Web Dashboard & Desktop Tray Guide](dashboard-and-tray.md)
 - [Configuration, Binaries & Scopes Reference](configuration.md)
-- [Controller v1 Wire Contract](contracts/controller-v1.md) & [OpenAPI v1.8.0](../api/v1/openapi.yaml)
+- [Controller v1 Wire Contract](contracts/controller-v1.md) & [OpenAPI v1.9.0](../api/v1/openapi.yaml)
+- [Delivery Roadmap & Step 1–19 Verification History](roadmap.md) & [Phase 6 Overview](phase-6.md)
+- [Phase 5 Reproducible Benchmark Baseline](benchmarks/phase5-baseline.md)
 - [Development, Testing & Release Guide](development.md)
 - [Original Turkish Product & Technical Design v1.0](../Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf)

@@ -103,7 +103,7 @@ Every PostgreSQL test creates an isolated temporary schema, runs migrations clea
 `tests/contracts/validate_step1.py` validates:
 - OpenAPI 3.1 schema syntax and all published HTTP examples in [api/v1/openapi.yaml](../api/v1/openapi.yaml)
 - Enrollment CSR, Ed25519 signature, URI SAN, and 30-day certificate validity examples
-- Protobuf compilation (`proto/fabric/worker/v1/worker.proto`), all 15 `WorkerService` RPCs, and all `textproto` examples in [controller-v1.md](contracts/controller-v1.md)
+- Protobuf compilation (`proto/fabric/worker/v1/worker.proto`), all 19 `WorkerService` RPCs, and all `textproto` examples in [controller-v1.md](contracts/controller-v1.md)
 - Cross-contract enum and worked-example parity between HTTP JSON and Protobuf
 - Every local Markdown link in `*.md` and `docs/**/*.md`
 
@@ -205,3 +205,6 @@ Major protocol, security, and runtime boundaries are tracked under `docs/adr/`:
 | [ADR-010](adr/0010-private-service-registry-and-health.md) | Private service registry, health checks, and lifecycle isolation |
 | [ADR-011](adr/0011-owner-web-dashboard-and-bff.md) | Owner web dashboard, loopback BFF, and `jobs:admin` |
 | [ADR-012](adr/0012-desktop-tray-and-local-owner-control.md) | Pure-Go desktop tray, offline local controls, and privacy boundary |
+| [ADR-013](adr/0013-linux-worker-job-runner-and-overflow.md) | Native Linux Worker job runner and Windows ↔ Linux overflow |
+| [ADR-014](adr/0014-python-and-typescript-sdks.md) | Zero-dependency Python and TypeScript SDKs |
+| [ADR-015](adr/0015-checkpoint-migration-and-replay-eval.md) | Cross-device checkpoint migration and deterministic zero-side-effect replay/eval |

@@ -2,7 +2,7 @@
 
 Compute Fabric is a self-hosted distributed compute platform for scheduling batch jobs, isolated container test runs, coding-agent workloads, and private services across personal computers and self-hosted servers. **The local computer owner always has priority.**
 
-Phases 1–5 software milestones (Steps 1–16) are implemented on PostgreSQL schema `8`, `OpenAPI v1.8.0`, and 15-RPC gRPC `WorkerService`. Always inspect the current tree before changing contracts or reporting platform status.
+Phases 1–6 software milestones (Steps 1–19) are implemented on PostgreSQL schema `9` (`21` tables), `OpenAPI v1.9.0`, and 19-RPC gRPC `WorkerService`. Always inspect the current tree before changing contracts or reporting platform status.
 
 ## Where to start
 
@@ -12,7 +12,7 @@ Phases 1–5 software milestones (Steps 1–16) are implemented on PostgreSQL sc
 - **Client interfaces (CLI, Dashboard BFF, MCP):** [docs/interfaces.md](docs/interfaces.md) and [docs/agent-client.md](docs/agent-client.md)
 - **Dashboard & native tray controls:** [docs/dashboard-and-tray.md](docs/dashboard-and-tray.md)
 - **Wire contracts:** [docs/contracts/controller-v1.md](docs/contracts/controller-v1.md), [api/v1/openapi.yaml](api/v1/openapi.yaml), and [proto/fabric/worker/v1/worker.proto](proto/fabric/worker/v1/worker.proto)
-- **Architecture decisions:** [ADR-001](docs/adr/0001-controller-and-worker-boundaries.md) through [ADR-012](docs/adr/0012-desktop-tray-and-local-owner-control.md)
+- **Architecture decisions:** [ADR-001](docs/adr/0001-controller-and-worker-boundaries.md) through [ADR-015](docs/adr/0015-checkpoint-migration-and-replay-eval.md)
 - **Product scope & delivery gates:** [docs/product.md](docs/product.md) and [docs/roadmap.md](docs/roadmap.md)
 
 ## Non-negotiable engineering constraints

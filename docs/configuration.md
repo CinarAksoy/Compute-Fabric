@@ -8,8 +8,8 @@ This reference documents every executable in `cmd/`, every `FABRIC_*` environmen
 
 | Binary | Role | Target Platforms |
 | --- | --- | --- |
-| `controller` (`cmd/controller`) | Control plane: HTTPS v1.8.0 API, mTLS gRPC `WorkerService` (15 RPCs), PostgreSQL schema v8 store, scheduler, lease reconciler, artifact volume, admin subcommands (`issue-token`, `inspect-token`, `revoke-token`, `revoke-device`, `verify-storage`). | Linux (ARM64/AMD64), Windows (AMD64) |
-| `worker` (`cmd/worker`) | Compute node daemon & offline owner-control CLI (`enroll`, `start`, `stop`, `status`, `pause`, `resume`, `policy`, `version`). | Windows AMD64 (verified host runner); Linux ARM64/AMD64 (verified Docker service host; native job runner blocked) |
+| `controller` (`cmd/controller`) | Control plane: HTTPS v1.9.0 API, mTLS gRPC `WorkerService` (19 RPCs), PostgreSQL schema v9 store (21 tables), scheduler, lease reconciler, artifact & checkpoint volume, replay evaluator, admin subcommands (`issue-token`, `inspect-token`, `revoke-token`, `revoke-device`, `verify-storage`). | Linux (ARM64/AMD64), Windows (AMD64) |
+| `worker` (`cmd/worker`) | Compute node daemon & offline owner-control CLI (`enroll`, `start`, `stop`, `status`, `pause`, `resume`, `policy`, `version`). | Windows AMD64 & Linux ARM64/AMD64 (verified native host runners, `DOCKER_LINUX` `go-test`, and private Docker services) |
 | `fabric` (`cmd/fabric`) | Owner CLI: guided onboarding (`init client`, `init worker`), device discovery, job submission/control, approvals, sessions, private services, monitoring, and audit inspection. | Windows AMD64, Linux ARM64/AMD64, macOS ARM64/AMD64 (cross-compiled) |
 | `fabric-dashboard` (`cmd/fabric-dashboard`) | Loopback-only Owner Web Dashboard BFF embedding the compiled React + TypeScript + Vite SPA (`internal/dashboard/dist/`). | Windows AMD64, Linux ARM64/AMD64, macOS ARM64/AMD64 (cross-compiled) |
 | `fabric-tray` (`cmd/fabric-tray`) | Pure-Go, zero-CGO native Windows system tray (`-H=windowsgui`) for offline local Worker control. | Windows AMD64 (non-Windows builds compile with unsupported stub) |
