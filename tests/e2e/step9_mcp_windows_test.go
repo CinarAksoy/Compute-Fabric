@@ -874,7 +874,7 @@ func TestOracleStep9MCPRemoteWorkflow(t *testing.T) {
 		t.Skip("dedicated Oracle Step 9 release opt-in required")
 	}
 	img := step8ImageRef(t)
-	o := &oracle{t: t, key: key, release: release, host: "ubuntu@51.170.38.26", https: port(t), grpc: port(t)}
+	o := &oracle{t: t, key: key, release: release, host: oracleSSHHost(t), https: port(t), grpc: port(t)}
 	o.tunnel(o.https, "18443")
 	o.tunnel(o.grpc, "18444")
 	var err error

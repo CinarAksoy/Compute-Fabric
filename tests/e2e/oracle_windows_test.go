@@ -32,6 +32,15 @@ type oracle struct {
 	client                          *client.HTTP
 }
 
+func oracleSSHHost(t *testing.T) string {
+	t.Helper()
+	host := strings.TrimSpace(os.Getenv("FABRIC_ORACLE_SSH_HOST"))
+	if host == "" {
+		t.Skip("FABRIC_ORACLE_SSH_HOST (e.g. ubuntu@<oracle-host>) is required for Oracle remote tests")
+	}
+	return host
+}
+
 func (o *oracle) ssh(args ...string) *exec.Cmd {
 	base := []string{"-i", o.key, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10"}
 	return exec.Command("ssh", append(base, args...)...)
@@ -186,7 +195,7 @@ func TestOracleStep4(t *testing.T) {
 	if key == "" || release == "" {
 		t.Skip("dedicated Oracle deployment opt-in required")
 	}
-	o := &oracle{t: t, key: key, release: release, host: "ubuntu@51.170.38.26", https: port(t), grpc: port(t)}
+	o := &oracle{t: t, key: key, release: release, host: oracleSSHHost(t), https: port(t), grpc: port(t)}
 	o.tunnel(o.https, "18443")
 	o.tunnel(o.grpc, "18444")
 	var err error

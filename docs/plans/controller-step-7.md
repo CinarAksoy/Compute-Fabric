@@ -118,7 +118,7 @@ The coding agent selects files within an authorized project root, including appr
   - `batch.exe`: `a54281b462b0e1e34f3e9b6b176e20e2b390e15af6bef3d1924d22abd9d0a526`
   - `inventory.exe`: `67b9f4b39f3bee77d08d2f33e7ccd4b2742b81019b66cbc218afe33c008334ad`
   - `process.exe`: `51c65aca7452650ca098c9ef5d34530c9c3010827193e59f6ef61a7cc663a82b`
-- Oracle pre-upgrade & rollback verification on `ubuntu@51.170.38.26` (`~/compute-fabric-step4`):
+- Oracle pre-upgrade & rollback verification on `ubuntu@<oracle-host>` (`~/compute-fabric-step4`):
   - Verified `0` live attempts, snapshotted all 11 existing jobs, captured `backups/pre-step7.dump`, `backups/controller.pre-step7`, and `backups/compose.yaml.pre-step7`, built `compute-fabric-step4-controller:step7` (`sha256:218175ddb24a11b32f7d84fd70660b9b5393375849f1cb5ddd4e405de6a15560`).
   - Isolated migration check (`fabric_step7_precheck`): restored dump, ran `:step7` migration -> `PRECHECK_SCHEMA=4`, `PRECHECK_DIFF=IDENTICAL`, dropped temp DB.
   - Isolated rollback check (`fabric_step7_rollback`): restored dump, ran `:step6` image -> `ROLLBACK_SCHEMA=3`, `ROLLBACK_DIFF=IDENTICAL`, dropped temp DB.

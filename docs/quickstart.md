@@ -5,14 +5,42 @@ Get a first-time owner client and Windows Worker enrolled in under **5 minutes**
 > [!NOTE]
 > The installers run strictly as a standard, non-elevated user and write secrets/identities with owner-only ACLs (`%LOCALAPPDATA%\ComputeFabric\` on Windows, `~/Library/Application Support/ComputeFabric/` on macOS, `${XDG_CONFIG_HOME:-~/.config}/ComputeFabric/` on Linux). Never pass bearer tokens or enrollment tokens as CLI flags.
 
-## 1. Prerequisites and release checksum verification
+## 1. Prerequisites and obtaining a release bundle
 
 You need:
 - A reachable Compute Fabric Controller HTTPS URL, gRPC address, trusted CA PEM file (`ca.pem`), an owner bearer token, and a single-use 43-character Worker enrollment token.
 - Optional: Docker Desktop (WSL2, cgroup v2) for hardened `go-test` containers and private `service-demo` services.
 - Optional: NVIDIA driver with NVML/CUDA for opt-in `gpu_demo` execution (CPU workloads work with no GPU).
 
-Download the release bundle matching your platform together with `SHA256SUMS.txt` (built reproducibly via [build-release.ps1](../deploy/release/build-release.ps1) or [build-release.sh](../deploy/release/build-release.sh)).
+### Option A: Build the release bundle locally from source (works immediately)
+
+If no pre-built binary archive is published on [GitHub Releases](https://github.com/CinarAksoy/Compute-Fabric/releases) yet, build the reproducible release bundle locally with **Go 1.27.5+** (the embedded dashboard SPA in `internal/dashboard/dist/` is already included, so Node.js is only needed if you pass `-RebuildDashboard` / `--rebuild-dashboard`):
+
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/CinarAksoy/Compute-Fabric.git
+cd Compute-Fabric
+.\deploy\release\build-release.ps1
+cd dist\release
+```
+
+**Linux / macOS:**
+
+```sh
+git clone https://github.com/CinarAksoy/Compute-Fabric.git
+cd Compute-Fabric
+./deploy/release/build-release.sh
+cd dist/release
+```
+
+### Option B: Download from GitHub Releases (when published)
+
+When pre-built archives are published on [GitHub Releases](https://github.com/CinarAksoy/Compute-Fabric/releases), download the archive matching your platform together with `SHA256SUMS.txt` into an empty directory.
+
+### Verify checksums and extract
+
+From the directory containing the archive and `SHA256SUMS.txt` (`dist\release` if built locally):
 
 **Windows (PowerShell):**
 
@@ -28,8 +56,8 @@ Expand-Archive -Path $archive -DestinationPath .\compute-fabric-bundle -Force
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS.txt
-# macOS alternative: shasum -a 256 -c SHA256SUMS.txt
-tar -xzf compute-fabric-0.5.0-beta.1-darwin-arm64.tar.gz
+# macOS alternative: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+tar -xzf compute-fabric-0.5.0-beta.1-darwin-arm64.tar.gz   # or linux-amd64 / linux-arm64
 ```
 
 ## 2. Deploy or connect to a Controller

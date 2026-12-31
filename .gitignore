@@ -39,7 +39,7 @@ apps/dashboard/node_modules/
 apps/dashboard/dist/
 
 # Reproducible release bundles (built out-of-tree or under dist/release/)
-dist/
+/dist/
 
 # SDK build artifacts, caches, and dev dependencies
 sdk/typescript/node_modules/

@@ -126,7 +126,7 @@ The owner installs and enables a versioned profile. The agent requests its ID an
   - `batch.exe`: `7af2f3925363763542e96cd395364113137b143861337d7fd75693c4600a05f8`
   - `inventory.exe`: `0e6fd0e7d91a45eaa8a6224feb0e691b6f883408e6279fd1ae00fa7f2849ae5d`
   - `process.exe`: `61950efc1f10ccde02206d9f3f9b162913a7e417c3c6c1a41b59e0c392162e56`
-- Oracle pre-upgrade & rollback verification on `ubuntu@51.170.38.26` (`~/compute-fabric-step4`):
+- Oracle pre-upgrade & rollback verification on `ubuntu@<oracle-host>` (`~/compute-fabric-step4`):
   - Verified `LIVE_ATTEMPTS=0`, snapshotted all `13` existing jobs, captured `backups/pre-step8.dump`, `backups/controller.pre-step8`, and `backups/compose.yaml.pre-step8`, built `compute-fabric-step4-controller:step8` (`sha256:02aea8518e0af168a166848cc859e056679e4597d5cd822637f6f6b0b3844c07`).
   - Isolated migration check (`fabric_step8_precheck`): restored dump, ran `:step8 verify-storage` (`blobs_verified=6`, `snapshots_verified=2`, `artifacts_verified=1`) -> `PRECHECK_SCHEMA=5`, `PRECHECK_DIFF=IDENTICAL`, dropped temp DB.
   - Isolated rollback check (`fabric_step8_rollback`): restored dump, ran `:step7 verify-storage` (`blobs_verified=6`, `snapshots_verified=2`, `artifacts_verified=1`) -> `ROLLBACK_SCHEMA=4`, `ROLLBACK_DIFF=IDENTICAL`, dropped temp DB.

@@ -598,7 +598,7 @@ func TestOracleStep6BatchResume10000(t *testing.T) {
 	if key == "" || release == "" {
 		t.Skip("dedicated Oracle Step 6 deployment opt-in required")
 	}
-	o := &oracle{t: t, key: key, release: release, host: "ubuntu@51.170.38.26", https: port(t), grpc: port(t)}
+	o := &oracle{t: t, key: key, release: release, host: oracleSSHHost(t), https: port(t), grpc: port(t)}
 	o.tunnel(o.https, "18443")
 	o.tunnel(o.grpc, "18444")
 	var err error

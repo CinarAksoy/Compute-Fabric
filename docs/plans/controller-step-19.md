@@ -87,7 +87,7 @@
 ## 19.5 Oracle ARM64 `8 -> 9` Upgrade & Live Windows AMD64 → Oracle Linux ARM64 Migration Trial
 
 - [x] Build the Step 19 release binaries (`linux/arm64` Controller/Worker/CLI/batch, `windows/amd64` Worker/CLI/batch) from a single clean Git revision (`CGO_ENABLED=0 -trimpath -buildvcs=true`) with recorded SHA-256 digests.
-- [x] Upgrade Oracle ARM64 Controller (`51.170.38.26`, `~/compute-fabric-step4`) from `:step14` (schema `8`) to `:step19` (schema `9`) strictly following [controller-oracle.md](../controller-oracle.md):
+- [x] Upgrade Oracle ARM64 Controller (`<oracle-host>`, `~/compute-fabric-step4`) from `:step14` (schema `8`) to `:step19` (schema `9`) strictly following [controller-oracle.md](../controller-oracle.md):
   1. Confirm `0` live attempts; capture paired `backups/pre-step19.dump`, `backups/artifacts-pre-step19.tar.gz`, `backups/controller.pre-step19`, and `backups/callers.json.pre-step19`.
   2. Rehearse isolated schema `8 -> 9` upgrade (`fabric_step19_precheck`) and `:step14` schema `8` rollback (`fabric_step19_rollback`) with paired artifact restore; confirm identical historical job diffs and passing `verify-storage`.
   3. Activate `compute-fabric-step4-controller:step19` (also tagged `:local`) on live schema `9`; confirm `verify-storage`, `0` live attempts, and `project-infinity` healthy.
@@ -132,7 +132,7 @@
   - `tests/contracts/validate_step1.py`: OpenAPI `3.1` (`v1.9.0`) valid (`147` HTTP examples), protobuf compiled (`70` textproto examples covering all `19` RPCs), all cross-contract checks including Step 19 passed, `586` local Markdown links valid.
   - Full Go unit, fault, release, and Worker Step 19 tests (`TestStep19*`), `apps/dashboard` (`19/19` Vitest), Python SDK (`13/13` unit tests incl. `test_cross_device_restore_and_source_device_binding`), TypeScript SDK (`typecheck`, `build`, `8/8` offline Vitest), and offline `fabric eval suite --fixtures tests/eval/fixtures` (`3/3` pass exit `0`; strict policy regression exit `1`) all passed.
   - Disposable PostgreSQL 17 integration suite: `66/66` tests passed, including `TestStep19SchemaUpgradeFrom1To9` (`1 -> 9` and `8 -> 9`), `TestStep19DurableCheckpointMigrationDedupFencingAndTimeline`, `TestStep19LocalAndNonPortablePinningAndQuota`, `TestStep19CheckpointGCAndStorageVerification`, and `TestStep19ReplayIdempotencyIsolationSideEffectsAndDiffs`.
-- **Oracle ARM64 `8 -> 9` upgrade & `:step14` rollback rehearsal (`51.170.38.26`, `~/compute-fabric-step4`):**
+- **Oracle ARM64 `8 -> 9` upgrade & `:step14` rollback rehearsal (`<oracle-host>`, `~/compute-fabric-step4`):**
   - Pre-upgrade paired backups captured with `0` live attempts (`46` terminal jobs, schema `8`): `backups/pre-step19.dump` (`138K`), `backups/artifacts-pre-step19.tar.gz` (`29K`), `backups/controller.pre-step19`, `backups/compose.yaml.pre-step19`, `backups/callers.json.pre-step19`.
   - Isolated rehearsals passed identically: `fabric_step19_precheck` (`:step19`, `GOT_SCHEMA=9`, `verify-storage` `65/12/21/0`, `JOBS_DIFF=IDENTICAL`) and `fabric_step19_rollback` (`:step14`, `GOT_SCHEMA=8`, `verify-storage` `65/12/21`, `JOBS_DIFF=IDENTICAL`).
   - Live activation: `compute-fabric-step4-controller:step19` (also tagged `:local`) running on schema `9`, `0` live attempts, `project-infinity Up 5 days (healthy)`.

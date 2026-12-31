@@ -118,7 +118,7 @@ The example uses a checkpoint after 4,500 records. In normal operation the appli
   - `batch.exe`: `f662ad5d81b313998b22463425bc1398c7c14ceeca8ed90be04b56a4825f11d2`
   - `sum.exe`: `4c3d62e92069727c8fdc9f790ecc18161455a0b3174902f8e781366414807295`
   - `gpu_demo.exe`: `ec1b4b15b0dcaac92f2d8907ee45374729c3712eafe77d297a4c00a5f60aec7c`
-- Oracle pre-upgrade & rollback verification on `ubuntu@51.170.38.26` (`~/compute-fabric-step4`):
+- Oracle pre-upgrade & rollback verification on `ubuntu@<oracle-host>` (`~/compute-fabric-step4`):
   - Verified `0` live attempts, snapshotted all 9 existing jobs, dumped `backups/pre-step6.dump`, backed up `backups/controller.pre-step6`, built `compute-fabric-step4-controller:step6` (manifest `sha256:eaab255b27bb31ce0f3574cc28aee7441878610d396368de7b803353368437b2`).
   - Isolated migration check (`fabric_step6_precheck`): restored dump, ran `:step6` migration -> `PRECHECK_SCHEMA=3`, `PRECHECK_DIFF=IDENTICAL`, dropped temp DB.
   - Isolated rollback check (`fabric_step6_rollback`): restored dump, ran `:step5` image -> `ROLLBACK_SCHEMA=2`, `ROLLBACK_DIFF=IDENTICAL`, dropped temp DB.

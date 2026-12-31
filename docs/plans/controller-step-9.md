@@ -137,5 +137,5 @@ The coding agent discovers the approved Go test profile, captures an authorized 
 - Step 8 Docker regression (`go test -count=1 -v ./tests/e2e -run '^(TestAgentTestFixRerun|TestProfileBoundary)$'`, `109.82 s`, `0` residual Fabric containers):
   - `TestAgentTestFixRerun` (`68.87 s`): PASS.
   - `TestProfileBoundary` (`40.64 s`): PASS.
-- Oracle live trial (2026-12-29, after isolated `fabric_step9_precheck` schema `5 -> 6` migration and `fabric_step9_rollback` `:step8` checks and live `:step9` activation on `51.170.38.26`):
+- Oracle live trial (2026-12-29, after isolated `fabric_step9_precheck` schema `5 -> 6` migration and `fabric_step9_rollback` `:step8` checks and live `:step9` activation on `<oracle-host>`):
   - `go test ./tests/e2e -run '^TestOracleStep9MCPRemoteWorkflow$' -count=1 -v -timeout 8m` (`65.94 s`, `0` skips): **PASS** (`device=W20`, `J19` FAIL `1574 B`, `J20` PASS `1177 B`, `S8` -> `S9` `reused=2`, `audit=14`, `verify-storage` `{"blobs_verified":29,"snapshots_verified":9,"artifacts_verified":15}`).

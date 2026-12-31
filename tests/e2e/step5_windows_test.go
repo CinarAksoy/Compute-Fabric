@@ -48,7 +48,7 @@ func TestOracleStep5CPURegression(t *testing.T) {
 	if key == "" || release == "" {
 		t.Skip("dedicated Oracle deployment opt-in required")
 	}
-	o := &oracle{t: t, key: key, release: release, host: "ubuntu@51.170.38.26", https: port(t), grpc: port(t)}
+	o := &oracle{t: t, key: key, release: release, host: oracleSSHHost(t), https: port(t), grpc: port(t)}
 	o.tunnel(o.https, "18443")
 	o.tunnel(o.grpc, "18444")
 	var err error
@@ -88,7 +88,7 @@ func TestOracleStep5IdleCPU(t *testing.T) {
 	if key == "" || release == "" || os.Getenv("FABRIC_STEP5_IDLE_CPU_TRIAL") != "1" {
 		t.Skip("interactive idle trial opt-in required")
 	}
-	o := &oracle{t: t, key: key, release: release, host: "ubuntu@51.170.38.26", https: port(t), grpc: port(t)}
+	o := &oracle{t: t, key: key, release: release, host: oracleSSHHost(t), https: port(t), grpc: port(t)}
 	o.tunnel(o.https, "18443")
 	o.tunnel(o.grpc, "18444")
 	var err error

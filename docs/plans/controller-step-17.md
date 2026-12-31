@@ -68,7 +68,7 @@
 
 ## 17.5 Live Oracle ARM64 Linux Worker and Windows ↔ Linux Multi-OS Overflow Trial
 
-- [x] Build the Linux ARM64 bundle (`worker`, `sum`, `batch`, `inventory`, `watchdog`, `fabric`) from a clean Git revision and stage it in an isolated temporary directory on Oracle ARM64 (`51.170.38.26`, Ubuntu 22.04.5 LTS, unprivileged `ubuntu` user).
+- [x] Build the Linux ARM64 bundle (`worker`, `sum`, `batch`, `inventory`, `watchdog`, `fabric`) from a clean Git revision and stage it in an isolated temporary directory on Oracle ARM64 (`<oracle-host>`, Ubuntu 22.04.5 LTS, unprivileged `ubuntu` user).
 - [x] Run Go tests natively on Oracle Linux ARM64 (`go test ./internal/execution/... ./internal/telemetry/... ./internal/localcontrol/...` if Go toolchain is present, or cross-compiled `go test -c` test binaries transferred and executed directly on Oracle ARM64!) to measure real Linux `runner_linux_test.go` process-group / cgroup v2 behavior on the target kernel.
 - [x] Enroll a temporary Oracle Linux ARM64 Worker (`W_lin`, capped at `FABRIC_ALLOCATABLE_CPU=2`, `FABRIC_ALLOCATABLE_MEMORY_MIB=1024`, `FABRIC_IDLE_ONLY=false`) against the live `:step14` Oracle Controller (`127.0.0.1:18443` / `127.0.0.1:18444`) and verify all 4 workloads natively on Linux ARM64:
   1. `sum 1 100 -> 5050` (`OS=LINUX, ARCH=ARM64`).

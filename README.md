@@ -10,9 +10,10 @@ Submit batch jobs, isolated Linux container test runs, coding-agent workloads, a
 ![OpenAPI v1.9.0](https://img.shields.io/badge/HTTP%20API-OpenAPI%20v1.9.0-6BA539)
 ![gRPC mTLS](https://img.shields.io/badge/Worker%20RPC-gRPC%20mTLS%20(19%20RPCs)-244C5A)
 ![Status](https://img.shields.io/badge/Status-Phase%206%20Complete%20(Steps%201--19)-success)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > [!NOTE]
-> **Project Status (Phases 1–6 Complete · Steps 1–19):** All 19 planned software steps are implemented and verified across PostgreSQL schema `9`, `OpenAPI v1.9.0`, and the 19-RPC mTLS `WorkerService`, including a live Oracle Cloud ARM64 Controller (`:step19`) with native Linux & Windows Workers, zero-dependency Python & TypeScript SDKs, live cross-OS/cross-architecture (`Windows AMD64 -> Oracle Linux ARM64`) durable checkpoint migration, and deterministic zero-side-effect replay/evaluation (`POST /v1/replays`, `fabric eval`). Tier 2 hardware/interactive trials (physical NVIDIA RTX GPU Step 5, WSL2 concurrent Step 13, interactive browser/taskbar walkthroughs, physical macOS hardware) and the Tier 3 20-tester external beta remain visibly tracked in [roadmap.md](docs/roadmap.md) and [phase-6.md](docs/phase-6.md). The working name and open-source license are still under consideration.
+> **Project Status (Phases 1–6 Complete · Steps 1–19):** All 19 planned software steps are implemented and verified across PostgreSQL schema `9`, `OpenAPI v1.9.0`, and the 19-RPC mTLS `WorkerService`, including a live Oracle Cloud ARM64 Controller (`:step19`) with native Linux & Windows Workers, zero-dependency Python & TypeScript SDKs, live cross-OS/cross-architecture (`Windows AMD64 -> Oracle Linux ARM64`) durable checkpoint migration, and deterministic zero-side-effect replay/evaluation (`POST /v1/replays`, `fabric eval`). Tier 2 hardware/interactive trials (physical NVIDIA RTX GPU Step 5, WSL2 concurrent Step 13, interactive browser/taskbar walkthroughs, physical macOS hardware) and the Tier 3 20-tester external beta remain visibly tracked in [roadmap.md](docs/roadmap.md) and [phase-6.md](docs/phase-6.md). The working name is still under consideration; this repository is licensed under Apache-2.0.
 
 ---
 
@@ -94,8 +95,10 @@ Recorded reproducibly via `cmd/fabric-bench` on `windows/amd64` (`0.5.0-beta.1`,
 Follow [docs/quickstart.md](docs/quickstart.md) for checksum verification (`SHA256SUMS.txt`) and full walkthroughs. On Windows (PowerShell, non-elevated):
 
 ```powershell
-# 1. Install binaries from a verified release bundle into %LOCALAPPDATA%\ComputeFabric\bin
-.\install-windows.ps1 -AddToPath -CreateShortcuts
+# 1. Build (or download from GitHub Releases) and extract the Windows bundle, then install into %LOCALAPPDATA%\ComputeFabric\bin
+.\deploy\release\build-release.ps1
+Expand-Archive -Path .\dist\release\compute-fabric-0.5.0-beta.1-windows-amd64.zip -DestinationPath .\compute-fabric-bundle -Force
+.\compute-fabric-bundle\install-windows.ps1 -AddToPath -CreateShortcuts
 
 # 2. Configure the owner CLI client (reads token via hidden stdin; verifies CA fingerprint & live auth)
 fabric init client
@@ -221,6 +224,12 @@ One root `go.mod` builds all 13 Go executables alongside the embedded React dash
 | **Development & Releases** | [Development, Testing & Release Guide](docs/development.md) · [Contributor Guidelines](CLAUDE.md) |
 | **Benchmarks & Beta** | [Phase 5 Benchmark Baseline](docs/benchmarks/phase5-baseline.md) · [Delivery & Beta Gates](docs/roadmap.md) · [External Beta Feedback Template](docs/templates/beta-feedback.md) |
 | **Design & ADRs** | [Product Design](docs/product.md) · [ADR-001](docs/adr/0001-controller-and-worker-boundaries.md)–[ADR-014](docs/adr/0014-python-and-typescript-sdks.md) · [Original Turkish Design v1.0 (PDF)](Compute_Fabric_Urun_ve_Teknik_Tasarim_v1.0.pdf) |
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
 
 ---
 

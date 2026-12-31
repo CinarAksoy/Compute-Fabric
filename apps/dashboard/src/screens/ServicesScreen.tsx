@@ -14,7 +14,7 @@ export function ServicesScreen({ onNotify, refreshTick }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [sshTarget, setSshTarget] = useState('ubuntu@51.170.38.26');
+  const [sshTarget, setSshTarget] = useState('');
   const [eventsService, setEventsService] = useState<string | null>(null);
   const [events, setEvents] = useState<ServiceHealthEvent[]>([]);
   const [showDeploy, setShowDeploy] = useState(false);
