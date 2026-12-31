@@ -6,13 +6,13 @@ Submit batch jobs, isolated Linux container test runs, coding-agent workloads, a
 
 ![Go 1.27.5+](https://img.shields.io/badge/Go-1.27.5%2B-00ADD8?logo=go&logoColor=white)
 ![React 19 + TypeScript](https://img.shields.io/badge/Dashboard-React%2019%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)
-![PostgreSQL 17](https://img.shields.io/badge/Store-PostgreSQL%2017%20(Schema%20v8)-4169E1?logo=postgresql&logoColor=white)
-![OpenAPI v1.8.0](https://img.shields.io/badge/HTTP%20API-OpenAPI%20v1.8.0-6BA539)
-![gRPC mTLS](https://img.shields.io/badge/Worker%20RPC-gRPC%20mTLS%20(15%20RPCs)-244C5A)
-![Status](https://img.shields.io/badge/Status-v0.5.0--beta.1%20(Phase%205%20Software%20Ready)-success)
+![PostgreSQL 17](https://img.shields.io/badge/Store-PostgreSQL%2017%20(Schema%20v9)-4169E1?logo=postgresql&logoColor=white)
+![OpenAPI v1.9.0](https://img.shields.io/badge/HTTP%20API-OpenAPI%20v1.9.0-6BA539)
+![gRPC mTLS](https://img.shields.io/badge/Worker%20RPC-gRPC%20mTLS%20(19%20RPCs)-244C5A)
+![Status](https://img.shields.io/badge/Status-Phase%206%20Complete%20(Steps%201--19)-success)
 
 > [!NOTE]
-> **Project Status (`v0.5.0-beta.1` · Phases 1–5 Software Milestones Complete):** Steps 1–16 are implemented and verified across PostgreSQL schema `8`, `OpenAPI v1.8.0`, and the 15-RPC mTLS `WorkerService`, including a live Oracle Cloud ARM64 Controller (`:step14`). Tier 2 hardware/interactive trials (physical NVIDIA RTX GPU Step 5, WSL2 concurrent Step 13, interactive browser/taskbar walkthroughs, physical macOS client smoke test) and the Tier 3 20-tester external beta remain visibly tracked in [roadmap.md](docs/roadmap.md) and [controller-step-16.md](docs/plans/controller-step-16.md). The working name and open-source license are still under consideration.
+> **Project Status (Phases 1–6 Complete · Steps 1–19):** All 19 planned software steps are implemented and verified across PostgreSQL schema `9`, `OpenAPI v1.9.0`, and the 19-RPC mTLS `WorkerService`, including a live Oracle Cloud ARM64 Controller (`:step19`) with native Linux & Windows Workers, zero-dependency Python & TypeScript SDKs, live cross-OS/cross-architecture (`Windows AMD64 -> Oracle Linux ARM64`) durable checkpoint migration, and deterministic zero-side-effect replay/evaluation (`POST /v1/replays`, `fabric eval`). Tier 2 hardware/interactive trials (physical NVIDIA RTX GPU Step 5, WSL2 concurrent Step 13, interactive browser/taskbar walkthroughs, physical macOS hardware) and the Tier 3 20-tester external beta remain visibly tracked in [roadmap.md](docs/roadmap.md) and [phase-6.md](docs/phase-6.md). The working name and open-source license are still under consideration.
 
 ---
 
@@ -40,9 +40,9 @@ flowchart TB
   end
 
   subgraph Controller["Controller · cmd/controller (Linux ARM64/AMD64 or Windows)"]
-    API["TLS 1.3 HTTPS API (v1.8.0)\nHot-reloaded callers.json · 18 Scopes"]
-    RPC["mTLS gRPC WorkerService (15 RPCs)\nPer-RPC Ed25519 Cert & Revocation Check"]
-    PG[("PostgreSQL 17\nSchema v8 · 17 Tables\nFenced Leases · Audit Log")]
+    API["TLS 1.3 HTTPS API (v1.9.0)\nHot-reloaded callers.json · Replays · Audit"]
+    RPC["mTLS gRPC WorkerService (19 RPCs)\nPer-RPC Ed25519 Cert & Checkpoint Sync"]
+    PG[("PostgreSQL 17\nSchema v9 · 21 Tables\nFenced Leases · Checkpoints · Replays")]
     Blob[("Artifact Volume\nOpaque Content-Addressed Blobs")]
     API --> PG
     RPC --> PG

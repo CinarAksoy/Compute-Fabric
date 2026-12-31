@@ -1,6 +1,6 @@
 # Client Interfaces (CLI, HTTP API, and MCP)
 
-The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.8.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), [ADR-010](adr/0010-private-service-registry-and-health.md), [ADR-011](adr/0011-owner-web-dashboard-and-bff.md), and [Agent Client & MCP Guide](agent-client.md).
+The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.9.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto) (`19` RPCs), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), [ADR-010](adr/0010-private-service-registry-and-health.md), [ADR-011](adr/0011-owner-web-dashboard-and-bff.md), [ADR-015](adr/0015-checkpoint-migration-and-replay-eval.md), and [Agent Client & MCP Guide](agent-client.md).
 
 ## CLI (`cmd/fabric`)
 
@@ -12,9 +12,9 @@ fabric devices
 fabric jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C]
 fabric run sum 1 100
 fabric run gpu_demo 1000000 10
-fabric run batch 10000
+fabric run batch 10000 [--migratable]
 fabric retry <submission-key>
-fabric job J1
+fabric job J1 | fabric inspect J1
 fabric pause J3 --checkpoint [--key <key>]
 fabric resume J3 [--key <key>]
 fabric cancel J6 [--reason "superseded by edit"] [--key <key>]
@@ -34,6 +34,10 @@ fabric services start SV1 [--key <key>]
 fabric services events SV1 [--limit 20]
 fabric monitor [--window 24h] [--subject <sub|all>]
 fabric monitor job J1
+fabric eval replay (--job <Jn> | --session <ASn> | --trace <tr_...>) [--policy <file.json>] [--out eval-report.json]
+fabric eval suite --fixtures <dir> [--policy <file.json>] [--out eval-report.json]
+fabric eval list [--source-type job|session|trace] [--source-id <id>] [--limit N]
+fabric eval inspect <EVn>
 fabric audit [--limit 25] [--action approval.approve] [--subject codex-agent]
 fabric dashboard
 ```
