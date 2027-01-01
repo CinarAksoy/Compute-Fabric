@@ -78,3 +78,50 @@ func TestEnsureIdempotentAndValidPKI(t *testing.T) {
 		t.Fatal("Ensure was not idempotent across second invocation")
 	}
 }
+
+func TestEnsureWorldReadableExportIntoExistingDir(t *testing.T) {
+	dir := t.TempDir()
+	exportDir := filepath.Join(dir, "fabric-local")
+	if err := os.MkdirAll(exportDir, 0755); err != nil {
+		t.Fatalf("mkdir exportDir: %v", err)
+	}
+	m, err := Ensure(dir, Options{
+		Owner:               "local-owner",
+		Subject:             "owner-cli",
+		ExportDir:           exportDir,
+		PublicControllerURL: "https://127.0.0.1:8443",
+		WorldReadableExport: true,
+	})
+	if err != nil {
+		t.Fatalf("Ensure with existing exportDir: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"owner.token", m.OwnerToken},
+		{"endpoint.txt", "https://127.0.0.1:8443"},
+	} {
+		raw, rerr := os.ReadFile(filepath.Join(exportDir, tc.name))
+		if rerr != nil {
+			t.Fatalf("read exported %s: %v", tc.name, rerr)
+		}
+		if strings.TrimSpace(string(raw)) != tc.want {
+			t.Fatalf("exported %s = %q, want %q", tc.name, strings.TrimSpace(string(raw)), tc.want)
+		}
+	}
+	caRaw, err := os.ReadFile(filepath.Join(exportDir, "ca.pem"))
+	if err != nil || !strings.Contains(string(caRaw), "BEGIN CERTIFICATE") {
+		t.Fatalf("exported ca.pem invalid: err=%v", err)
+	}
+	// Re-running Ensure against the populated exportDir must succeed cleanly.
+	if _, err := Ensure(dir, Options{
+		Owner:               "local-owner",
+		Subject:             "owner-cli",
+		ExportDir:           exportDir,
+		PublicControllerURL: "https://127.0.0.1:8443",
+		WorldReadableExport: true,
+	}); err != nil {
+		t.Fatalf("Ensure second run into populated exportDir: %v", err)
+	}
+}

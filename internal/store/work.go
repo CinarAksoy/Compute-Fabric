@@ -849,6 +849,7 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		}
 		jobState, attemptState := "SUCCEEDED", "SUCCEEDED"
 		var cancelOutcome *string
+		ownerActivityStop := false
 		if r.Result.Outcome == pb.ResultOutcome_RESULT_OUTCOME_CANCELLED {
 			jobState, attemptState = "CANCELLED", "CANCELLED"
 			co := "TERMINATION_CONFIRMED"
@@ -860,6 +861,12 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 				jobState = "CANCELLED"
 				co := "TERMINATION_CONFIRMED"
 				cancelOutcome = &co
+			} else if r.Result.Outcome == pb.ResultOutcome_RESULT_OUTCOME_LOCAL_STOP && r.Result.GetLocalStopReason() == "OWNER_ACTIVITY" {
+				// Owner-activity preemption (mouse/keyboard touch) protects the local
+				// owner without penalizing the user's job: requeue automatically and
+				// refund the execution attempt budget regardless of retry_policy.
+				ownerActivityStop = true
+				jobState = "QUEUED"
 			} else {
 				jobState = scheduler.AfterFailure(spec, j.Used, false)
 			}
@@ -901,10 +908,17 @@ func (s *Store) Report(ctx context.Context, w identity.Worker, r *pb.ReportResul
 		if jobState == "SUCCEEDED" || jobState == "FAILED" || jobState == "LOST" || jobState == "CANCELLED" {
 			completedAt = &now
 		}
-		if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL,failure_detail=$2,cancellation_outcome=COALESCE($3, cancellation_outcome),updated_at=$4,completed_at=COALESCE($5, completed_at) WHERE id=$6", jobState, result.FailureDetail, cancelOutcome, now, completedAt, j.ID); err != nil {
-			return err
+		if ownerActivityStop {
+			j.Used = max(j.Used-1, 0)
+			if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,used=GREATEST(0, used-1),pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL,failure_detail=$2,cancellation_outcome=COALESCE($3, cancellation_outcome),updated_at=$4,completed_at=COALESCE($5, completed_at) WHERE id=$6", jobState, result.FailureDetail, cancelOutcome, now, completedAt, j.ID); err != nil {
+				return err
+			}
+		} else {
+			if _, err = tx.Exec(ctx, "UPDATE jobs SET state=$1,pause_requested=false,pause_requested_attempt=NULL,pause_reason=NULL,failure_detail=$2,cancellation_outcome=COALESCE($3, cancellation_outcome),updated_at=$4,completed_at=COALESCE($5, completed_at) WHERE id=$6", jobState, result.FailureDetail, cancelOutcome, now, completedAt, j.ID); err != nil {
+				return err
+			}
 		}
-		if err = updateTelemetryOnReport(ctx, tx, now, j, a, jobState, r.Result.Outcome, r.Timings); err != nil {
+		if err = updateTelemetryOnReport(ctx, tx, now, j, a, jobState, r.Result.Outcome, ownerActivityStop, r.Timings); err != nil {
 			return err
 		}
 		traceStr := ""

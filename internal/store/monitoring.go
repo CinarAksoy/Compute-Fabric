@@ -287,7 +287,7 @@ func updateTelemetryOnCheckpoint(ctx context.Context, tx pgx.Tx, now time.Time, 
 	return err
 }
 
-func updateTelemetryOnReport(ctx context.Context, tx pgx.Tx, now time.Time, j Job, a Attempt, jobState string, outcome pb.ResultOutcome, timings *pb.AttemptTimings) error {
+func updateTelemetryOnReport(ctx context.Context, tx pgx.Tx, now time.Time, j Job, a Attempt, jobState string, outcome pb.ResultOutcome, ownerActivityStop bool, timings *pb.AttemptTimings) error {
 	if err := ensureTelemetryRow(ctx, tx, now, j); err != nil {
 		return err
 	}
@@ -307,6 +307,10 @@ func updateTelemetryOnReport(ctx context.Context, tx pgx.Tx, now time.Time, j Jo
 			errCodePtr = &ec
 		}
 	}
+	ownerInc := 0
+	if ownerActivityStop {
+		ownerInc = 1
+	}
 	retries := max(j.Used-1, 0)
 	var processedUpdate int64
 	if jobState == "SUCCEEDED" {
@@ -321,13 +325,14 @@ func updateTelemetryOnReport(ctx context.Context, tx pgx.Tx, now time.Time, j Jo
 		    staging_ms=staging_ms+$2,
 		    runtime_ms=runtime_ms+$3,
 		    checkpoint_ms=checkpoint_ms+$4,
-		    retries=$5,
-		    processed_records=GREATEST(processed_records, $6),
-		    terminal_state=COALESCE($7, terminal_state),
-		    error_code=COALESCE($8, error_code),
-		    updated_at=$9
-		WHERE job_id=$10`,
-		a.Device, stageMS, runMS, cpMS, retries, processedUpdate, termPtr, errCodePtr, now, j.ID)
+		    owner_activity_interruptions=owner_activity_interruptions+$5,
+		    retries=$6,
+		    processed_records=GREATEST(processed_records, $7),
+		    terminal_state=COALESCE($8, terminal_state),
+		    error_code=COALESCE($9, error_code),
+		    updated_at=$10
+		WHERE job_id=$11`,
+		a.Device, stageMS, runMS, cpMS, ownerInc, retries, processedUpdate, termPtr, errCodePtr, now, j.ID)
 	return err
 }
 

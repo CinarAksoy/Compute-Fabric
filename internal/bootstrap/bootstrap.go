@@ -181,7 +181,11 @@ func Ensure(dir string, opts Options) (*Material, error) {
 }
 
 func exportLocalBundle(exportDir, caCertPath, token, publicURL string, worldReadable bool) error {
-	if err := os.MkdirAll(exportDir, 0700); err != nil {
+	dirPerm := os.FileMode(0700)
+	if worldReadable {
+		dirPerm = 0755
+	}
+	if err := os.MkdirAll(exportDir, dirPerm); err != nil {
 		return err
 	}
 	if worldReadable {
@@ -195,6 +199,7 @@ func exportLocalBundle(exportDir, caCertPath, token, publicURL string, worldRead
 	if err := os.WriteFile(caDest, caBytes, 0644); err != nil {
 		return err
 	}
+	_ = os.Chmod(caDest, 0644)
 	tokPerm := os.FileMode(0600)
 	if worldReadable {
 		tokPerm = 0644
@@ -209,9 +214,11 @@ func exportLocalBundle(exportDir, caCertPath, token, publicURL string, worldRead
 	if urlVal == "" {
 		urlVal = "https://127.0.0.1:8443"
 	}
-	if err := os.WriteFile(filepath.Join(exportDir, "endpoint.txt"), []byte(urlVal+"\n"), 0644); err != nil {
+	epDest := filepath.Join(exportDir, "endpoint.txt")
+	if err := os.WriteFile(epDest, []byte(urlVal+"\n"), 0644); err != nil {
 		return err
 	}
+	_ = os.Chmod(epDest, 0644)
 	return nil
 }
 
