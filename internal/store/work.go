@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
@@ -597,11 +596,7 @@ func (s *Store) CommitCheckpoint(ctx context.Context, w identity.Worker, r *pb.C
 		if spec.Checkpoint == nil {
 			return scheduler.Precondition()
 		}
-		total, err := demo.BatchArguments(spec.Arguments)
-		if err != nil {
-			return err
-		}
-		if err = scheduler.ValidateCheckpointManifest(r.Manifest, total, demo.BatchInputDigest(total)); err != nil {
+		if err = scheduler.ValidateCheckpointManifestForJob(spec, r.Manifest); err != nil {
 			return err
 		}
 		canonical := proto.CloneOf(r)

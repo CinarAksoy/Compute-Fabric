@@ -85,6 +85,10 @@ var errUsage = errors.New("invalid command arguments")
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		var exitErr *execExitError
+		if errors.As(err, &exitErr) {
+			os.Exit(exitErr.code)
+		}
 		if errors.Is(err, errUsage) || status.Code(err) == codes.InvalidArgument {
 			os.Exit(2)
 		}
@@ -135,7 +139,7 @@ func randomKey() (string, error) {
 
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Println("fabric init <client|worker> | version | devices | jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C] | run sum <start> <end> | run gpu_demo <elements> <rounds> | run batch <records> [--migratable] | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | eval <replay|suite|list|inspect> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id> | inspect <id> | dashboard")
+		fmt.Println("fabric up [--idle-only] [--open-dashboard] | down | status | init <client|worker> | version | devices | jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C] | run [flags] -- <command> [args...] | run batch <records> [--migratable] | run sum <start> <end> | retry <submission-key> | pause <id> --checkpoint [--key <key>] | resume <id> [--key <key>] | cancel <id> [--reason <text>] [--key <key>] | approvals <list|inspect|approve|deny|revoke> ... | sessions <list|inspect|close> ... | services <list|deploy|inspect|stop|start|events> ... | eval <replay|suite|list|inspect> ... | monitor [--window 24h] [--subject <sub|all>] | monitor job <id> | audit [--limit N] [--action A] [--subject S] | job <id> | inspect <id> | dashboard")
 		return nil
 	}
 	if args[0] == "version" {
@@ -144,6 +148,14 @@ func run(args []string) error {
 	}
 	if args[0] == "init" {
 		return runInit(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
+	switch args[0] {
+	case "up":
+		return runUp(args[1:], os.Stdout, os.Stderr)
+	case "down":
+		return runDown(args[1:], os.Stdout, os.Stderr)
+	case "status":
+		return runLocalStatus(args[1:], os.Stdout)
 	}
 	if args[0] == "eval" && len(args) >= 2 && args[1] == "suite" {
 		return runEvalSuite(args[2:])
@@ -159,6 +171,21 @@ func run(args []string) error {
 	caPath := os.Getenv("FABRIC_TRUSTED_CA")
 	token := os.Getenv("FABRIC_CALLER_TOKEN")
 	tokenFile := os.Getenv("FABRIC_CALLER_TOKEN_FILE")
+	if ctrlURL == "" || caPath == "" || (token == "" && tokenFile == "") {
+		if os.Getenv("FABRIC_CLI_STATE") == "" {
+			if cURL, cCA, cTok, ok := client.ResolveLocalComposeBundle(); ok {
+				if ctrlURL == "" {
+					ctrlURL = cURL
+				}
+				if caPath == "" {
+					caPath = cCA
+				}
+				if token == "" && tokenFile == "" {
+					tokenFile = cTok
+				}
+			}
+		}
+	}
 	if ctrlURL == "" || caPath == "" || (token == "" && tokenFile == "") {
 		if cliDir, derr := localstate.Directory("FABRIC_CLI_STATE", "cli"); derr == nil {
 			if prof, ok, perr := client.LoadProfile(cliDir); perr != nil {
@@ -292,6 +319,11 @@ func run(args []string) error {
 			return err
 		}
 		fmt.Printf("%s %s (execution attempts used: %d)\n", job.ID, job.State, job.Used)
+		if len(job.Spec.Arguments) > 0 {
+			fmt.Printf("Command: %s (%s)\n", job.Spec.Command, strings.Join(job.Spec.Arguments, " "))
+		} else if job.Spec.Command != "" {
+			fmt.Println("Command:", job.Spec.Command)
+		}
 		if job.ProjectAlias != "" {
 			fmt.Println("Project alias:", job.ProjectAlias)
 		}
@@ -553,8 +585,11 @@ func run(args []string) error {
 		}
 		var pending submission
 		if args[0] == "run" {
+			if indexDoubleDash(args[1:]) >= 0 {
+				return runCustomCommand(ctx, h, token, dir, args[1:])
+			}
 			if len(args) < 3 {
-				return fmt.Errorf("%w: fabric run sum <start> <end> | fabric run gpu_demo <elements> <rounds> | fabric run batch <records>", errUsage)
+				return fmt.Errorf("%w: fabric run [flags] -- <command> [args...] | fabric run sum <start> <end> | fabric run batch <records>", errUsage)
 			}
 			spec := scheduler.Spec{
 				Command:      args[1],
@@ -600,7 +635,7 @@ func run(args []string) error {
 					Migratable:     migratable,
 				}
 			default:
-				return fmt.Errorf("%w: fabric run sum <start> <end> | fabric run gpu_demo <elements> <rounds> | fabric run batch <records>", errUsage)
+				return fmt.Errorf("%w: fabric run [flags] -- <command> [args...] | fabric run batch <records> | fabric run sum <start> <end>", errUsage)
 			}
 			if err != nil {
 				return fmt.Errorf("%w: %v", errUsage, err)

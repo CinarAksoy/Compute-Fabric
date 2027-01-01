@@ -1166,3 +1166,71 @@ next_offset: 19
 total_size: 93796
 eof: false
 ```
+
+## 17. Owner-Only Custom Command Execution (`command_id = "exec"`, `OpenAPI v1.10.0`)
+
+- **Authorization boundary:** Submitting `command_id = "exec"` requires both `jobs:submit` and the non-delegated owner scope `jobs:exec`. Delegated coding-agent callers (`"type": "delegated"`) cannot hold `jobs:exec` (`ParseCallers` refuses to load it) and cannot request human approvals for `exec`; delegated `exec` submissions always fail with `403 FORBIDDEN`.
+- **Direct-`argv` specification:** `arguments` holds `1..64` literal UTF-8 strings (`<= 1024` bytes each, no NUL bytes). `arguments[0]` must be a bare executable name resolved via `PATH` or a safe relative path inside the staged workspace (`..` and absolute host paths are rejected). `timeout_seconds` accepts `1..86400`. `snapshot` and `checkpoint_policy` are optional; `execution_profile` is forbidden.
+- **Worker opt-in:** Workers advertise `{command_id: "exec", workspace_id: "demo"}` (requiring `WorkspaceCapabilities` v1) only when `FABRIC_ALLOW_OWNER_EXEC=true` and locally decline `exec` offers otherwise (`DECLINE_REASON_LOCAL_POLICY`).
+
+```textproto HeartbeatRequest
+capabilities {
+  os: OPERATING_SYSTEM_WINDOWS
+  architecture: ARCHITECTURE_AMD64
+  logical_cpu_cores: 8
+  memory_mib: 16384
+  supported_commands { command_id: "sum" workspace_id: "demo" }
+  supported_commands { command_id: "batch" workspace_id: "demo" }
+  supported_commands { command_id: "inventory" workspace_id: "demo" }
+  supported_commands { command_id: "exec" workspace_id: "demo" }
+  checkpoint { version: 2 format_version: 1 runtime_version: 1 }
+  workspace { version: 1 max_snapshot_bytes: 67108864 max_artifact_bytes: 16777216 }
+}
+availability: AVAILABILITY_READY
+```
+
+```textproto ClaimWorkResponse
+offer {
+  attempt { job_id: "J9" attempt_id: "A10" fencing_token: 1 }
+  job {
+    command_id: "exec"
+    arguments: "python"
+    arguments: "train.py"
+    arguments: "--epochs"
+    arguments: "5"
+    workspace_id: "demo"
+    requirements { logical_cpu_cores: 2 memory_mib: 1024 os: OPERATING_SYSTEM_ANY architecture: ARCHITECTURE_ANY }
+    timeout_seconds: 3600
+    retry_policy { max_execution_attempts: 1 retry_on_failure: false retry_on_loss: false }
+    snapshot {
+      snapshot_id: "S1"
+      manifest_digest: "4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7"
+    }
+  }
+  offer { expires_at { seconds: 1798718410 } remaining_ms: 10000 }
+  trace_id: "tr_2020202020202020"
+}
+```
+
+```textproto AcceptAttemptRequest
+attempt { job_id: "J9" attempt_id: "A10" fencing_token: 1 }
+snapshot_id: "S1"
+```
+
+```textproto ReportResultRequest
+attempt { job_id: "J9" attempt_id: "A10" fencing_token: 1 }
+result {
+  outcome: RESULT_OUTCOME_EXITED
+  exit_code: 0
+  stdout { data: "epoch=5 loss=0.042\n" truncated: false }
+  stderr { data: "" truncated: false }
+  artifacts {
+    artifact_id: "R3"
+    name: "model.json"
+    media_type: "application/json"
+    size: 128
+    sha256: "3333333333333333333333333333333333333333333333333333333333333333"
+  }
+}
+timings { staging_ms: 35 runtime_ms: 1420 checkpoint_ms: 0 }
+```

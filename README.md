@@ -1,84 +1,94 @@
 # Compute Fabric
 
-**Let your coding agents use your gaming PC, and get it back the moment you sit down.**
+**Run your own workloads and bounded coding-agent tests on your idle home PC, and get it back the moment you sit down.**
 
-![A batch job runs on an idle gaming PC, checkpoints and stops when you touch the mouse, and resumes automatically after you step away](docs/assets/owner-priority-demo.gif)
+![A checkpoint-aware job runs on an idle PC, checkpoints and stops when you touch the mouse, and resumes automatically after you step away](docs/assets/owner-priority-demo.gif)
 
-Compute Fabric connects Claude Code, Codex, or the `fabric` CLI on your laptop to a non-elevated Worker on your home Windows PC (and Linux servers) over outbound-only mTLS. When your PC is idle, queued jobs run; the instant you move the mouse, the Worker blocks new work locally in `< 200 ms`, checkpoints and stops active work, and gives you back 100% of your machine—even if the Controller is offline.
+Compute Fabric connects the `fabric` CLI (plus Claude Code or Codex via `fabric-mcp`) on your laptop to a non-elevated Worker on your home Windows PC and Linux servers over outbound-only mTLS. **You** can run your own commands (`fabric run -- python train.py`) with automatic workspace syncing, output artifacts, and cooperative checkpointing—while **coding agents remain strictly restricted to owner-approved profiles** (`go-test` in `--network=none` containers). The instant you move the mouse, the Worker blocks new work locally in `< 200 ms`, checkpoints or stops active work, and returns 100% of your machine—even if the Controller is offline.
 
 ---
 
-## Install
+## One-Command Quickstart
 
-Requires **Go 1.27.5+** to build from source (or grab a prebuilt archive from [GitHub Releases](https://github.com/CinarAksoy/Compute-Fabric/releases)) and a reachable Controller ([local PostgreSQL 17 guide](docs/controller-local.md) · [Oracle Cloud ARM64 Docker Compose guide](docs/controller-oracle.md)). No administrator rights are required on the Worker PC.
+Visitors no longer need to manually install PostgreSQL, mint OpenSSL CA files, hash `callers.json`, or juggle bearer and enrollment tokens. Pick either Docker Compose or native single-command local mode:
 
-```powershell
-# 1. Build (or download) the Windows bundle and install into %LOCALAPPDATA%\ComputeFabric\bin
+### Option A: Docker Compose (PostgreSQL 17 + Controller + Python-ready Linux Worker)
+
+```sh
 git clone https://github.com/CinarAksoy/Compute-Fabric.git
 cd Compute-Fabric
-.\deploy\release\build-release.ps1
-Expand-Archive -Path .\dist\release\compute-fabric-0.5.0-beta.1-windows-amd64.zip -DestinationPath .\compute-fabric-bundle -Force
-.\compute-fabric-bundle\install-windows.ps1 -AddToPath -CreateShortcuts
+docker compose up -d
 
-# 2. Connect your CLI / agent profile (reads bearer token from hidden stdin; verifies CA fingerprint)
-fabric init client
-
-# 3. Enroll your PC in idle-only mode (5m idle threshold) and launch the Worker + system tray
-fabric init worker
+# Run your own command immediately (auto-discovers ./.fabric-local credentials & syncs your project files)
+go build -o fabric ./cmd/fabric   # or fabric.exe on Windows / prebuilt release binary
+./fabric devices
+./fabric run -- python -c "import platform; print('Running on', platform.node())"
 ```
 
-Full checksum verification, Linux installer steps, and clean uninstall instructions live in [docs/quickstart.md](docs/quickstart.md).
+### Option B: Single Native Local Mode (`fabric up`)
+
+Starts a managed local PostgreSQL 17 instance (using local `pg_ctl` or Docker automatically), generates Ed25519 mTLS certificates and owner credentials, launches the Controller + native host Worker, and configures your CLI profile in one command:
+
+```powershell
+# Build (or extract from GitHub Releases) and bring up the entire local stack
+go build -o fabric.exe ./cmd/fabric
+.\fabric.exe up
+
+# Run any command in your current project directory
+.\fabric.exe run -- python train.py --epochs 5
+
+# Tear down the local stack anytime
+.\fabric.exe down
+```
+
+Multi-machine setup (`fabric init client` on your laptop + `fabric init worker` on a separate home Windows PC or Oracle Cloud server), checksum verification, and clean uninstall steps live in [docs/quickstart.md](docs/quickstart.md).
 
 ---
 
-## Example
+## Run Your Own Command vs. Bounded Coding Agents
 
-Submit a 10,000-record checkpoint-aware job from your laptop (or let Claude Code / Codex submit work through `fabric-mcp` — see [docs/agent-client.md](docs/agent-client.md)). Touch the mouse on your PC—or pause locally—and watch it checkpoint cleanly and resume without losing or duplicating a single record:
+### 1. Owner commands (`fabric run -- ...`, requires non-delegated `jobs:exec`)
+
+When **you** submit work as the owner, `fabric run` snapshots your working directory (excluding `.git`, `.env*`, keys, `.venv`, and `node_modules` before reading bytes), stages it on an eligible Worker, executes your direct `argv` command (never `sh -c` shell interpolation), streams output, and collects any files written to `$FABRIC_OUTPUT_DIR`:
 
 ```powershell
-# On your laptop: dispatch a 10,000-record batch job to your idle PC
-fabric run batch 10000
-# -> J1 (RUNNING on W1)
+# Sync current directory, run your Python script, and download output artifacts to ./results
+fabric run --download-out ./results -- python train.py --lr 1e-3
 
-# Sit down at your PC and move the mouse (or pause manually / from the Windows tray):
-# Worker detects input via Win32 GetLastInputInfo, flushes verified checkpoint C1, and exits.
-fabric job J1
-# -> state: PAUSED (PAUSE_REASON_OWNER_ACTIVE), checkpoint: C1 (4800 / 10000 records)
-
-# Walk away. Once your PC is continuously idle for 5 minutes, J1 automatically resumes from 4,800:
-fabric job J1
-# -> state: SUCCEEDED (10000 / 10000 records · 0 missing · 0 duplicate)
+# Opt into cooperative checkpointing (--checkpoint / --migratable):
+# Touching the mouse signals $FABRIC_CHECKPOINT_REQUEST_FILE; UserCheckpoint saves state to
+# $FABRIC_CHECKPOINT_STATE_DIR (exit 75), pauses cleanly as C1, and auto-resumes when idle again!
+fabric run --checkpoint --migratable -- python train_checkpointed.py
 ```
 
 Need your machine back right now with the network unplugged? Right-click the Windows tray icon and click **Emergency Stop Now**, or run `worker stop` locally.
 
+### 2. Delegated coding agents (`fabric-mcp`, strictly restricted to approved profiles)
+
+Delegated agent tokens (`"type": "delegated"`) **cannot** hold `jobs:exec`, cannot submit `exec` jobs (`403 FORBIDDEN`), and cannot request human approvals for arbitrary commands. Agents connected through `fabric-mcp` remain strictly confined to 12 bounded tools and owner-approved, digest-pinned execution profiles (such as offline `--network=none --read-only` `go-test` containers)—see [docs/agent-client.md](docs/agent-client.md).
+
 ---
 
-## How it compares to `jobd` and `gpushift`
+## How it compares to `jobd`
 
-| Capability | [gpushift](https://pypi.org/project/gpushift/) | [jobd](https://github.com/musharna/jobd) | Compute Fabric |
-| --- | --- | --- | --- |
-| **Primary topology** | Single shared GPU workstation (`pip install`) | Multi-machine LAN / Tailscale queue (`FastAPI` + `SQLite`) | Laptop / remote agents -> home Windows PC & Linux servers (`Go` + `PostgreSQL 17`) |
-| **When you sit down at the PC** | Steps aside on local GPU contention | Priority job preemption (`SIGTERM` grace window) | Local Win32 input detection (`< 200 ms`), Windows tray, and **100% offline** pause & emergency stop |
-| **Checkpoint & resume** | Hooks / script-level step-aside | Writes to `JOBD_CHECKPOINT_DIR`; manually resubmit to resume | Verified SHA-256 segments, **auto-resume on idle**, plus cross-OS/arch checkpoint migration |
-| **Coding-agent safety (MCP)** | Local shell / hook wrapper | Built-in MCP server (`JOBD_API_TOKEN`, arbitrary commands) | Bounded 12-tool `fabric-mcp`, **allowlisted profiles only**, `--network=none` test containers, out-of-band human approvals |
-| **Network & auth model** | Local machine | Shared bearer token over LAN / Tailscale | Outbound-only Worker mTLS (Ed25519 certs, no open home ports) + scoped/revokable callers |
-
-- **Pick `gpushift`** if you and your coding agent live on the **same single workstation** and you want a zero-infra `pip install` GPU queue.
-- **Pick `jobd`** if you want a lightweight, `pueue`-style **arbitrary command queue across trusted Tailscale Linux boxes** with minimal setup.
-- **Pick Compute Fabric** if a remote or laptop coding agent is borrowing **a personal Windows gaming PC you actively use**, and you want instant mouse-touch yield, automatic checkpoint/resume, offline kill-switch authority, and strict guardrails so an agent cannot run arbitrary shell commands.
+| Capability | [jobd](https://github.com/musharna/jobd) | Compute Fabric |
+| --- | --- | --- |
+| **Primary topology** | Multi-machine LAN / Tailscale queue (`FastAPI` + `SQLite`) | Single-command local (`fabric up` / `docker compose up`) or laptop -> home Windows PC & Linux servers (`Go` + `PostgreSQL 17`) |
+| **Running your own commands** | Arbitrary commands for any token holder | `fabric run -- python train.py` **strictly limited to owner (`jobs:exec`)** with automatic workspace snapshot & output artifact sync |
+| **Coding-agent safety (MCP)** | Built-in MCP server (`JOBD_API_TOKEN`, arbitrary commands) | Bounded 12-tool `fabric-mcp`; **agents restricted to approved digest-pinned profiles** (`--network=none` containers) + human approvals |
+| **When you sit down at the PC** | Priority job preemption (`SIGTERM` grace window) | Local Win32 input detection (`< 200 ms`), Windows tray, and **100% offline** pause & emergency stop |
+| **Checkpoint & resume** | Writes to `JOBD_CHECKPOINT_DIR`; manually resubmit to resume | Verified SHA-256 segments (`UserCheckpoint`), **auto-resume on idle**, plus cross-OS/arch checkpoint migration |
+| **Network & auth model** | Shared bearer token over LAN / Tailscale | Outbound-only Worker mTLS (Ed25519 certs, no open home ports) + scoped/revokable callers |
 
 ---
 
 ## Honest limits
 
-- **Allowlisted workloads only (no arbitrary `bash -c`):** Callers and MCP agents can only invoke owner-approved command/container profiles (`go-test`, `batch`, `sum`, `inventory`, `gpu_demo`, `service-demo`, or SDK checkpoint workloads). Arbitrary shell execution is rejected by design.
-- **Single-owner trust model, not hostile multi-tenancy:** Isolation relies on Windows Job Objects, Linux process groups / cgroup v2, and hardened `--network=none --read-only` Docker containers—not Firecracker microVMs or gVisor. Only run code and agents you control.
-- **Requires PostgreSQL 17 for the Controller:** The control plane uses PostgreSQL 17 for transactional fencing and state recovery rather than an embedded SQLite file.
-- **Current platform & hardware gaps:**
+- **CPU & container workloads only at launch (no GPU support claimed):** All launch workflows—owner `exec` commands, CPU `batch` checkpoint/migration, `DOCKER_LINUX` `go-test` containers, and private Docker services—are verified on **CPU** across Windows AMD64 and Linux ARM64/AMD64. NVIDIA GPU scheduling is **not** included in launch claims until verified end-to-end on physical NVIDIA hardware.
+- **Single-owner trust model, not hostile multi-tenancy:** Owner `exec` commands run directly under the non-elevated Worker user inside Windows Job Objects or Linux process groups / cgroup v2 with a credential-scrubbed environment—not Firecracker microVMs or gVisor. Delegated coding agents cannot invoke `exec` and stay locked to `--network=none --read-only` container profiles.
+- **Current platform gaps:**
   - **No macOS Worker yet:** macOS archives ship the client tools (`fabric`, `fabric-mcp`, `fabric-dashboard`, cross-compiled; physical Mac smoke test still open). Worker execution runs on **Windows AMD64** and **Linux AMD64/ARM64** only.
-  - **Desktop mouse/keyboard idle detection is Windows-only today:** Linux Workers run in headless server mode (`FABRIC_IDLE_ONLY=false`) and fail closed if `idle-only` is enabled.
-  - **Hardware trials still open:** Physical NVIDIA RTX GPU preemption ([Step 5](docs/plans/controller-step-5.md)) and concurrent Windows Docker Desktop WSL2 `go-test` + private service execution ([Step 13](docs/plans/controller-step-13.md)) are implemented and unit-tested, with physical hardware benchmark runs tracked openly in [docs/roadmap.md](docs/roadmap.md).
+  - **Desktop mouse/keyboard idle detection is Windows-only today:** Linux Workers run in server mode (`FABRIC_IDLE_ONLY=false`) and fail closed if `idle-only` is enabled.
 
 ---
 

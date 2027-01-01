@@ -1,18 +1,21 @@
 # Client Interfaces (CLI, HTTP API, and MCP)
 
-The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.9.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto) (`19` RPCs), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), [ADR-010](adr/0010-private-service-registry-and-health.md), [ADR-011](adr/0011-owner-web-dashboard-and-bff.md), [ADR-015](adr/0015-checkpoint-migration-and-replay-eval.md), and [Agent Client & MCP Guide](agent-client.md).
+The implemented Controller contract lives in the versioned [HTTP API](../api/v1/openapi.yaml) (`v1.10.0`), [Worker protocol](../proto/fabric/worker/v1/worker.proto) (`19` RPCs), [Controller contract](contracts/controller-v1.md), [ADR-007](adr/0007-mcp-server-and-delegated-permissions.md), [ADR-008](adr/0008-automatic-compute-selection.md), [ADR-009](adr/0009-agent-sessions-monitoring-and-dispatch.md), [ADR-010](adr/0010-private-service-registry-and-health.md), [ADR-011](adr/0011-owner-web-dashboard-and-bff.md), [ADR-015](adr/0015-checkpoint-migration-and-replay-eval.md), and [Agent Client & MCP Guide](agent-client.md).
 
 ## CLI (`cmd/fabric`)
 
 ```sh
+fabric up [--idle-only] [--idle-threshold 5s] [--open-dashboard]
+fabric down [--stop-db=true|false]
+fabric status
 fabric init client [--controller-url URL] [--ca PATH] [--token-stdin] [--smoke-test] [--yes]
-fabric init worker [--controller-url URL] [--grpc-address HOST:PORT] [--ca PATH] [--device-name NAME] [--profile personal|server] [--idle-threshold 5m] [--bin-dir DIR] [--token-stdin] [--yes]
+fabric init worker [--controller-url URL] [--grpc-address HOST:PORT] [--ca PATH] [--device-name NAME] [--profile personal|server] [--idle-threshold 5m] [--no-owner-exec] [--bin-dir DIR] [--token-stdin] [--yes]
 fabric version
 fabric devices
 fabric jobs [--state S] [--command C] [--subject <sub|all>] [--limit N] [--cursor C]
-fabric run sum 1 100
-fabric run gpu_demo 1000000 10
+fabric run [--dir PATH | --no-upload] [--download-out DIR] [--wait | --detach] [--checkpoint [--migratable]] [--cpu N] [--memory MiB] [--os ANY|WINDOWS|LINUX] [--arch ANY|AMD64|ARM64] [--timeout 1h] -- <command> [args...]
 fabric run batch 10000 [--migratable]
+fabric run sum 1 100
 fabric retry <submission-key>
 fabric job J1 | fabric inspect J1
 fabric pause J3 --checkpoint [--key <key>]

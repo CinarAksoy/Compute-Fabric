@@ -1028,7 +1028,7 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	}
 	if opts.CommandID != "" {
 		switch opts.CommandID {
-		case "sum", "gpu_demo", "batch", "inventory", scheduler.ProfileIDGoTest:
+		case "sum", "gpu_demo", "batch", "inventory", scheduler.ProfileIDGoTest, scheduler.CommandExec:
 		default:
 			s.writeError(w, 400, "INVALID_ARGUMENT", "Invalid command_id filter.", false)
 			return
@@ -1114,6 +1114,17 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			FormatVersion:  scheduler.CheckpointFormatVersion,
 			RuntimeVersion: scheduler.CheckpointRuntimeVersion,
 		}
+	case scheduler.CommandExec:
+		if !scheduler.ValidExecArguments(req.Arguments) {
+			s.writeError(w, 400, "INVALID_ARGUMENT", "exec requires a valid non-absolute command name and arguments.", false)
+			return
+		}
+		if req.MemoryMiB == 0 {
+			spec.Requirements.Memory = 256
+		}
+		if req.TimeoutSeconds == 0 {
+			spec.Timeout = 3600
+		}
 	case "gpu_demo":
 		if _, _, err := demo.GPUArguments(req.Arguments); err != nil {
 			s.writeError(w, 400, "INVALID_ARGUMENT", "gpu_demo requires element count and rounds.", false)
@@ -1134,7 +1145,7 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			MinVRAM: vram,
 		}
 	default:
-		s.writeError(w, 400, "INVALID_ARGUMENT", "Dashboard submit supports classic workloads only: sum, batch, gpu_demo.", false)
+		s.writeError(w, 400, "INVALID_ARGUMENT", "Dashboard submit supports owner workloads: exec, batch, sum.", false)
 		return
 	}
 	res, err := s.agent.SubmitJob(r.Context(), key, spec)

@@ -112,6 +112,67 @@ class Client:
         )
         return SubmitJobResult.from_dict(data)
 
+    def run_command(
+        self,
+        argv: Sequence[str],
+        *,
+        workspace_dir: Optional[str | os.PathLike[str]] = None,
+        cpu_cores: int = 1,
+        memory_mib: int = 256,
+        os_target: str = "ANY",
+        architecture: str = "ANY",
+        timeout_seconds: int = 3600,
+        max_attempts: int = 1,
+        retry_on_failure: bool = False,
+        retry_on_loss: bool = False,
+        checkpoint: bool = False,
+        migratable: bool = False,
+        wait: bool = False,
+        poll_interval: float = 1.0,
+        idempotency_key: Optional[str] = None,
+        trace_id: Optional[str] = None,
+    ) -> SubmitJobResult | Job:
+        """Submit an owner-only custom command (`command_id='exec'`), optionally snapshotting workspace_dir."""
+        if not argv or not str(argv[0]).strip():
+            raise ValidationError("argv must contain at least one executable name")
+        args_list = [str(a) for a in argv]
+        spec: dict[str, Any] = {
+            "command_id": "exec",
+            "arguments": args_list,
+            "workspace_id": "demo",
+            "requirements": {
+                "logical_cpu_cores": int(cpu_cores),
+                "memory_mib": int(memory_mib),
+                "os": str(os_target).upper(),
+                "architecture": str(architecture).upper(),
+            },
+            "timeout_seconds": int(timeout_seconds),
+            "retry_policy": {
+                "max_execution_attempts": int(max_attempts),
+                "retry_on_failure": bool(retry_on_failure),
+                "retry_on_loss": bool(retry_on_loss),
+            },
+        }
+        if workspace_dir is not None:
+            snap = self.upload_snapshot(workspace_dir, trace_id=trace_id)
+            spec["snapshot"] = {
+                "snapshot_id": snap.snapshot_id,
+                "manifest_digest": snap.manifest_digest,
+            }
+        if checkpoint or migratable:
+            cp: dict[str, Any] = {
+                "version": 1,
+                "format_version": 1,
+                "runtime_version": 1,
+            }
+            if migratable:
+                cp["migratable"] = True
+            spec["checkpoint_policy"] = cp
+        submitted = self.submit_job(spec, idempotency_key=idempotency_key, trace_id=trace_id)
+        if not wait:
+            return submitted
+        return self.wait_job(submitted.job_id, poll_interval=poll_interval, trace_id=trace_id)
+
     def list_jobs(
         self,
         *,

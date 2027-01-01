@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -63,6 +66,11 @@ const MaxStagingFailures = 3
 const ContainerVersion uint32 = 1
 const CancelVersion uint32 = 1
 const ServiceVersion uint32 = 1
+const CommandExec = "exec"
+const MaxExecArguments = 64
+const MaxExecArgumentBytes = 1024
+const MaxExecTimeoutSeconds uint32 = 86400
+const MaxSupportedCommands = 8
 const ProfileIDGoTest = "go-test"
 const ProfileVersionGoTest uint32 = 1
 const ServiceProfileIDDemo = "service-demo"
@@ -85,6 +93,49 @@ func ValidProjectAlias(s string) bool { return projectAliasPattern.MatchString(s
 func ValidTraceID(s string) bool      { return traceIDPattern.MatchString(s) }
 func ValidServiceHealthPath(s string) bool {
 	return serviceHealthPathPattern.MatchString(s) && !strings.Contains(s, "..")
+}
+
+// ValidExecArguments validates a direct-argv owner command invocation.
+// arguments[0] must be either a bare executable name resolved via PATH or a
+// safe relative path within the staged workspace (never an absolute host path
+// or traversal containing "..").
+func ValidExecArguments(args []string) bool {
+	if len(args) < 1 || len(args) > MaxExecArguments {
+		return false
+	}
+	prog := args[0]
+	if strings.TrimSpace(prog) == "" || len(prog) > MaxExecArgumentBytes || !utf8.ValidString(prog) || strings.ContainsRune(prog, 0) {
+		return false
+	}
+	if strings.HasPrefix(prog, "/") || strings.HasPrefix(prog, "\\") || (len(prog) >= 2 && prog[1] == ':') || strings.Contains(prog, ":") {
+		return false
+	}
+	norm := strings.ReplaceAll(prog, "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		if len(arg) > MaxExecArgumentBytes || !utf8.ValidString(arg) || strings.ContainsRune(arg, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// ExecInputDigest returns the deterministic 64-hex SHA-256 input digest binding
+// a checkpointed owner exec job to its exact argv and optional snapshot digest.
+func ExecInputDigest(args []string, snapshotManifestDigest string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("fabric-exec-v1:"))
+	_, _ = h.Write([]byte(snapshotManifestDigest))
+	for _, a := range args {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(a))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func NewTraceID() string {
@@ -309,6 +360,28 @@ func SelectAssignment(job *pb.JobSpec, c *pb.Capabilities, gpuVersion, checkpoin
 			workspaceVersion == WorkspaceVersion && wc != nil &&
 			wc.Version == WorkspaceVersion && wc.MaxSnapshotBytes > 0 && wc.MaxArtifactBytes > 0
 	}
+	if job.CommandId == CommandExec {
+		if r != nil || job.ExecutionProfile != nil || selected != "" || !ValidExecArguments(job.Arguments) {
+			return "", "", false
+		}
+		wc := c.GetWorkspace()
+		if workspaceVersion != WorkspaceVersion || wc == nil || wc.Version != WorkspaceVersion || wc.MaxSnapshotBytes == 0 || wc.MaxArtifactBytes == 0 {
+			return "", "", false
+		}
+		if cp := job.CheckpointPolicy; cp != nil {
+			cc := c.GetCheckpoint()
+			if cp.Version != CheckpointVersion || cp.FormatVersion != CheckpointFormatVersion || cp.RuntimeVersion != CheckpointRuntimeVersion ||
+				checkpointVersion < CheckpointVersion || checkpointVersion > CheckpointMigrationVersion ||
+				cc == nil || (cc.Version != CheckpointVersion && cc.Version != CheckpointMigrationVersion) ||
+				cc.FormatVersion != cp.FormatVersion || cc.RuntimeVersion != cp.RuntimeVersion {
+				return "", "", false
+			}
+			if cp.GetMigratable() && (checkpointVersion < CheckpointMigrationVersion || cc.Version < CheckpointMigrationVersion) {
+				return "", "", false
+			}
+		}
+		return "", "", true
+	}
 	if job.CommandId == ProfileIDGoTest {
 		wc := c.GetWorkspace()
 		cc := c.GetContainer()
@@ -454,13 +527,13 @@ func Unauthenticated() error {
 func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 	c := r.GetCapabilities()
 	if c == nil || c.Os < 1 || c.Os > 2 || c.Architecture < 1 || c.Architecture > 2 ||
-		c.LogicalCpuCores > 64 || c.MemoryMib > 1048576 || len(c.SupportedCommands) > 5 ||
+		c.LogicalCpuCores > 64 || c.MemoryMib > 1048576 || len(c.SupportedCommands) > MaxSupportedCommands ||
 		r.Availability < 1 || r.Availability > 3 {
 		return Invalid()
 	}
 	commands := map[string]bool{}
 	for _, p := range c.SupportedCommands {
-		if p == nil || (p.CommandId != "sum" && p.CommandId != "gpu_demo" && p.CommandId != "batch" && p.CommandId != "inventory" && p.CommandId != ProfileIDGoTest) || p.WorkspaceId != "demo" || commands[p.CommandId] {
+		if p == nil || (p.CommandId != "sum" && p.CommandId != "gpu_demo" && p.CommandId != "batch" && p.CommandId != "inventory" && p.CommandId != ProfileIDGoTest && p.CommandId != CommandExec) || p.WorkspaceId != "demo" || commands[p.CommandId] {
 			return Invalid()
 		}
 		commands[p.CommandId] = true
@@ -477,7 +550,7 @@ func ValidateHeartbeat(r *pb.HeartbeatRequest) error {
 	if c.Checkpoint != nil && (!validCheckpointVer(c.Checkpoint.Version) || c.Checkpoint.FormatVersion != CheckpointFormatVersion || c.Checkpoint.RuntimeVersion != CheckpointRuntimeVersion) {
 		return Invalid()
 	}
-	if (commands["inventory"] || commands[ProfileIDGoTest]) && (c.Workspace == nil || c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxArtifactBytes == 0) {
+	if (commands["inventory"] || commands[ProfileIDGoTest] || commands[CommandExec]) && (c.Workspace == nil || c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxArtifactBytes == 0) {
 		return Invalid()
 	}
 	if c.Workspace != nil && (c.Workspace.Version != WorkspaceVersion || c.Workspace.MaxSnapshotBytes == 0 || c.Workspace.MaxSnapshotBytes > 1073741824 || c.Workspace.MaxArtifactBytes == 0 || c.Workspace.MaxArtifactBytes > 268435456) {
@@ -615,6 +688,31 @@ func ValidateCheckpointManifest(m *pb.CheckpointManifest, expectedTotal uint64, 
 		return Invalid()
 	}
 	return nil
+}
+
+func ValidateCheckpointManifestForJob(spec Spec, m *pb.CheckpointManifest) error {
+	if spec.Checkpoint == nil || m == nil {
+		return Invalid()
+	}
+	switch spec.Command {
+	case "batch":
+		total, err := demo.BatchArguments(spec.Arguments)
+		if err != nil {
+			return err
+		}
+		return ValidateCheckpointManifest(m, total, demo.BatchInputDigest(total))
+	case CommandExec:
+		if m.TotalRecords < 1 || m.TotalRecords > demo.MaxBatchRecords {
+			return Invalid()
+		}
+		snapDigest := ""
+		if spec.Snapshot != nil {
+			snapDigest = spec.Snapshot.ManifestDigest
+		}
+		return ValidateCheckpointManifest(m, m.TotalRecords, ExecInputDigest(spec.Arguments, snapDigest))
+	default:
+		return Invalid()
+	}
 }
 
 func ValidateResult(r *pb.Result) error {

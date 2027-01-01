@@ -23,7 +23,6 @@ import (
 	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
-	"github.com/CinarAksoy/Compute-Fabric/internal/telemetry"
 )
 
 var validDeviceNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
@@ -45,6 +44,7 @@ type workerLaunchConfig struct {
 	InventoryExecutable string `json:"inventory_executable,omitempty"`
 	GPUExecutable       string `json:"gpu_executable,omitempty"`
 	WatchdogExecutable  string `json:"watchdog_executable,omitempty"`
+	AllowOwnerExec      bool   `json:"allow_owner_exec"`
 	UpdatedAt           string `json:"updated_at"`
 }
 
@@ -335,6 +335,7 @@ func runInitWorker(args []string, in io.Reader, out, errOut io.Writer) error {
 	demoWorkspace := fs.String("demo-workspace", "", "Worker demo workspace directory")
 	tokenStdin := fs.Bool("token-stdin", false, "Read single-use 43-char enrollment token from stdin")
 	replace := fs.Bool("replace", false, "Replace existing local Worker identity (after revoking old device)")
+	noOwnerExec := fs.Bool("no-owner-exec", false, "Disable owner custom command execution (restrict Worker to preinstalled profiles only)")
 	noStart := fs.Bool("no-start", false, "Enroll and write config without launching Worker or Tray")
 	startTray := fs.Bool("start-tray", runtime.GOOS == "windows", "Launch fabric-tray after starting Worker on Windows")
 	waitReady := fs.Duration("wait-ready", 30*time.Second, "Wait up to this duration for local status.json connectivity")
@@ -383,7 +384,6 @@ func runInitWorker(args []string, in io.Reader, out, errOut io.Writer) error {
 	sumExe := filepath.Join(resolvedBin, exeName("sum"))
 	batchExe := filepath.Join(resolvedBin, exeName("batch"))
 	invExe := filepath.Join(resolvedBin, exeName("inventory"))
-	gpuExe := filepath.Join(resolvedBin, exeName("gpu_demo"))
 	trayExe := filepath.Join(resolvedBin, exeName("fabric-tray"))
 	watchdogExe := filepath.Join(resolvedBin, "watchdog")
 	dashExe := filepath.Join(resolvedBin, exeName("fabric-dashboard"))
@@ -400,7 +400,6 @@ func runInitWorker(args []string, in io.Reader, out, errOut io.Writer) error {
 	for _, opt := range []struct{ label, path string }{
 		{"batch", batchExe},
 		{"inventory", invExe},
-		{"gpu_demo", gpuExe},
 		{"fabric-tray", trayExe},
 		{"fabric-dashboard", dashExe},
 		{"watchdog", watchdogExe},
@@ -425,17 +424,6 @@ func runInitWorker(args []string, in io.Reader, out, errOut io.Writer) error {
 		dcancel()
 	} else {
 		fmt.Fprintln(out, "  [--] Docker (optional): not installed")
-	}
-
-	if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
-		gpus := telemetry.ProbeNVIDIA()
-		if len(gpus) > 0 {
-			fmt.Fprintf(out, "  [OK] NVIDIA GPU/NVML (optional): %d compatible device(s) detected\n", len(gpus))
-		} else {
-			fmt.Fprintln(out, "  [--] NVIDIA GPU/NVML (optional): not detected (CPU workloads unaffected)")
-		}
-	} else {
-		fmt.Fprintln(out, "  [--] NVIDIA GPU/NVML (optional): Windows AMD64 probe only on this build")
 	}
 
 	// 2. Collect Controller, policy, and paths.
@@ -627,6 +615,7 @@ func runInitWorker(args []string, in io.Reader, out, errOut io.Writer) error {
 		WorkerStateDir: stateDir,
 		DemoWorkspace:  demoDir,
 		SumExecutable:  sumExe,
+		AllowOwnerExec: !*noOwnerExec,
 		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	if _, err := os.Stat(batchExe); err == nil {
@@ -660,6 +649,7 @@ func runInitWorker(args []string, in io.Reader, out, errOut io.Writer) error {
 		"FABRIC_WORKER_STATE="+stateDir,
 		"FABRIC_DEMO_WORKSPACE="+demoDir,
 		"FABRIC_SUM_EXECUTABLE="+sumExe,
+		"FABRIC_ALLOW_OWNER_EXEC="+strconv.FormatBool(!*noOwnerExec),
 		"FABRIC_IDLE_ONLY="+strconv.FormatBool(idleOnly),
 	)
 	if idleOnly && threshStr != "" {

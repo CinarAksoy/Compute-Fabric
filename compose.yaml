@@ -1,0 +1,78 @@
+name: compute-fabric
+services:
+  postgres:
+    image: ${FABRIC_POSTGRES_IMAGE:-postgres:17-alpine}
+    environment:
+      POSTGRES_USER: fabric
+      POSTGRES_PASSWORD: ${FABRIC_DB_PASSWORD:-fabric-local-compose}
+      POSTGRES_DB: fabric
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fabric -d fabric"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  controller:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: controller
+    environment:
+      FABRIC_DATABASE_URL: postgres://fabric:${FABRIC_DB_PASSWORD:-fabric-local-compose}@postgres:5432/fabric?sslmode=disable
+      FABRIC_HTTP_ADDR: 0.0.0.0:8443
+      FABRIC_GRPC_ADDR: 0.0.0.0:8444
+      FABRIC_BOOTSTRAP_DIR: /bootstrap
+      FABRIC_BOOTSTRAP_EXPORT_DIR: /fabric-local
+      FABRIC_BOOTSTRAP_PUBLIC_URL: https://127.0.0.1:${FABRIC_HTTPS_PORT:-8443}
+      FABRIC_BOOTSTRAP_ENROLL_FILE: /enroll/worker.token
+      FABRIC_ARTIFACT_DIR: /artifacts
+    volumes:
+      - controller-state:/bootstrap
+      - artifact-data:/artifacts
+      - enroll-handoff:/enroll
+      - ./.fabric-local:/fabric-local
+    ports:
+      - "127.0.0.1:${FABRIC_HTTPS_PORT:-8443}:8443"
+      - "127.0.0.1:${FABRIC_GRPC_PORT:-8444}:8444"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    environment:
+      FABRIC_CONTROLLER_URL: https://controller:8443
+      FABRIC_GRPC_ADDRESS: controller:8444
+      FABRIC_TRUSTED_CA: /controller-bootstrap/identity/ca.pem
+      FABRIC_WORKER_STATE: /worker-state
+      FABRIC_DEMO_WORKSPACE: /worker-workspace
+      FABRIC_SUM_EXECUTABLE: /usr/local/bin/sum
+      FABRIC_BATCH_EXECUTABLE: /usr/local/bin/batch
+      FABRIC_INVENTORY_EXECUTABLE: /usr/local/bin/inventory
+      FABRIC_ALLOW_OWNER_EXEC: "true"
+      FABRIC_IDLE_ONLY: "false"
+      FABRIC_DEVICE_NAME: compose-worker
+      FABRIC_AUTO_ENROLL_TOKEN_FILE: /enroll/worker.token
+    volumes:
+      - worker-state:/worker-state
+      - worker-workspace:/worker-workspace
+      - enroll-handoff:/enroll
+      - controller-state:/controller-bootstrap:ro
+    depends_on:
+      - controller
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  controller-state:
+  artifact-data:
+  worker-state:
+  worker-workspace:
+  enroll-handoff:

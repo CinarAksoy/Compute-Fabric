@@ -213,7 +213,7 @@ func (s *Store) Submit(ctx context.Context, owner, subject, key string, canonica
 		Owner:   owner,
 		Subject: subject,
 		Type:    identity.CallerTypeStatic,
-		Scopes:  []string{"jobs:submit", "profiles:run"},
+		Scopes:  []string{"jobs:submit", "jobs:exec", "profiles:run"},
 	}
 	return s.SubmitWithOptions(ctx, caller, key, canonical, SubmitOptions{})
 }
@@ -284,6 +284,22 @@ func (s *Store) SubmitWithOptions(ctx context.Context, caller identity.Caller, k
 		if opts.TraceID != "" && scheduler.ValidTraceID(opts.TraceID) {
 			t := opts.TraceID
 			tracePtr = &t
+		}
+
+		// Owner-only exec enforcement: delegated coding agents and static callers
+		// without jobs:exec are unconditionally rejected before any other check.
+		if spec.Command == scheduler.CommandExec && !caller.CanExecCommands() {
+			pa := ""
+			if projectAlias != nil {
+				pa = *projectAlias
+			}
+			recordAuditEvent(ctx, tx, now, AuditInput{
+				ActorType: "caller", Owner: owner, Subject: subject,
+				Action: "job.submit", ResourceID: key, Outcome: "denied_owner_exec_only",
+				Detail: "command exec requires non-delegated owner scope jobs:exec", ProjectAlias: pa,
+				OperationID: key, RequestID: opts.RequestID, SessionID: sessionID, TraceID: opts.TraceID,
+			})
+			return scheduler.Denied()
 		}
 
 		// Delegated callers must stay within delegation ceilings and authorized workloads/projects.
@@ -598,7 +614,7 @@ func (s *Store) ListJobs(ctx context.Context, caller identity.Caller, filter Lis
 	}
 	if filter.CommandID != "" {
 		switch filter.CommandID {
-		case "sum", "gpu_demo", "batch", "inventory", scheduler.ProfileIDGoTest:
+		case "sum", "gpu_demo", "batch", "inventory", scheduler.ProfileIDGoTest, scheduler.CommandExec:
 		default:
 			return out, scheduler.Invalid()
 		}
@@ -781,7 +797,7 @@ func (s *Store) GetJobForCaller(ctx context.Context, caller identity.Caller, id 
 					if sched, serr2 := diagnoseProfileScheduling(ctx, tx, now, j.Owner, spec); serr2 == nil && sched != nil {
 						out["scheduling_status"] = sched
 					}
-				} else if spec.Command == "gpu_demo" || spec.Command == "batch" {
+				} else if spec.Command == "gpu_demo" || spec.Command == "batch" || spec.Command == scheduler.CommandExec {
 					if sched, serr2 := diagnoseWorkloadScheduling(ctx, tx, now, j.Owner, spec); serr2 == nil && sched != nil {
 						out["scheduling_status"] = sched
 					}
@@ -1419,6 +1435,9 @@ func diagnoseWorkloadScheduling(ctx context.Context, tx pgx.Tx, now time.Time, o
 	}
 	if spec.Command == "gpu_demo" {
 		return map[string]any{"code": "NO_COMPATIBLE_WORKER", "action": "wait", "message": "No online NVIDIA GPU Worker satisfies the requested CUDA runtime and VRAM."}, nil
+	}
+	if spec.Command == scheduler.CommandExec {
+		return map[string]any{"code": "NO_COMPATIBLE_WORKER", "action": "wait", "message": "No online Worker with owner command execution enabled satisfies the requested requirements."}, nil
 	}
 	return map[string]any{"code": "NO_COMPATIBLE_WORKER", "action": "wait", "message": "No online checkpoint-capable Worker satisfies the requested batch workload."}, nil
 }

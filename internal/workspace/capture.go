@@ -46,6 +46,7 @@ func DefaultExclusions() []ExclusionRule {
 		{Pattern: "id_ed25519", Reason: "ssh private key"},
 		{Pattern: "credentials.json", Reason: "credentials file"},
 		{Pattern: ".fabric", Reason: "fabric state"},
+		{Pattern: ".fabric-local", Reason: "local fabric bootstrap state"},
 		{Pattern: ".compute-fabric", Reason: "fabric state"},
 		{Pattern: "worker-state", Reason: "worker state"},
 		{Pattern: "node_modules", Reason: "dependency cache"},

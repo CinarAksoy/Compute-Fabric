@@ -209,12 +209,35 @@ func (r Runner) run(ctx context.Context, args []string, attempt string, timeout 
 	if e != nil {
 		return failure(), nil
 	}
-	// Use a minimal environment instead of inheriting any Fabric credentials.
+	// Use a minimal or explicitly scrubbed environment instead of inheriting any Fabric credentials.
 	systemRoot := os.Getenv("SystemRoot")
 	if systemRoot == "" {
 		return failure(), nil
 	}
-	env := append(windows.StringToUTF16("SystemRoot="+systemRoot), 0)
+	var env []uint16
+	if len(r.Env) > 0 {
+		hasSysRoot := false
+		for _, kv := range r.Env {
+			if strings.HasPrefix(strings.ToUpper(kv), "SYSTEMROOT=") {
+				hasSysRoot = true
+			}
+			u16, err := windows.UTF16FromString(kv)
+			if err != nil {
+				return failure(), nil
+			}
+			env = append(env, u16...)
+		}
+		if !hasSysRoot {
+			u16, err := windows.UTF16FromString("SystemRoot=" + systemRoot)
+			if err != nil {
+				return failure(), nil
+			}
+			env = append(env, u16...)
+		}
+		env = append(env, 0)
+	} else {
+		env = append(windows.StringToUTF16("SystemRoot="+systemRoot), 0)
+	}
 	if ctx.Err() != nil || !guard.Launch() || !guard.Continue() {
 		return nil, ErrNotLaunched
 	}

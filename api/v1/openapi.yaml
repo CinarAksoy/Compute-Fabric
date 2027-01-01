@@ -1,19 +1,20 @@
 openapi: 3.1.0
 info:
   title: Compute Fabric Controller API
-  version: 1.9.0
+  version: 1.10.0
   description: |
-    CPU, opt-in GPU, cooperative checkpointing, durable cross-device checkpoint
-    migration, workspace snapshot/artifact, isolated container execution
-    profile, delegated agent permissions, explicit job cancellation, human
-    approvals, audit, durable agent sessions, end-to-end monitoring, private
-    service registry, owner job listing / administration, and deterministic
-    zero-side-effect replay/evaluation v1 contract. All requests use HTTPS. See
-    ../../docs/contracts/controller-v1.md for transaction, normalization,
-    enrollment recovery, checkpointing, cross-device migration, workspace
-    snapshot, artifact, container execution profile, cancellation, approval,
-    agent session, monitoring, private service, owner dashboard/jobs:admin,
-    replay/evaluation, and Worker protocol rules.
+    CPU, owner-only custom command execution (exec), cooperative checkpointing,
+    durable cross-device checkpoint migration, workspace snapshot/artifact,
+    isolated container execution profile, delegated agent permissions, explicit
+    job cancellation, human approvals, audit, durable agent sessions, end-to-end
+    monitoring, private service registry, owner job listing / administration,
+    and deterministic zero-side-effect replay/evaluation v1 contract. All
+    requests use HTTPS. See ../../docs/contracts/controller-v1.md for
+    transaction, normalization, enrollment recovery, checkpointing, cross-device
+    migration, workspace snapshot, artifact, container execution profile,
+    cancellation, approval, agent session, monitoring, private service, owner
+    dashboard/jobs:admin, owner jobs:exec, replay/evaluation, and Worker
+    protocol rules.
 servers:
   - url: https://fabric.example.net
 paths:
@@ -182,6 +183,34 @@ paths:
                                 max_timeout_seconds: 120
                                 max_pids: 128
                                 max_tmp_mib: 128
+                exec:
+                  value:
+                    devices:
+                      - device_id: W1
+                        display_name: home-worker
+                        registration_status: ACTIVE
+                        availability: READY
+                        last_heartbeat_at: '2026-12-31T12:00:00Z'
+                        fresh: true
+                        slot_reserved: false
+                        capabilities:
+                          os: WINDOWS
+                          architecture: AMD64
+                          logical_cpu_cores: 8
+                          memory_mib: 16384
+                          supported_commands:
+                            - {command_id: sum, workspace_id: demo}
+                            - {command_id: batch, workspace_id: demo}
+                            - {command_id: inventory, workspace_id: demo}
+                            - {command_id: exec, workspace_id: demo}
+                          checkpoint:
+                            version: 2
+                            format_version: 1
+                            runtime_version: 1
+                          workspace:
+                            version: 1
+                            max_snapshot_bytes: 67108864
+                            max_artifact_bytes: 16777216
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -205,7 +234,7 @@ paths:
         - name: command_id
           in: query
           required: false
-          schema: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test]}
+          schema: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test, exec]}
         - name: subject
           in: query
           required: false
@@ -376,6 +405,16 @@ paths:
                     revision: c611e2cdc8de53527c524b96d4bce2b873df092b12748d591a707ed491488c1d
                     target_os: LINUX
                     target_arch: AMD64
+              exec:
+                value:
+                  command_id: exec
+                  arguments: ['python', 'train.py', '--epochs', '5']
+                  workspace_id: demo
+                  requirements: {logical_cpu_cores: 2, memory_mib: 1024}
+                  timeout_seconds: 3600
+                  snapshot:
+                    snapshot_id: S1
+                    manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
       responses:
         '201':
           description: Newly committed job
@@ -740,6 +779,39 @@ paths:
                         exit_code: 0
                         stdout: {data: eyJwcm9jZXNzZWRfcmVjb3JkcyI6MTAwMDB9, truncated: false}
                         stderr: {data: '', truncated: false}
+                execCompleted:
+                  value:
+                    job_id: J9
+                    state: SUCCEEDED
+                    spec:
+                      command_id: exec
+                      arguments: ['python', 'train.py', '--epochs', '5']
+                      workspace_id: demo
+                      requirements: {logical_cpu_cores: 2, memory_mib: 1024, os: ANY, architecture: ANY}
+                      timeout_seconds: 3600
+                      retry_policy: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
+                      snapshot:
+                        snapshot_id: S1
+                        manifest_digest: 4f97137437c0f0bc4dab6cd85fdce08c4f8ed248cd1f8824720488f5f4dcdfb7
+                    execution_attempts_used: 1
+                    trace_id: tr_2020202020202020
+                    latest_attempt:
+                      attempt_id: A10
+                      worker_id: W1
+                      fencing_token: '1'
+                      state: SUCCEEDED
+                      lease_expires_at: '2026-12-31T12:00:30Z'
+                      result:
+                        outcome: EXITED
+                        exit_code: 0
+                        stdout: {data: ZXBvY2g9NSBsb3NzPTAuMDQyCg==, truncated: false}
+                        stderr: {data: '', truncated: false}
+                        artifacts:
+                          - artifact_id: R3
+                            name: model.json
+                            media_type: application/json
+                            size: 128
+                            sha256: '3333333333333333333333333333333333333333333333333333333333333333'
         '400': {$ref: '#/components/responses/InvalidRequest'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -2900,7 +2972,7 @@ components:
       additionalProperties: false
       required: [command_id, workspace_id]
       properties:
-        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test]}
+        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test, exec]}
         workspace_id: {type: string, const: demo}
     ImageDigest:
       type: string
@@ -3159,7 +3231,7 @@ components:
         memory_mib: {type: integer, minimum: 0, maximum: 1048576}
         supported_commands:
           type: array
-          maxItems: 5
+          maxItems: 8
           uniqueItems: true
           items: {$ref: '#/components/schemas/CommandWorkspace'}
         gpu: {$ref: '#/components/schemas/GpuCapabilities'}
@@ -3255,16 +3327,16 @@ components:
       additionalProperties: false
       required: [command_id, arguments, workspace_id, requirements, timeout_seconds]
       properties:
-        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test]}
+        command_id: {type: string, enum: [sum, gpu_demo, batch, inventory, go-test, exec]}
         arguments:
-          description: Sum endpoints (2 ints 1..1000000); GPU demo count (1..1000000) and rounds (1..1000); batch record count (1 int 1..1000000); inventory and go-test empty. Canonical decimal strings.
+          description: Sum endpoints (2 ints 1..1000000); GPU demo count (1..1000000) and rounds (1..1000); batch record count (1 int 1..1000000); inventory and go-test empty; owner exec direct argv array (1..64 strings, each <= 1024 UTF-8 bytes, non-absolute program name).
           type: array
           minItems: 0
-          maxItems: 2
-          items: {type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$'}
+          maxItems: 64
+          items: {type: string, maxLength: 1024}
         workspace_id: {type: string, const: demo}
         requirements: {$ref: '#/components/schemas/CpuRequirements'}
-        timeout_seconds: {type: integer, minimum: 1, maximum: 300}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 86400}
         retry_policy:
           $ref: '#/components/schemas/RetryPolicy'
           default: {max_execution_attempts: 1, retry_on_failure: false, retry_on_loss: false}
@@ -3277,6 +3349,7 @@ components:
           then:
             not: {anyOf: [{required: [checkpoint_policy]}, {required: [snapshot]}, {required: [execution_profile]}]}
             properties:
+              timeout_seconds: {maximum: 300}
               requirements: {required: [gpu]}
               arguments:
                 minItems: 2
@@ -3290,25 +3363,30 @@ components:
             required: [checkpoint_policy]
             not: {anyOf: [{required: [snapshot]}, {required: [execution_profile]}]}
             properties:
+              timeout_seconds: {maximum: 300}
               requirements: {not: {required: [gpu]}}
               arguments:
                 minItems: 1
                 maxItems: 1
+                items: {type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$'}
         - if:
             properties: {command_id: {const: sum}}
           then:
             not: {anyOf: [{required: [checkpoint_policy]}, {required: [snapshot]}, {required: [execution_profile]}]}
             properties:
+              timeout_seconds: {maximum: 300}
               requirements: {not: {required: [gpu]}}
               arguments:
                 minItems: 2
                 maxItems: 2
+                items: {type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$'}
         - if:
             properties: {command_id: {const: inventory}}
           then:
             required: [snapshot]
             not: {anyOf: [{required: [checkpoint_policy]}, {required: [execution_profile]}]}
             properties:
+              timeout_seconds: {maximum: 300}
               requirements: {not: {required: [gpu]}}
               arguments:
                 minItems: 0
@@ -3319,10 +3397,23 @@ components:
             required: [snapshot, execution_profile]
             not: {required: [checkpoint_policy]}
             properties:
+              timeout_seconds: {maximum: 300}
               requirements: {not: {required: [gpu]}}
               arguments:
                 minItems: 0
                 maxItems: 0
+        - if:
+            properties: {command_id: {const: exec}}
+          then:
+            not: {required: [execution_profile]}
+            properties:
+              timeout_seconds: {maximum: 86400}
+              requirements: {not: {required: [gpu]}}
+              arguments:
+                minItems: 1
+                maxItems: 64
+                prefixItems:
+                  - {type: string, minLength: 1, maxLength: 1024}
     JobSpec:
       allOf:
         - {$ref: '#/components/schemas/SubmitJob'}

@@ -711,3 +711,98 @@ class CheckpointHelper:
         **kwargs: Any,
     ) -> tuple[Manifest, str, int]:
         return verify_manifest(job_dir, manifest_rel_dir, manifest_name, **kwargs)
+
+
+class UserCheckpoint:
+    """Ergonomic helper for custom Python scripts run via `fabric run --checkpoint -- python train.py`.
+
+    Reads `FABRIC_CHECKPOINT_STATE_DIR` and `FABRIC_CHECKPOINT_REQUEST_FILE` injected by the Worker.
+    When running locally outside Compute Fabric, `should_checkpoint()` returns False and `load_*`
+    reads from an optional local fallback directory.
+    """
+
+    def __init__(
+        self,
+        state_dir: Optional[str] = None,
+        request_file: Optional[str] = None,
+        exit_code: int = EXIT_CODE_CHECKPOINTED,
+    ) -> None:
+        self.state_dir = state_dir or ""
+        self.request_file = request_file or ""
+        self.exit_code = exit_code
+
+    @classmethod
+    def from_env(cls, *, fallback_dir: Optional[str | os.PathLike[str]] = None) -> "UserCheckpoint":
+        state_dir = os.environ.get("FABRIC_CHECKPOINT_STATE_DIR", "").strip()
+        if not state_dir and fallback_dir is not None:
+            state_dir = os.path.abspath(str(fallback_dir))
+            os.makedirs(state_dir, exist_ok=True)
+        req_file = os.environ.get("FABRIC_CHECKPOINT_REQUEST_FILE", "").strip()
+        raw_code = os.environ.get("FABRIC_CHECKPOINT_EXIT_CODE", "").strip()
+        code = int(raw_code) if raw_code.isdigit() else EXIT_CODE_CHECKPOINTED
+        return cls(state_dir=state_dir, request_file=req_file, exit_code=code)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.state_dir)
+
+    def should_checkpoint(self) -> bool:
+        return requested(self.request_file)
+
+    def load_bytes(self, filename: str = "state.bin") -> Optional[bytes]:
+        if not self.state_dir:
+            return None
+        path = safe_path(self.state_dir, filename, must_exist=False)
+        if not os.path.exists(path):
+            return None
+        with open(path, "rb") as f:
+            return f.read()
+
+    def load_json(self, filename: str = "state.json") -> Optional[Any]:
+        raw = self.load_bytes(filename)
+        if raw is None:
+            return None
+        return json.loads(raw.decode("utf-8"))
+
+    def save_bytes(
+        self,
+        data: bytes,
+        *,
+        filename: str = "state.bin",
+        step: Optional[int] = None,
+        total_steps: Optional[int] = None,
+    ) -> str:
+        if not self.state_dir:
+            raise ValidationError("FABRIC_CHECKPOINT_STATE_DIR is not configured")
+        target = safe_path(self.state_dir, filename, must_exist=False)
+        atomic_write(target, bytes(data))
+        if step is not None and total_steps is not None:
+            prog_path = safe_path(self.state_dir, "_fabric_progress.json", must_exist=False)
+            prog = json.dumps(
+                {"processed_records": int(step), "total_records": int(total_steps)},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            atomic_write(prog_path, prog)
+        return target
+
+    def save_json(
+        self,
+        obj: Any,
+        *,
+        filename: str = "state.json",
+        step: Optional[int] = None,
+        total_steps: Optional[int] = None,
+    ) -> str:
+        payload = json.dumps(obj, sort_keys=True).encode("utf-8")
+        return self.save_bytes(payload, filename=filename, step=step, total_steps=total_steps)
+
+    def save_json_and_exit(
+        self,
+        obj: Any,
+        *,
+        filename: str = "state.json",
+        step: Optional[int] = None,
+        total_steps: Optional[int] = None,
+    ) -> None:
+        self.save_json(obj, filename=filename, step=step, total_steps=total_steps)
+        raise SystemExit(self.exit_code)

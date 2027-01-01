@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/demo"
@@ -75,6 +76,7 @@ type Binding struct {
 	ManifestDigest   string // optional; checked when non-empty
 	Generation       uint32 // optional; checked when > 0
 	ProcessedRecords *uint64
+	OpaqueSegments   bool // true for owner exec checkpoints (verifies SHA-256 & byte bounds without batch record format)
 }
 
 // Summary is the bounded JSON payload printed to stdout by cmd/batch.
@@ -243,12 +245,22 @@ func Requested(requestFile string) bool {
 }
 
 // PublishManifest validates, encodes, flushes, and atomically replaces a
-// manifest file, returning the canonical JSON bytes and SHA-256 hex digest.
+// batch manifest file, returning the canonical JSON bytes and SHA-256 hex digest.
 func PublishManifest(dir, name string, m Manifest) ([]byte, string, error) {
+	return publishManifest(dir, name, m, false)
+}
+
+// PublishOpaqueManifest validates and publishes an owner-exec checkpoint manifest
+// whose segments carry arbitrary SHA-256-verified state bytes.
+func PublishOpaqueManifest(dir, name string, m Manifest) ([]byte, string, error) {
+	return publishManifest(dir, name, m, true)
+}
+
+func publishManifest(dir, name string, m Manifest, opaque bool) ([]byte, string, error) {
 	if m.Segments == nil {
 		m.Segments = []Segment{}
 	}
-	if err := validateManifestFields(m); err != nil {
+	if err := validateManifestFieldsMode(m, opaque); err != nil {
 		return nil, "", err
 	}
 	raw, err := json.Marshal(m)
@@ -270,6 +282,10 @@ func PublishManifest(dir, name string, m Manifest) ([]byte, string, error) {
 }
 
 func validateManifestFields(m Manifest) error {
+	return validateManifestFieldsMode(m, false)
+}
+
+func validateManifestFieldsMode(m Manifest, opaque bool) error {
 	if m.FormatVersion != FormatVersion || m.RuntimeVersion != RuntimeVersion {
 		return errors.New("unsupported checkpoint format or runtime version")
 	}
@@ -282,7 +298,7 @@ func validateManifestFields(m Manifest) error {
 	if m.TotalRecords < 1 || m.TotalRecords > demo.MaxBatchRecords || m.ProcessedRecords > m.TotalRecords {
 		return errors.New("invalid manifest record bounds")
 	}
-	if !sha256Pattern.MatchString(m.InputDigest) || m.InputDigest != demo.BatchInputDigest(m.TotalRecords) {
+	if !sha256Pattern.MatchString(m.InputDigest) || (!opaque && m.InputDigest != demo.BatchInputDigest(m.TotalRecords)) {
 		return errors.New("manifest input digest mismatch")
 	}
 	if len(m.Segments) > MaxSegments {
@@ -375,7 +391,7 @@ func VerifyManifest(jobDir, manifestRelDir, manifestName string, bind Binding) (
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return Manifest{}, "", 0, errors.New("trailing data in manifest")
 	}
-	if err := validateManifestFields(m); err != nil {
+	if err := validateManifestFieldsMode(m, bind.OpaqueSegments); err != nil {
 		return Manifest{}, "", 0, err
 	}
 	if bind.FormatVersion != 0 && m.FormatVersion != bind.FormatVersion {
@@ -416,12 +432,276 @@ func VerifyManifest(jobDir, manifestRelDir, manifestName string, bind Binding) (
 		if err != nil {
 			return Manifest{}, "", 0, fmt.Errorf("segment %s invalid: %w", seg.File, err)
 		}
-		if err := verifySegmentFile(segPath, seg); err != nil {
+		if bind.OpaqueSegments {
+			if err := verifyOpaqueSegmentFile(segPath, seg); err != nil {
+				return Manifest{}, "", 0, fmt.Errorf("segment %s corrupt: %w", seg.File, err)
+			}
+		} else if err := verifySegmentFile(segPath, seg); err != nil {
 			return Manifest{}, "", 0, fmt.Errorf("segment %s corrupt: %w", seg.File, err)
 		}
 		totalBytes += seg.Bytes
 	}
 	return m, digest, totalBytes, nil
+}
+
+func verifyOpaqueSegmentFile(path string, seg Segment) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("segment must be a regular file")
+	}
+	if info.Size() != seg.Bytes {
+		return errors.New("segment byte length mismatch")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return err
+	}
+	if n != seg.Bytes {
+		return errors.New("segment read size mismatch")
+	}
+	if hex.EncodeToString(h.Sum(nil)) != seg.SHA256 {
+		return errors.New("segment SHA-256 digest mismatch")
+	}
+	return nil
+}
+
+type opaqueStateBundle struct {
+	Version          uint32            `json:"version"`
+	ProcessedRecords uint64            `json:"processed_records"`
+	TotalRecords     uint64            `json:"total_records"`
+	Files            []opaqueStateFile `json:"files"`
+}
+
+type opaqueStateFile struct {
+	Name string `json:"name"`
+	Data []byte `json:"data"`
+}
+
+type opaqueProgressMeta struct {
+	ProcessedRecords uint64 `json:"processed_records"`
+	TotalRecords     uint64 `json:"total_records"`
+}
+
+// PackStateDir packages regular files written into stateDir by an owner exec
+// workload into an immutable SHA-256-verified segment and generation manifest.
+func PackStateDir(jobDir, stateDir, jobID, attemptID, deviceID, inputDigest, prevManifest string) (Summary, error) {
+	validJobDir, err := ValidateRoot(jobDir)
+	if err != nil {
+		return Summary{}, err
+	}
+	validStateDir, err := ValidateRoot(stateDir)
+	if err != nil {
+		return Summary{}, err
+	}
+	var prevGen uint32
+	var prevProcessed uint64
+	var totalRecords uint64 = 1000
+	var prevSegments []Segment
+	if prevManifest != "" {
+		pm, _, _, verr := VerifyManifest(validJobDir, "manifests", prevManifest, Binding{
+			FormatVersion:  FormatVersion,
+			RuntimeVersion: RuntimeVersion,
+			JobID:          jobID,
+			InputDigest:    inputDigest,
+			OpaqueSegments: true,
+		})
+		if verr != nil {
+			return Summary{}, verr
+		}
+		prevGen = pm.Generation
+		prevProcessed = pm.ProcessedRecords
+		totalRecords = pm.TotalRecords
+		prevSegments = append(prevSegments, pm.Segments...)
+	}
+	nextGen := prevGen + 1
+	if nextGen > MaxGenerations {
+		return Summary{}, errors.New("maximum checkpoint generations exceeded")
+	}
+
+	entries, err := os.ReadDir(validStateDir)
+	if err != nil {
+		return Summary{}, err
+	}
+	var files []opaqueStateFile
+	var customProgress *opaqueProgressMeta
+	var rawBytes int64
+	for _, ent := range entries {
+		name := ent.Name()
+		full, serr := SafePath(validStateDir, name, true)
+		if serr != nil {
+			return Summary{}, fmt.Errorf("invalid checkpoint state file %q: %w", name, serr)
+		}
+		data, rerr := os.ReadFile(full)
+		if rerr != nil {
+			return Summary{}, rerr
+		}
+		if name == "_fabric_progress.json" {
+			var pm opaqueProgressMeta
+			if json.Unmarshal(data, &pm) == nil && pm.TotalRecords >= 1 && pm.TotalRecords <= demo.MaxBatchRecords && pm.ProcessedRecords <= pm.TotalRecords {
+				if prevManifest == "" {
+					totalRecords = pm.TotalRecords
+				}
+				if pm.TotalRecords == totalRecords && pm.ProcessedRecords > prevProcessed {
+					customProgress = &pm
+				}
+			}
+			continue
+		}
+		rawBytes += int64(len(data))
+		if rawBytes > MaxSegmentBytes/2 {
+			return Summary{}, errors.New("checkpoint state directory exceeds segment size limit")
+		}
+		files = append(files, opaqueStateFile{Name: name, Data: data})
+	}
+	if len(files) == 0 {
+		return Summary{}, errors.New("checkpoint state directory is empty")
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+
+	processed := prevProcessed + 1
+	if customProgress != nil {
+		processed = customProgress.ProcessedRecords
+	}
+	if processed > totalRecords {
+		processed = totalRecords
+	}
+	if processed <= prevProcessed {
+		return Summary{}, errors.New("checkpoint progress did not advance")
+	}
+
+	bundleBytes, err := json.Marshal(opaqueStateBundle{
+		Version:          1,
+		ProcessedRecords: processed,
+		TotalRecords:     totalRecords,
+		Files:            files,
+	})
+	if err != nil {
+		return Summary{}, err
+	}
+	if len(bundleBytes) == 0 || len(bundleBytes) > MaxSegmentBytes {
+		return Summary{}, errors.New("checkpoint state bundle out of bounds")
+	}
+	segSum := sha256.Sum256(bundleBytes)
+	segSHA := hex.EncodeToString(segSum[:])
+	startID := prevProcessed + 1
+	endID := processed
+	segName := SegmentFilename(attemptID, nextGen, startID, endID)
+	segmentsDir, err := ValidateRoot(filepath.Join(validJobDir, "segments"))
+	if err != nil {
+		return Summary{}, err
+	}
+	segTarget, err := SafePath(segmentsDir, segName, false)
+	if err != nil {
+		return Summary{}, err
+	}
+	if err := localstate.Write(segTarget, bundleBytes); err != nil {
+		return Summary{}, err
+	}
+	allSegs := append(prevSegments, Segment{
+		File:    segName,
+		StartID: startID,
+		EndID:   endID,
+		Bytes:   int64(len(bundleBytes)),
+		SHA256:  segSHA,
+	})
+	var totalBytes int64
+	for _, s := range allSegs {
+		totalBytes += s.Bytes
+	}
+	manifestsDir, err := ValidateRoot(filepath.Join(validJobDir, "manifests"))
+	if err != nil {
+		return Summary{}, err
+	}
+	manifestName := ManifestFilename(nextGen)
+	m := Manifest{
+		FormatVersion:    FormatVersion,
+		RuntimeVersion:   RuntimeVersion,
+		JobID:            jobID,
+		SourceAttemptID:  attemptID,
+		DeviceID:         deviceID,
+		Generation:       nextGen,
+		TotalRecords:     totalRecords,
+		ProcessedRecords: processed,
+		InputDigest:      inputDigest,
+		Segments:         allSegs,
+	}
+	_, manifestDigest, err := PublishOpaqueManifest(manifestsDir, manifestName, m)
+	if err != nil {
+		_ = os.Remove(segTarget)
+		return Summary{}, err
+	}
+	return Summary{
+		Status:           "CHECKPOINTED",
+		JobID:            jobID,
+		AttemptID:        attemptID,
+		Generation:       nextGen,
+		ProcessedRecords: processed,
+		TotalRecords:     totalRecords,
+		ManifestFile:     manifestName,
+		ManifestDigest:   manifestDigest,
+		SegmentCount:     len(allSegs),
+		TotalBytes:       totalBytes,
+	}, nil
+}
+
+// RestoreStateDir verifies manifestName and unpacks the latest state segment
+// files into stateDir so a resumed owner exec job sees its saved files immediately.
+func RestoreStateDir(jobDir, manifestName, stateDir string, bind Binding) error {
+	bind.OpaqueSegments = true
+	m, _, _, err := VerifyManifest(jobDir, "manifests", manifestName, bind)
+	if err != nil {
+		return err
+	}
+	if len(m.Segments) == 0 {
+		return nil
+	}
+	validStateDir, err := ValidateRoot(stateDir)
+	if err != nil {
+		return err
+	}
+	segmentsDir, err := ValidateRoot(filepath.Join(jobDir, "segments"))
+	if err != nil {
+		return err
+	}
+	latest := m.Segments[len(m.Segments)-1]
+	segPath, err := SafePath(segmentsDir, latest.File, true)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(segPath)
+	if err != nil {
+		return err
+	}
+	var bundle opaqueStateBundle
+	if err := json.Unmarshal(raw, &bundle); err != nil || bundle.Version != 1 {
+		return errors.New("invalid opaque checkpoint state bundle")
+	}
+	for _, f := range bundle.Files {
+		target, serr := SafePath(validStateDir, f.Name, false)
+		if serr != nil {
+			return serr
+		}
+		if err := localstate.Write(target, f.Data); err != nil {
+			return err
+		}
+	}
+	progJSON, _ := json.Marshal(opaqueProgressMeta{
+		ProcessedRecords: m.ProcessedRecords,
+		TotalRecords:     m.TotalRecords,
+	})
+	if progTarget, perr := SafePath(validStateDir, "_fabric_progress.json", false); perr == nil {
+		_ = localstate.Write(progTarget, progJSON)
+	}
+	return nil
 }
 
 func verifySegmentFile(path string, seg Segment) error {

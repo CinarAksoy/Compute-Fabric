@@ -1,6 +1,6 @@
 # Configuration, Binaries & Scopes Reference
 
-This reference documents every executable in `cmd/`, every `FABRIC_*` environment variable read by the codebase, the `callers.json` authentication schema, all 18 caller scopes, CLI exit codes, and default state directories.
+This reference documents every executable in `cmd/`, every `FABRIC_*` environment variable read by the codebase, the `callers.json` authentication schema, all 19 caller scopes (including owner-only `jobs:exec`), CLI exit codes, and default state directories.
 
 ---
 
@@ -71,9 +71,11 @@ Override with `FABRIC_CLI_STATE` (for `fabric` / `fabric-dashboard` profile disc
 | `FABRIC_WORKER_STATE` | Optional | OS default `worker` dir | Absolute local fixed-drive path for mTLS identity, journals, `status.json`, `pause`, `stop`, and `policy.json`. |
 | `FABRIC_DEMO_WORKSPACE` | Yes (`start`) | — | Absolute path to the isolated job workspace directory (`demo`). |
 | `FABRIC_SUM_EXECUTABLE` | Yes (`start`) | — | Absolute path to preinstalled `sum` executable. |
+| `FABRIC_ALLOW_OWNER_EXEC` | Optional | `false` (`true` via `fabric up` / `compose.yaml` / `fabric init worker`) | Set `true` to allow non-delegated owner `exec` jobs (`fabric run -- <command>`) in a credential-scrubbed direct-`argv` process. |
+| `FABRIC_AUTO_ENROLL_TOKEN_FILE` | Optional | *(none)* | Internal bootstrap token file consumed once on first start when `identity.json` is absent (used by `compose.yaml`). |
 | `FABRIC_IDLE_ONLY` | Optional | `false` | Set `true` to enable Windows owner-idle admission (reserves 1 CPU when `> 1` and 512 MiB RAM). |
 | `FABRIC_IDLE_THRESHOLD` | Optional | `5m` | Continuous idle duration before admitting work (`1s`–`24h`). |
-| `FABRIC_GPU_EXECUTABLE` | Optional | *(disabled)* | Absolute path to `gpu_demo.exe`; requires `FABRIC_IDLE_ONLY=true`. |
+| `FABRIC_GPU_EXECUTABLE` | Optional | *(disabled / unverified)* | Experimental path to `gpu_demo.exe` (excluded from release bundles and launch claims pending physical NVIDIA verification). |
 | `FABRIC_BATCH_EXECUTABLE` | Optional | *(disabled)* | Absolute path to cooperative-checkpoint `batch.exe`. |
 | `FABRIC_INVENTORY_EXECUTABLE` | Optional | *(disabled)* | Absolute path to workspace snapshot `inventory.exe`. |
 | `FABRIC_GOTEST_IMAGE` | Optional | *(disabled)* | Immutable digest-pinned Go image (`repo@sha256:...` or `sha256:...`) for offline `go-test` container profile. |

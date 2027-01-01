@@ -41,6 +41,9 @@ apps/dashboard/dist/
 # Reproducible release bundles (built out-of-tree or under dist/release/)
 /dist/
 
+# Local one-command bootstrap credentials & CA (docker compose up / fabric up)
+.fabric-local/
+
 # SDK build artifacts, caches, and dev dependencies
 sdk/typescript/node_modules/
 sdk/typescript/dist/

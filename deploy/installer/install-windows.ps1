@@ -49,6 +49,7 @@ Assert-OutsideGitRepo $InstallDir
 Assert-OutsideGitRepo $StateDir
 
 $ExpectedFiles = @(
+    "controller.exe",
     "fabric.exe",
     "worker.exe",
     "fabric-mcp.exe",
@@ -58,7 +59,6 @@ $ExpectedFiles = @(
     "sum.exe",
     "batch.exe",
     "inventory.exe",
-    "gpu_demo.exe",
     "watchdog",
     "uninstall-windows.ps1"
 )
@@ -85,8 +85,7 @@ if ($osInfo) {
     Write-Host "Host: $($osInfo.Caption) | CPUs: $cpuInfo | RAM: ${freeMB} MiB free / ${totMB} MiB total"
 }
 $hasDocker = [bool](Get-Command docker -ErrorAction SilentlyContinue)
-$hasNvml = Test-Path (Join-Path $env:SystemRoot "System32\nvml.dll")
-Write-Host "Optional Docker CLI present: $hasDocker | Optional NVIDIA nvml.dll present: $hasNvml"
+Write-Host "Optional Docker CLI present: $hasDocker"
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $StateDir, $DemoDir | Out-Null
 

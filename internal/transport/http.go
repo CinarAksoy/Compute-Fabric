@@ -504,40 +504,59 @@ func integer64(v any, lo, hi int64) (int64, bool) {
 func normalize(m map[string]any) (scheduler.Spec, error) {
 	s := scheduler.Spec{Command: "sum", Workspace: "demo", Arguments: []string{}, Requirements: scheduler.Requirements{OS: "ANY", Arch: "ANY"}, Retry: scheduler.Retry{Max: 1}}
 	if !fields(m, []string{"command_id", "arguments", "workspace_id", "requirements", "timeout_seconds"}, []string{"retry_policy", "checkpoint_policy", "snapshot", "execution_profile"}) ||
-		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo" && m["command_id"] != "batch" && m["command_id"] != "inventory" && m["command_id"] != scheduler.ProfileIDGoTest) || m["workspace_id"] != "demo" {
+		(m["command_id"] != "sum" && m["command_id"] != "gpu_demo" && m["command_id"] != "batch" && m["command_id"] != "inventory" && m["command_id"] != scheduler.ProfileIDGoTest && m["command_id"] != scheduler.CommandExec) || m["workspace_id"] != "demo" {
 		return s, scheduler.Invalid()
 	}
 	s.Command = m["command_id"].(string)
 	a, ok := m["arguments"].([]any)
-	expectedArgs := 2
-	switch s.Command {
-	case "batch":
-		expectedArgs = 1
-	case "inventory", scheduler.ProfileIDGoTest:
-		expectedArgs = 0
-	}
-	if !ok || len(a) != expectedArgs {
+	if !ok {
 		return s, scheduler.Invalid()
 	}
-	for _, v := range a {
-		arg, ok := v.(string)
-		if !ok || !argumentPattern.MatchString(arg) {
+	if s.Command == scheduler.CommandExec {
+		if len(a) < 1 || len(a) > scheduler.MaxExecArguments {
 			return s, scheduler.Invalid()
 		}
-		s.Arguments = append(s.Arguments, arg)
-	}
-	switch s.Command {
-	case "sum":
-		if _, err := demo.Sum(s.Arguments); err != nil {
+		for _, v := range a {
+			arg, ok := v.(string)
+			if !ok {
+				return s, scheduler.Invalid()
+			}
+			s.Arguments = append(s.Arguments, arg)
+		}
+		if !scheduler.ValidExecArguments(s.Arguments) {
 			return s, scheduler.Invalid()
 		}
-	case "gpu_demo":
-		if _, _, err := demo.GPUArguments(s.Arguments); err != nil {
+	} else {
+		expectedArgs := 2
+		switch s.Command {
+		case "batch":
+			expectedArgs = 1
+		case "inventory", scheduler.ProfileIDGoTest:
+			expectedArgs = 0
+		}
+		if len(a) != expectedArgs {
 			return s, scheduler.Invalid()
 		}
-	case "batch":
-		if _, err := demo.BatchArguments(s.Arguments); err != nil {
-			return s, scheduler.Invalid()
+		for _, v := range a {
+			arg, ok := v.(string)
+			if !ok || !argumentPattern.MatchString(arg) {
+				return s, scheduler.Invalid()
+			}
+			s.Arguments = append(s.Arguments, arg)
+		}
+		switch s.Command {
+		case "sum":
+			if _, err := demo.Sum(s.Arguments); err != nil {
+				return s, scheduler.Invalid()
+			}
+		case "gpu_demo":
+			if _, _, err := demo.GPUArguments(s.Arguments); err != nil {
+				return s, scheduler.Invalid()
+			}
+		case "batch":
+			if _, err := demo.BatchArguments(s.Arguments); err != nil {
+				return s, scheduler.Invalid()
+			}
 		}
 	}
 	r, ok := m["requirements"].(map[string]any)
@@ -586,7 +605,7 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 	}
 	if raw, exists := m["checkpoint_policy"]; exists {
 		cp, ok := raw.(map[string]any)
-		if s.Command != "batch" || !ok || !fields(cp, []string{"version", "format_version", "runtime_version"}, []string{"migratable"}) {
+		if (s.Command != "batch" && s.Command != scheduler.CommandExec) || !ok || !fields(cp, []string{"version", "format_version", "runtime_version"}, []string{"migratable"}) {
 			return s, scheduler.Invalid()
 		}
 		v, ok1 := integer(cp["version"], scheduler.CheckpointVersion, scheduler.CheckpointVersion)
@@ -609,7 +628,7 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 	}
 	if raw, exists := m["snapshot"]; exists {
 		sn, ok := raw.(map[string]any)
-		if (s.Command != "inventory" && s.Command != scheduler.ProfileIDGoTest) || !ok || !fields(sn, []string{"snapshot_id", "manifest_digest"}, nil) {
+		if (s.Command != "inventory" && s.Command != scheduler.ProfileIDGoTest && s.Command != scheduler.CommandExec) || !ok || !fields(sn, []string{"snapshot_id", "manifest_digest"}, nil) {
 			return s, scheduler.Invalid()
 		}
 		sid, ok1 := sn["snapshot_id"].(string)
@@ -649,7 +668,11 @@ func normalize(m map[string]any) (scheduler.Spec, error) {
 	} else if s.Command == scheduler.ProfileIDGoTest {
 		return s, scheduler.Invalid()
 	}
-	s.Timeout, valid = integer(m["timeout_seconds"], 1, 300)
+	maxTimeout := uint32(300)
+	if s.Command == scheduler.CommandExec {
+		maxTimeout = scheduler.MaxExecTimeoutSeconds
+	}
+	s.Timeout, valid = integer(m["timeout_seconds"], 1, maxTimeout)
 	if !valid {
 		return s, scheduler.Invalid()
 	}
@@ -690,6 +713,17 @@ func (h HTTP) submit(w http.ResponseWriter, r *http.Request) {
 	spec, err := normalize(m)
 	if err != nil {
 		invalid(w)
+		return
+	}
+	if spec.Command == scheduler.CommandExec && !c.CanExecCommands() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "command exec requires non-delegated owner scope jobs:exec", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
 		return
 	}
 	var approvalID *int64

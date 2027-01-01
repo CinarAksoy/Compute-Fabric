@@ -1,0 +1,10 @@
+.git
+.fabric-local
+dist
+*.exe
+*.test
+apps/dashboard/node_modules
+apps/dashboard/dist
+sdk/typescript/node_modules
+sdk/python/.venv
+**/__pycache__

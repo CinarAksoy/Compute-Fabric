@@ -353,8 +353,8 @@ def validate_shared_examples(document, pool, examples):
         raise ValueError("Worked HTTP Step 14 MonitoringSummary.compute_ms example invalid")
     print("Job list summaries and MonitoringSummary.compute_ms examples agree")
 
-    if document["info"]["version"] != "1.9.0":
-        raise ValueError(f"Expected OpenAPI version 1.9.0, got {document['info']['version']}")
+    if document["info"]["version"] != "1.10.0":
+        raise ValueError(f"Expected OpenAPI version 1.10.0, got {document['info']['version']}")
     s19_job = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batchMigratedCompleted"]["value"]
     s19_dev = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["batchMigration"]["value"]["devices"][0]
     s19_caps = next(r.capabilities.checkpoint for r in examples["HeartbeatRequest"] if r.capabilities.HasField("checkpoint") and r.capabilities.checkpoint.version == 2)
@@ -416,6 +416,35 @@ def validate_shared_examples(document, pool, examples):
     ):
         raise ValueError("Worked HTTP Step 19 replay/evaluation examples disagree")
     print("Step 19 durable checkpoint migration, v2 capabilities, and zero-side-effect replay examples agree")
+
+    exec_job = paths["/v1/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["execCompleted"]["value"]
+    exec_dev = paths["/v1/devices"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["exec"]["value"]["devices"][0]
+    exec_offer = next(r.offer for r in examples["ClaimWorkResponse"] if r.HasField("offer") and r.offer.job.command_id == "exec")
+    exec_accept = next(r for r in examples["AcceptAttemptRequest"] if r.attempt == exec_offer.attempt)
+    exec_report = next(r for r in examples["ReportResultRequest"] if r.attempt == exec_offer.attempt)
+    exec_hb = next(
+        r.capabilities
+        for r in examples["HeartbeatRequest"]
+        if any(c.command_id == "exec" for c in r.capabilities.supported_commands)
+    )
+    exec_spec = MessageToDict(exec_offer.job, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    exec_spec["requirements"]["os"] = exec_spec["requirements"]["os"].removeprefix("OPERATING_SYSTEM_")
+    exec_spec["requirements"]["architecture"] = exec_spec["requirements"]["architecture"].removeprefix("ARCHITECTURE_")
+    if exec_spec != exec_job["spec"]:
+        raise ValueError("Owner exec normalized request examples disagree")
+    if not (
+        any(c["command_id"] == "exec" for c in exec_dev["capabilities"]["supported_commands"])
+        and exec_hb.workspace.version == 1
+        and exec_accept.snapshot_id == exec_offer.job.snapshot.snapshot_id
+        and exec_job["job_id"] == exec_offer.attempt.job_id
+        and exec_job["latest_attempt"]["attempt_id"] == exec_offer.attempt.attempt_id
+        and exec_job["trace_id"] == exec_offer.trace_id
+        and base64.b64decode(exec_job["latest_attempt"]["result"]["stdout"]["data"], validate=True) == exec_report.result.stdout.data == b"epoch=5 loss=0.042\n"
+        and len(exec_report.result.artifacts) == 1
+        and exec_report.result.artifacts[0].name == "model.json"
+    ):
+        raise ValueError("Worked HTTP and protobuf owner exec examples disagree")
+    print("Owner-only exec capability, normalized argv spec, snapshot staging, and output artifact examples agree")
 
 
 def validate_enrollment_example(document):

@@ -1,5 +1,6 @@
 """Official zero-dependency Python SDK for Compute Fabric (OpenAPI v1.8.0)."""
 
+from .checkpoint import EXIT_CODE_CHECKPOINTED, UserCheckpoint
 from .client import Client
 from .config import (
     MAX_CA_PEM_BYTES,
@@ -84,6 +85,8 @@ __all__ = [
     "StateConflictError",
     "SubmitJobResult",
     "UsageRecord",
+    "UserCheckpoint",
+    "EXIT_CODE_CHECKPOINTED",
     "ValidationError",
     "decode_output_text",
     "default_profile_dir",

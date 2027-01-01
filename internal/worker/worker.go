@@ -59,6 +59,7 @@ type Worker struct {
 	BatchExecutable                                 string
 	BatchExtraArgs                                  []string // Test-only pacing/barrier flags; never populated from job args.
 	InventoryExecutable                             string
+	AllowOwnerExec                                  bool
 	Container                                       *execution.ContainerRunner
 	Services                                        *ServiceSupervisor
 	MaxSnapshotBytes                                uint64
@@ -225,6 +226,23 @@ func (w *Worker) capabilities() *pb.Capabilities {
 			MaxArtifactBytes: w.maxArtifactBytes(),
 		}
 		c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: "inventory", WorkspaceId: "demo"})
+	}
+	if w.AllowOwnerExec && w.Runner.Configured() {
+		if c.Workspace == nil {
+			c.Workspace = &pb.WorkspaceCapabilities{
+				Version:          scheduler.WorkspaceVersion,
+				MaxSnapshotBytes: w.maxSnapshotBytes(),
+				MaxArtifactBytes: w.maxArtifactBytes(),
+			}
+		}
+		if c.Checkpoint == nil {
+			c.Checkpoint = &pb.CheckpointCapabilities{
+				Version:        scheduler.CheckpointMigrationVersion,
+				FormatVersion:  scheduler.CheckpointFormatVersion,
+				RuntimeVersion: scheduler.CheckpointRuntimeVersion,
+			}
+		}
+		c.SupportedCommands = append(c.SupportedCommands, &pb.CommandWorkspace{CommandId: scheduler.CommandExec, WorkspaceId: "demo"})
 	}
 	if w.Container != nil && w.Container.Configured() {
 		if cc, ok := w.containerCaps.Load().(*pb.ContainerCapabilities); ok && cc != nil && len(cc.Profiles) > 0 {
@@ -710,7 +728,11 @@ func grantDeadline(start time.Duration, g *pb.LeaseGrant, maximum time.Duration)
 	return start + time.Duration(g.RemainingMs)*time.Millisecond
 }
 func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) bool {
-	if w.available(ctx, false) != pb.Availability_AVAILABILITY_READY || !policy.Matches(j, w.jobCapabilities(), selected) || j.TimeoutSeconds < 1 || j.TimeoutSeconds > 300 {
+	maxTimeout := uint32(300)
+	if j != nil && j.CommandId == scheduler.CommandExec {
+		maxTimeout = scheduler.MaxExecTimeoutSeconds
+	}
+	if w.available(ctx, false) != pb.Availability_AVAILABILITY_READY || !policy.Matches(j, w.jobCapabilities(), selected) || j.TimeoutSeconds < 1 || j.TimeoutSeconds > maxTimeout {
 		return false
 	}
 	switch j.CommandId {
@@ -731,6 +753,14 @@ func (w *Worker) validJob(ctx context.Context, j *pb.JobSpec, selected string) b
 			return false
 		}
 		return scheduler.ValidSHA256(j.Snapshot.ManifestDigest)
+	case scheduler.CommandExec:
+		if !w.AllowOwnerExec || !w.Runner.Ready() || j.ExecutionProfile != nil || j.Requirements.GetGpu() != nil || !scheduler.ValidExecArguments(j.Arguments) {
+			return false
+		}
+		if j.Snapshot != nil && !scheduler.ValidSHA256(j.Snapshot.ManifestDigest) {
+			return false
+		}
+		return true
 	case scheduler.ProfileIDGoTest:
 		if w.Container == nil || !w.Container.Configured() || j.Snapshot == nil || j.ExecutionProfile == nil || len(j.Arguments) != 0 {
 			return false
@@ -780,11 +810,11 @@ func (w *Worker) verifyResumeCheckpoint(j *pb.JobSpec, cp *pb.CheckpointRef) (st
 		}
 		sourceDeviceID = cp.DeviceId
 	}
-	total, err := demo.BatchArguments(j.Arguments)
+	total, expectedInputDigest, opaque, err := checkpointJobExpectations(j, cp.TotalRecords)
 	if err != nil {
 		return "", err
 	}
-	if cp.TotalRecords != total || cp.InputDigest != demo.BatchInputDigest(total) {
+	if cp.TotalRecords != total || cp.InputDigest != expectedInputDigest {
 		return "", errors.New("checkpoint input mismatch")
 	}
 	jobDir, err := checkpoint.JobDir(w.Runner.Workspace, cp.JobId)
@@ -804,6 +834,7 @@ func (w *Worker) verifyResumeCheckpoint(j *pb.JobSpec, cp *pb.CheckpointRef) (st
 		ManifestDigest:   cp.ManifestDigest,
 		Generation:       cp.Generation,
 		ProcessedRecords: &processed,
+		OpaqueSegments:   opaque,
 	})
 	if err != nil {
 		return "", err
@@ -856,7 +887,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	var resumeManifest string
 	var resumeID *string
 	if resume != nil {
-		if offer.Job.GetCommandId() != "batch" {
+		if offer.Job.GetCommandId() != "batch" && (offer.Job.GetCommandId() != scheduler.CommandExec || offer.Job.GetCheckpointPolicy() == nil) {
 			return
 		}
 		var name string
@@ -957,6 +988,8 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	renewed := make(chan struct{})
 	isBatch := offer.Job.GetCommandId() == "batch"
 	isInventory := offer.Job.GetCommandId() == "inventory"
+	isExec := offer.Job.GetCommandId() == scheduler.CommandExec
+	hasCheckpoint := isBatch || (isExec && offer.Job.GetCheckpointPolicy() != nil)
 	isGoTest := offer.Job.GetCommandId() == scheduler.ProfileIDGoTest
 	go func() {
 		defer close(renewed)
@@ -992,6 +1025,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	var runner execution.Runner
 	var args []string
 	var layout checkpoint.Layout
+	var execStateDir string
 	var staged attemptWorkspace
 	var stagingMS uint64
 	if isBatch {
@@ -1025,6 +1059,130 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		if len(w.BatchExtraArgs) > 0 {
 			args = append(args, w.BatchExtraArgs...)
 		}
+	} else if isExec {
+		if offer.Job.Snapshot != nil {
+			stageStart := execution.Clock()
+			var stageErr error
+			staged, stageErr = w.stageSnapshot(runCtx, ref, offer.Job.Snapshot, &liveUntil, &ownerInterrupted)
+			if stageErr != nil {
+				slog.Warn("snapshot staging failed before exec launch", "attempt", ref.AttemptId, "error", stageErr.Error())
+				if ownerInterrupted.Load() && w.currentIdle() != nil {
+					w.currentIdle().Reset(execution.Clock())
+				}
+				cancel()
+				<-renewed
+				declineReason := pb.DeclineReason_DECLINE_REASON_STAGING_FAILED
+				if ownerInterrupted.Load() || !w.idleAllowed() {
+					declineReason = pb.DeclineReason_DECLINE_REASON_LOCAL_POLICY
+				}
+				w.declineWithDetail(ref, declineReason, sanitizeDetail(stageErr))
+				return
+			}
+			stagingMS = uint64(max((execution.Clock() - stageStart).Milliseconds(), 0))
+		} else {
+			var prepErr error
+			staged, prepErr = prepareAttemptWorkspace(w.Runner.Workspace, ref.AttemptId)
+			if prepErr != nil {
+				cancel()
+				<-renewed
+				w.decline(ref, pb.DeclineReason_DECLINE_REASON_OTHER)
+				return
+			}
+		}
+		extraEnv := map[string]string{
+			"FABRIC_JOB_ID":     ref.JobId,
+			"FABRIC_ATTEMPT_ID": ref.AttemptId,
+			"FABRIC_DEVICE_ID":  w.Device,
+		}
+		if hasCheckpoint {
+			var layoutErr error
+			layout, layoutErr = checkpoint.PrepareLayout(w.Runner.Workspace, ref.JobId, ref.AttemptId)
+			if layoutErr != nil {
+				staged.Cleanup()
+				cancel()
+				<-renewed
+				w.decline(ref, pb.DeclineReason_DECLINE_REASON_OTHER)
+				return
+			}
+			execStateDir = filepath.Join(layout.AttemptDir, "state")
+			if mkErr := os.MkdirAll(execStateDir, 0700); mkErr != nil {
+				checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
+				staged.Cleanup()
+				cancel()
+				<-renewed
+				w.decline(ref, pb.DeclineReason_DECLINE_REASON_OTHER)
+				return
+			}
+			if resume != nil {
+				snapDigest := ""
+				if offer.Job.Snapshot != nil {
+					snapDigest = offer.Job.Snapshot.ManifestDigest
+				}
+				processed := resume.ProcessedRecords
+				restErr := checkpoint.RestoreStateDir(layout.JobDir, resumeManifest, execStateDir, checkpoint.Binding{
+					FormatVersion:    resume.FormatVersion,
+					RuntimeVersion:   resume.RuntimeVersion,
+					JobID:            resume.JobId,
+					SourceAttemptID:  resume.SourceAttemptId,
+					DeviceID:         resume.DeviceId,
+					TotalRecords:     resume.TotalRecords,
+					InputDigest:      scheduler.ExecInputDigest(offer.Job.Arguments, snapDigest),
+					ManifestDigest:   resume.ManifestDigest,
+					Generation:       resume.Generation,
+					ProcessedRecords: &processed,
+					OpaqueSegments:   true,
+				})
+				if restErr != nil {
+					checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
+					staged.Cleanup()
+					cancel()
+					<-renewed
+					w.declineWithDetail(ref, pb.DeclineReason_DECLINE_REASON_CHECKPOINT_UNAVAILABLE, sanitizeDetail(restErr))
+					return
+				}
+			}
+			nextGen := uint32(1)
+			if resume != nil {
+				nextGen = resume.Generation + 1
+			}
+			extraEnv["FABRIC_CHECKPOINT_REQUEST_FILE"] = layout.RequestFile
+			extraEnv["FABRIC_CHECKPOINT_STATE_DIR"] = execStateDir
+			extraEnv["FABRIC_CHECKPOINT_GENERATION"] = strconv.FormatUint(uint64(nextGen), 10)
+			extraEnv["FABRIC_CHECKPOINT_EXIT_CODE"] = strconv.Itoa(checkpoint.ExitCodeCheckpointed)
+		}
+		resolvedExe, resErr := execution.ResolveExecBinary(offer.Job.Arguments[0], staged.Input)
+		if resErr != nil {
+			stopRenew()
+			if hasCheckpoint {
+				checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
+			}
+			staged.Cleanup()
+			detail := sanitizeDetail(errors.New(localcontrol.SanitizeError(resErr.Error())))
+			emptyFalse := false
+			report := &pb.ReportResultRequest{
+				Attempt: ref,
+				Result: &pb.Result{
+					Outcome:       pb.ResultOutcome_RESULT_OUTCOME_START_FAILED,
+					FailureDetail: &detail,
+					Stdout:        &pb.CapturedOutput{Data: []byte{}, Truncated: &emptyFalse},
+					Stderr:        &pb.CapturedOutput{Data: []byte{}, Truncated: &emptyFalse},
+				},
+				Timings: &pb.AttemptTimings{StagingMs: stagingMS},
+			}
+			if data, merr := proto.Marshal(report); merr == nil && localstate.Write(w.pendingPath(), data) == nil {
+				if !w.sendResult(report, ctx) {
+					w.unsafe.Store(true)
+				}
+			} else {
+				w.unsafe.Store(true)
+			}
+			return
+		}
+		runner = w.Runner
+		runner.Executable = resolvedExe
+		runner.Workspace = staged.Input
+		runner.Env = execution.CleanExecEnv(staged.Input, staged.Scratch, staged.Output, extraEnv)
+		args = offer.Job.Arguments[1:]
 	} else if isInventory {
 		stageStart := execution.Clock()
 		var stageErr error
@@ -1076,7 +1234,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 			if valid && selected != "" {
 				valid = w.refreshActivity(ctx) && w.validJob(ctx, offer.Job, selected)
 			}
-			if valid && isBatch && resume != nil {
+			if valid && hasCheckpoint && resume != nil {
 				if _, err := w.verifyResumeCheckpoint(offer.Job, resume); err != nil {
 					checkpointUnavailable.Store(true)
 					checkpointUnavailableDetail.Store(sanitizeDetail(err))
@@ -1093,7 +1251,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 				cancelRequested.Store(true)
 				return false
 			}
-			if isBatch {
+			if hasCheckpoint {
 				// Hard stops (emergency stop, auth denial, cert expiry, lease deadline)
 				// immediately terminate even during a cooperative save.
 				return !w.hardBlocked(ctx) && execution.Clock()+cleanupMargin < time.Duration(liveUntil.Load())
@@ -1106,7 +1264,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	}
 
 	var checkpointSignalAt atomic.Int64
-	if isBatch {
+	if hasCheckpoint {
 		ownerGrace := w.CheckpointGrace
 		if ownerGrace <= 0 {
 			ownerGrace = defaultOwnerCheckpointGrace
@@ -1159,10 +1317,10 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	if errors.Is(err, execution.ErrNotLaunched) {
 		cancel()
 		<-renewed
-		if isBatch {
+		if hasCheckpoint {
 			checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
 		}
-		if isInventory {
+		if isInventory || isExec {
 			staged.Cleanup()
 		}
 		if checkpointUnavailable.Load() {
@@ -1184,7 +1342,7 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	if err != nil {
 		cancel()
 		<-renewed
-		if isInventory {
+		if isInventory || isExec {
 			staged.Cleanup()
 		}
 		w.unsafe.Store(true)
@@ -1193,14 +1351,15 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	}
 
 	// Keep the lease active while uploading bounded declared outputs for
-	// snapshot-backed jobs, then stop lease renewal and clean up the private attempt dir.
-	if isInventory {
+	// snapshot-backed and owner-exec jobs, then clean up the private attempt dir.
+	if isInventory || isExec {
 		succeeded := outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == 0
-		if outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED {
+		isCheckpointedExec := isExec && hasCheckpoint && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == int32(checkpoint.ExitCodeCheckpointed)
+		if outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && !isCheckpointedExec {
 			arts, uploadErr := w.uploadDeclaredArtifacts(runCtx, ref, offer.Job.CommandId, staged.Output, succeeded, &liveUntil)
 			if uploadErr != nil {
 				slog.Error("artifact upload failed", "attempt", ref.AttemptId, "error", uploadErr.Error())
-				if succeeded {
+				if succeeded && isInventory {
 					// A failed required upload must never produce a SUCCEEDED job.
 					outcome.Outcome = pb.ResultOutcome_RESULT_OUTCOME_TRANSFER_FAILED
 					outcome.ExitCode = nil
@@ -1213,10 +1372,34 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		}
 		staged.Cleanup()
 	}
-	// Cooperative checkpoint path for batch jobs. Keep runCtx and lease renewal
-	// active into handleCheckpointExit when durable migration upload is enabled.
-	if isBatch && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == int32(checkpoint.ExitCodeCheckpointed) {
-		w.handleCheckpointExit(ctx, runCtx, stopRenew, &liveUntil, ref, offer.Job, layout, resumeManifest, outcome, pauseCause.Load().(string), &pb.AttemptTimings{
+	// Cooperative checkpoint path for batch and checkpointed owner exec jobs.
+	// Keep runCtx and lease renewal active into handleCheckpointExit when durable migration upload is enabled.
+	if hasCheckpoint && outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == int32(checkpoint.ExitCodeCheckpointed) {
+		var execSummary *checkpoint.Summary
+		if isExec {
+			snapDigest := ""
+			if offer.Job.Snapshot != nil {
+				snapDigest = offer.Job.Snapshot.ManifestDigest
+			}
+			packed, packErr := checkpoint.PackStateDir(
+				layout.JobDir,
+				execStateDir,
+				ref.JobId,
+				ref.AttemptId,
+				w.Device,
+				scheduler.ExecInputDigest(offer.Job.Arguments, snapDigest),
+				resumeManifest,
+			)
+			if packErr != nil {
+				stopRenew()
+				slog.Error("exec checkpoint state packaging failed", "attempt", ref.AttemptId, "error", packErr.Error())
+				w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, resumeManifest)
+				w.failAttempt(ctx, ref, outcome, pauseCause.Load().(string) == "OWNER_ACTIVITY")
+				return
+			}
+			execSummary = &packed
+		}
+		w.handleCheckpointExit(ctx, runCtx, stopRenew, &liveUntil, ref, offer.Job, layout, resumeManifest, outcome, execSummary, pauseCause.Load().(string), &pb.AttemptTimings{
 			StagingMs:    stagingMS,
 			RuntimeMs:    runtimeMS,
 			CheckpointMs: checkpointMS,
@@ -1225,6 +1408,17 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	}
 	stopRenew()
 
+	if isExec && hasCheckpoint {
+		keep := []string{}
+		if resumeManifest != "" {
+			keep = append(keep, resumeManifest)
+		}
+		if outcome.Outcome == pb.ResultOutcome_RESULT_OUTCOME_EXITED && outcome.GetExitCode() == 0 {
+			keep = nil
+		}
+		_ = checkpoint.PruneUnreferenced(layout.JobDir, keep)
+		checkpoint.RemoveAttemptDir(layout.JobDir, ref.AttemptId)
+	}
 	if isBatch {
 		// On normal completion or failure, clean up unreferenced attempt files
 		// while preserving either output/final-manifest.json or the last committed generation.
@@ -1282,21 +1476,23 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 	}
 }
 
-func (w *Worker) handleCheckpointExit(ctx, runCtx context.Context, stopRenew func(), liveUntil *atomic.Int64, ref *pb.AttemptRef, job *pb.JobSpec, layout checkpoint.Layout, prevManifest string, outcome *pb.Result, cause string, timings *pb.AttemptTimings) {
+func (w *Worker) handleCheckpointExit(ctx, runCtx context.Context, stopRenew func(), liveUntil *atomic.Int64, ref *pb.AttemptRef, job *pb.JobSpec, layout checkpoint.Layout, prevManifest string, outcome *pb.Result, prepackedSummary *checkpoint.Summary, cause string, timings *pb.AttemptTimings) {
 	defer stopRenew()
 	migratable := job.GetCheckpointPolicy().GetMigratable()
 	if !migratable {
 		stopRenew()
 	}
 	var summary checkpoint.Summary
-	if err := json.Unmarshal(outcome.Stdout.Data, &summary); err != nil || summary.Status != "CHECKPOINTED" || summary.ManifestFile == "" {
+	if prepackedSummary != nil {
+		summary = *prepackedSummary
+	} else if err := json.Unmarshal(outcome.Stdout.Data, &summary); err != nil || summary.Status != "CHECKPOINTED" || summary.ManifestFile == "" {
 		stopRenew()
 		slog.Error("invalid checkpoint summary from batch process", "attempt", ref.AttemptId)
 		w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, prevManifest)
 		w.failAttempt(ctx, ref, outcome, cause == "OWNER_ACTIVITY")
 		return
 	}
-	total, err := demo.BatchArguments(job.Arguments)
+	total, expectedInputDigest, opaque, err := checkpointJobExpectations(job, summary.TotalRecords)
 	if err != nil {
 		stopRenew()
 		w.discardUncommittedCheckpoint(layout.JobDir, ref.AttemptId, prevManifest)
@@ -1311,10 +1507,11 @@ func (w *Worker) handleCheckpointExit(ctx, runCtx context.Context, stopRenew fun
 		SourceAttemptID:  ref.AttemptId,
 		DeviceID:         w.Device,
 		TotalRecords:     total,
-		InputDigest:      demo.BatchInputDigest(total),
+		InputDigest:      expectedInputDigest,
 		ManifestDigest:   summary.ManifestDigest,
 		Generation:       summary.Generation,
 		ProcessedRecords: &processed,
+		OpaqueSegments:   opaque,
 	})
 	if err != nil {
 		stopRenew()

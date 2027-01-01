@@ -1,16 +1,46 @@
-# Compute Fabric Quickstart (Phase 5 Beta)
+# Compute Fabric Quickstart
 
-Get a first-time owner client and Windows Worker enrolled in under **5 minutes** and run your first remote job (`sum` + `batch` checkpoint/resume) in under **10 minutes**, without administrator rights or external runtimes.
+Start a complete Compute Fabric stack with **one command** (`docker compose up -d` or `fabric up`) and run your own workload (`fabric run -- python train.py`) in under **2 minutes**, or enroll a dedicated multi-machine Windows/Linux Worker in under **5 minutes** without administrator rights.
 
 > [!NOTE]
-> The installers run strictly as a standard, non-elevated user and write secrets/identities with owner-only ACLs (`%LOCALAPPDATA%\ComputeFabric\` on Windows, `~/Library/Application Support/ComputeFabric/` on macOS, `${XDG_CONFIG_HOME:-~/.config}/ComputeFabric/` on Linux). Never pass bearer tokens or enrollment tokens as CLI flags.
+> Compute Fabric runs strictly as a standard, non-elevated user and writes secrets/identities with owner-only ACLs (`%LOCALAPPDATA%\ComputeFabric\` on Windows, `~/Library/Application Support/ComputeFabric/` on macOS, `${XDG_CONFIG_HOME:-~/.config}/ComputeFabric/` on Linux). Launch claims cover **CPU, owner commands (`exec`), and hardened container profiles**; GPU scheduling is excluded from launch claims until verified on physical NVIDIA hardware.
 
-## 1. Prerequisites and obtaining a release bundle
+## 0. One-Command Local Evaluation (Recommended First Step)
 
-You need:
-- A reachable Compute Fabric Controller HTTPS URL, gRPC address, trusted CA PEM file (`ca.pem`), an owner bearer token, and a single-use 43-character Worker enrollment token.
-- Optional: Docker Desktop (WSL2, cgroup v2) for hardened `go-test` containers and private `service-demo` services.
-- Optional: NVIDIA driver with NVML/CUDA for opt-in `gpu_demo` execution (CPU workloads work with no GPU).
+If you want to try Compute Fabric immediately without setting up PostgreSQL, CA certificates, or tokens manually:
+
+### Option 1: Docker Compose
+
+```sh
+git clone https://github.com/CinarAksoy/Compute-Fabric.git
+cd Compute-Fabric
+docker compose up -d
+
+# Auto-discovers ./.fabric-local credentials created on first boot:
+fabric devices
+fabric run -- python -c "print('Hello from Compute Fabric!')"
+```
+
+### Option 2: Native Single-Command Mode (`fabric up`)
+
+Uses a local PostgreSQL 17 installation (`initdb`/`pg_ctl`) or a managed `postgres:17-alpine` Docker container automatically, provisions Ed25519 mTLS certificates and owner credentials, enrolls your host machine as a Worker, and saves your `client.json` CLI profile:
+
+```powershell
+fabric up
+fabric run -- python train.py
+fabric status
+fabric down
+```
+
+Pass `fabric up --idle-only --idle-threshold 5s` to test live Windows mouse/keyboard preemption locally, or `fabric up --open-dashboard` to open the loopback Owner Web Dashboard automatically.
+
+---
+
+## 1. Multi-Machine Setup: Obtaining a Release Bundle
+
+For connecting a laptop client to a separate home PC or remote Linux Controller ([local PostgreSQL 17 guide](controller-local.md) · [Oracle Cloud ARM64 Docker Compose guide](controller-oracle.md)), you need:
+- A reachable Compute Fabric Controller HTTPS URL, gRPC address, trusted CA PEM file (`ca.pem`), an owner bearer token (with `jobs:exec` for owner commands), and a single-use 43-character Worker enrollment token.
+- Optional: Docker Desktop (WSL2, cgroup v2) or Linux Docker Engine for hardened `go-test` containers and private `service-demo` services.
 
 ### Option A: Build the release bundle locally from source (works immediately)
 
@@ -107,15 +137,20 @@ To opt in to starting `fabric-tray.exe` automatically when you sign in to Window
 
 This runs `worker stop`, stops only processes launched from the install directory, removes only recorded shortcuts/Run entries/files (preserving unrelated files), and keeps `%LOCALAPPDATA%\ComputeFabric\{worker,cli,demo}` intact unless you explicitly pass `-PurgeData` and type `DELETE`.
 
-## 4. First remote job and Owner Web Dashboard (`< 10 min`)
+## 4. First remote command and Owner Web Dashboard (`< 10 min`)
 
 ```powershell
 & "$bin\fabric.exe" devices
-& "$bin\fabric.exe" run sum 1 100
-& "$bin\fabric.exe" job J1   # replace J1 with the printed job ID; expects SUCCEEDED / 5050
+& "$bin\fabric.exe" run -- python -c "print('Hello from remote Worker!')"
 ```
 
-Exercise cooperative checkpoint and resume with a 10,000-record batch:
+Run a project script from your current directory and download any files written to `$FABRIC_OUTPUT_DIR`:
+
+```powershell
+& "$bin\fabric.exe" run --dir . --download-out .\out -- python train.py
+```
+
+Exercise cooperative checkpoint and resume (`batch` or `fabric run --checkpoint -- python ...`):
 
 ```powershell
 & "$bin\fabric.exe" run batch 10000
@@ -146,7 +181,7 @@ The console prints a one-time launch URL (`http://127.0.0.1:18080/#launch=<token
 
 | Platform / Target | Components | Build & Runtime Status | Notes |
 | --- | --- | --- | --- |
-| **Windows AMD64** | `fabric`, `worker`, `fabric-mcp`, `fabric-dashboard`, `fabric-tray`, `fabric-bench`, `sum`, `batch`, `inventory`, `gpu_demo`, Linux `watchdog` | **Verified (CPU, tray offline stop, Dashboard, installer)** | Pure-Go `CGO_ENABLED=0` binaries (`fabric-tray.exe` with `-H=windowsgui`). Physical NVIDIA RTX CUDA/`gpu_demo` ([Step 5](plans/controller-step-5.md)) and Docker WSL2 concurrent `go-test` + service ([Step 13](plans/controller-step-13.md)) remain open hardware trials. |
+| **Windows AMD64** | `controller`, `fabric`, `worker`, `fabric-mcp`, `fabric-dashboard`, `fabric-tray`, `fabric-bench`, `sum`, `batch`, `inventory`, Linux `watchdog` | **Verified (Owner `exec`, CPU, tray offline stop, Dashboard, `fabric up`, installer)** | Pure-Go `CGO_ENABLED=0` binaries (`fabric-tray.exe` with `-H=windowsgui`). Includes `controller.exe` for one-command `fabric up`. GPU scheduling is excluded from launch claims until verified on physical NVIDIA hardware. |
 | **Linux ARM64 & AMD64** | `controller`, `worker`, `fabric`, `fabric-mcp`, `fabric-dashboard`, `fabric-bench`, `sum`, `batch`, `inventory`, `watchdog`, `service_demo` | **Verified (ARM64 Oracle native runner + `DOCKER_LINUX` `go-test` + `service-demo`); Cross-compiled (AMD64)** | Non-root process-group + optional delegated cgroup v2 supervisor (`runner_linux.go`, [ADR-013](adr/0013-linux-worker-job-runner-and-overflow.md)), `/proc/meminfo` telemetry, optional `FABRIC_ALLOCATABLE_CPU` / `FABRIC_ALLOCATABLE_MEMORY_MIB` caps, headless `FABRIC_IDLE_ONLY=false` server mode (fail-closed if `true`). |
 | **macOS ARM64 & AMD64 (Client)** | `fabric`, `fabric-mcp`, `fabric-dashboard` | **Cross-compiled (`CGO_ENABLED=0`); hardware smoke test OPEN** | Zero Windows-only dependencies; stores state under `~/Library/Application Support/ComputeFabric/` via `os.UserConfigDir()`. Not yet executed on physical macOS hardware. |
 | **macOS (Worker)** | Omitted from release bundle | **Prototype / Blocked for job execution** | Requires a `launchd`/process-group supervisor replacing Windows Job Objects, an `IOHIDSystem` `HIDIdleTime` activity probe, and container runtime (Colima/Docker/Apple Virtualization) validation. |

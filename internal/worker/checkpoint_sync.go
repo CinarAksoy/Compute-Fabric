@@ -266,9 +266,37 @@ func (w *Worker) writeCheckpointChunkWithRetry(
 	}
 }
 
+func checkpointJobExpectations(job *pb.JobSpec, cpTotal uint64) (total uint64, inputDigest string, opaque bool, err error) {
+	if job == nil {
+		return 0, "", false, errors.New("missing job spec")
+	}
+	switch job.GetCommandId() {
+	case "batch":
+		t, berr := demo.BatchArguments(job.Arguments)
+		if berr != nil {
+			return 0, "", false, berr
+		}
+		return t, demo.BatchInputDigest(t), false, nil
+	case scheduler.CommandExec:
+		if job.GetCheckpointPolicy() == nil || !scheduler.ValidExecArguments(job.Arguments) {
+			return 0, "", false, errors.New("invalid checkpointed exec job")
+		}
+		if cpTotal < 1 || cpTotal > demo.MaxBatchRecords {
+			return 0, "", false, errors.New("invalid checkpoint total records")
+		}
+		snapDigest := ""
+		if job.GetSnapshot() != nil {
+			snapDigest = job.GetSnapshot().GetManifestDigest()
+		}
+		return cpTotal, scheduler.ExecInputDigest(job.Arguments, snapDigest), true, nil
+	default:
+		return 0, "", false, errors.New("unsupported checkpoint command")
+	}
+}
+
 // downloadAndVerifyCheckpoint restores a durable, portable checkpoint produced
 // by another Worker BEFORE AcceptAttempt is called, verifying manifest digest,
-// every segment SHA-256, and every record line via checkpoint.VerifyManifest.
+// every segment SHA-256, and every record line (or opaque state bundle) via checkpoint.VerifyManifest.
 func (w *Worker) downloadAndVerifyCheckpoint(
 	ctx context.Context,
 	ref *pb.AttemptRef,
@@ -276,7 +304,7 @@ func (w *Worker) downloadAndVerifyCheckpoint(
 	cp *pb.CheckpointRef,
 	offerEnd time.Duration,
 ) (string, error) {
-	if cp == nil || job == nil || job.GetCommandId() != "batch" {
+	if cp == nil || job == nil || (job.GetCommandId() != "batch" && job.GetCommandId() != scheduler.CommandExec) {
 		return "", errors.New("invalid cross-device checkpoint offer")
 	}
 	if cp.GetStorageMode() != pb.CheckpointStorageMode_CHECKPOINT_STORAGE_MODE_DURABLE_CONTROLLER || !cp.GetPortable() {
@@ -297,11 +325,11 @@ func (w *Worker) downloadAndVerifyCheckpoint(
 	if cp.Generation < 1 || cp.Generation > checkpoint.MaxGenerations {
 		return "", errors.New("invalid checkpoint generation")
 	}
-	total, err := demo.BatchArguments(job.Arguments)
+	total, expectedInputDigest, opaque, err := checkpointJobExpectations(job, cp.TotalRecords)
 	if err != nil {
 		return "", err
 	}
-	if cp.TotalRecords != total || cp.InputDigest != demo.BatchInputDigest(total) {
+	if cp.TotalRecords != total || cp.InputDigest != expectedInputDigest {
 		return "", errors.New("checkpoint input mismatch")
 	}
 	if !scheduler.ValidSHA256(cp.ManifestDigest) {
@@ -482,6 +510,7 @@ func (w *Worker) downloadAndVerifyCheckpoint(
 		ManifestDigest:   cp.ManifestDigest,
 		Generation:       cp.Generation,
 		ProcessedRecords: &processed,
+		OpaqueSegments:   opaque,
 	}); err != nil {
 		_ = os.Remove(manifestPath)
 		cleanupDownloaded()

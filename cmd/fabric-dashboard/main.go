@@ -57,6 +57,21 @@ func run(args []string) error {
 		return errors.New("unexpected positional arguments")
 	}
 	if *controllerURL == "" || *trustedCA == "" || (*tokenFile == "" && os.Getenv(callerTokenEnv) == "") {
+		if os.Getenv("FABRIC_CLI_STATE") == "" {
+			if cURL, cCA, cTok, ok := client.ResolveLocalComposeBundle(); ok {
+				if *controllerURL == "" {
+					*controllerURL = cURL
+				}
+				if *trustedCA == "" {
+					*trustedCA = cCA
+				}
+				if *tokenFile == "" && os.Getenv(callerTokenEnv) == "" {
+					*tokenFile = cTok
+				}
+			}
+		}
+	}
+	if *controllerURL == "" || *trustedCA == "" || (*tokenFile == "" && os.Getenv(callerTokenEnv) == "") {
 		if cliDir, derr := localstate.Directory("FABRIC_CLI_STATE", "cli"); derr == nil {
 			if prof, ok, perr := client.LoadProfile(cliDir); perr != nil {
 				return perr

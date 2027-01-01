@@ -128,7 +128,9 @@ export function MonitoringScreen({ refreshTick }: { refreshTick: number }) {
               <div className="stat-value">{formatDurationMs(totalRunMs)}</div>
               <div className="stat-meta">
                 {summary.compute_ms
-                  ? `CPU ${formatDurationMs(cpuRunMs)} · GPU ${formatDurationMs(gpuRunMs)}`
+                  ? gpuRunMs > 0
+                    ? `CPU ${formatDurationMs(cpuRunMs)} · GPU ${formatDurationMs(gpuRunMs)}`
+                    : `CPU ${formatDurationMs(cpuRunMs)}`
                   : 'Upgrade Controller to :step14 for compute_ms'}
               </div>
             </div>

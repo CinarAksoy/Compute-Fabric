@@ -78,6 +78,7 @@ go_build() {
 # 1. Windows AMD64
 WIN_BUNDLE="compute-fabric-${VERSION}-windows-amd64"
 WIN_DIR="$STAGE_ROOT/$WIN_BUNDLE"
+go_build windows amd64 ./cmd/controller "$WIN_DIR/controller.exe"
 go_build windows amd64 ./cmd/fabric "$WIN_DIR/fabric.exe"
 go_build windows amd64 ./cmd/worker "$WIN_DIR/worker.exe"
 go_build windows amd64 ./cmd/fabric-mcp "$WIN_DIR/fabric-mcp.exe"
@@ -87,7 +88,6 @@ go_build windows amd64 ./cmd/fabric-bench "$WIN_DIR/fabric-bench.exe"
 go_build windows amd64 ./cmd/sum "$WIN_DIR/sum.exe"
 go_build windows amd64 ./cmd/batch "$WIN_DIR/batch.exe"
 go_build windows amd64 ./cmd/inventory "$WIN_DIR/inventory.exe"
-go_build windows amd64 ./cmd/gpu_demo "$WIN_DIR/gpu_demo.exe"
 go_build linux amd64 ./cmd/watchdog "$WIN_DIR/watchdog"
 cp "$REPO_ROOT/deploy/installer/install-windows.ps1" "$WIN_DIR/install-windows.ps1"
 cp "$REPO_ROOT/deploy/installer/uninstall-windows.ps1" "$WIN_DIR/uninstall-windows.ps1"
@@ -146,7 +146,7 @@ archives = []
 for line in (out_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
     digest, fname = line.split("  ", 1)
     p = out_dir / fname
-    role = "full-client-worker-tray"
+    role = "controller-client-full-worker-tray"
     if "-linux-" in fname:
         role = "controller-client-full-worker"
     elif "-darwin-" in fname:

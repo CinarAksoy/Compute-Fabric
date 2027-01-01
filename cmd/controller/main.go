@@ -13,13 +13,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/artifact"
+	"github.com/CinarAksoy/Compute-Fabric/internal/bootstrap"
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
+	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/store"
 	"github.com/CinarAksoy/Compute-Fabric/internal/transport"
@@ -45,8 +48,39 @@ func run(ctx context.Context, args []string) error {
 	var callers *identity.ReloadableCallers
 	var authority *identity.Authority
 	var cert tls.Certificate
+	var bootMat *bootstrap.Material
 	var err error
 	if len(args) == 0 {
+		if bootDir := strings.TrimSpace(os.Getenv("FABRIC_BOOTSTRAP_DIR")); bootDir != "" {
+			exportDir := strings.TrimSpace(os.Getenv("FABRIC_BOOTSTRAP_EXPORT_DIR"))
+			var extraHosts []string
+			if sans := strings.TrimSpace(os.Getenv("FABRIC_TLS_SANS")); sans != "" {
+				extraHosts = append(extraHosts, sans)
+			}
+			bootMat, err = bootstrap.Ensure(bootDir, bootstrap.Options{
+				Owner:               strings.TrimSpace(os.Getenv("FABRIC_BOOTSTRAP_OWNER")),
+				ExtraHosts:          extraHosts,
+				ExportDir:           exportDir,
+				PublicControllerURL: strings.TrimSpace(os.Getenv("FABRIC_BOOTSTRAP_PUBLIC_URL")),
+				WorldReadableExport: exportDir != "",
+			})
+			if err != nil {
+				return fmt.Errorf("auto-bootstrap failed: %w", err)
+			}
+			setDefaultEnv := func(k, v string) {
+				if os.Getenv(k) == "" {
+					_ = os.Setenv(k, v)
+				}
+			}
+			setDefaultEnv("FABRIC_HTTP_ADDR", "0.0.0.0:8443")
+			setDefaultEnv("FABRIC_GRPC_ADDR", "0.0.0.0:8444")
+			setDefaultEnv("FABRIC_TLS_CERT", bootMat.TLSCertPath)
+			setDefaultEnv("FABRIC_TLS_KEY", bootMat.TLSKeyPath)
+			setDefaultEnv("FABRIC_CA_CERT", bootMat.CACertPath)
+			setDefaultEnv("FABRIC_CA_KEY", bootMat.CAKeyPath)
+			setDefaultEnv("FABRIC_CALLERS_FILE", bootMat.CallersPath)
+			setDefaultEnv("FABRIC_ARTIFACT_DIR", filepath.Join(bootDir, "artifacts"))
+		}
 		for _, key := range []string{"FABRIC_HTTP_ADDR", "FABRIC_GRPC_ADDR", "FABRIC_TLS_CERT", "FABRIC_TLS_KEY", "FABRIC_CA_CERT", "FABRIC_CA_KEY", "FABRIC_CALLERS_FILE"} {
 			if os.Getenv(key) == "" {
 				return fmt.Errorf("%s is required", key)
@@ -131,6 +165,16 @@ func run(ctx context.Context, args []string) error {
 	}
 	if err = db.Recover(startup); err != nil {
 		return errors.New("Controller startup recovery failed")
+	}
+	if bootMat != nil {
+		if enrollFile := strings.TrimSpace(os.Getenv("FABRIC_BOOTSTRAP_ENROLL_FILE")); enrollFile != "" {
+			if activeCount, cerr := db.ActiveDeviceCount(startup, bootMat.Owner); cerr == nil && activeCount == 0 {
+				if tok, ierr := db.IssueToken(startup, bootMat.Owner); ierr == nil {
+					_ = os.MkdirAll(filepath.Dir(enrollFile), 0700)
+					_ = localstate.Write(enrollFile, []byte(tok+"\n"))
+				}
+			}
+		}
 	}
 	if db.Volume() != nil {
 		if _, err = db.CleanupStorage(startup, true); err != nil {

@@ -92,7 +92,7 @@ enum CheckpointStorageMode {
 }
 
 message CommandWorkspace {
-  string command_id = 1;   // "sum", "gpu_demo" with GPU v1, "batch" with checkpoint v1, "inventory" with workspace v1, or "go-test" with container v1.
+  string command_id = 1;   // "sum", "gpu_demo" with GPU v1, "batch" with checkpoint v1, "inventory" with workspace v1, "go-test" with container v1, or owner-only "exec" with workspace v1.
   string workspace_id = 2; // v1: "demo".
 }
 
@@ -101,7 +101,7 @@ message Capabilities {
   Architecture architecture = 2;
   uint32 logical_cpu_cores = 3; // Allocatable, 0..64.
   uint32 memory_mib = 4;        // Allocatable, 0..1048576 MiB.
-  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..5.
+  repeated CommandWorkspace supported_commands = 5; // Unique pairs; 0..8.
   GpuCapabilities gpu = 6; // Absent for legacy CPU-only Workers.
   CheckpointCapabilities checkpoint = 7; // Absent for legacy Workers.
   WorkspaceCapabilities workspace = 8; // Absent for legacy Workers.
@@ -199,14 +199,14 @@ message ExecutionProfileRef {
 
 message JobSpec {
   string command_id = 1;
-  repeated string arguments = 2; // sum: two ints; gpu_demo: count, rounds; batch: record count; inventory/go-test: empty.
+  repeated string arguments = 2; // sum: two ints; gpu_demo: count, rounds; batch: record count; inventory/go-test: empty; exec: 1..64 argv items.
   string workspace_id = 3;
   CpuRequirements requirements = 4;
-  uint32 timeout_seconds = 5; // 1..300, elapsed time from launch.
+  uint32 timeout_seconds = 5; // 1..300 for built-in profiles; 1..86400 for owner exec, elapsed time from launch.
   RetryPolicy retry_policy = 6;
-  CheckpointPolicy checkpoint_policy = 7; // Required for batch; absent for sum, gpu_demo, inventory, and go-test.
-  SnapshotRef snapshot = 8; // Required for inventory and go-test; absent for sum, gpu_demo, and batch.
-  ExecutionProfileRef execution_profile = 9; // Required for go-test; absent for sum, gpu_demo, batch, and inventory.
+  CheckpointPolicy checkpoint_policy = 7; // Required for batch; optional for exec; absent for sum, gpu_demo, inventory, and go-test.
+  SnapshotRef snapshot = 8; // Required for inventory and go-test; optional for exec; absent for sum, gpu_demo, and batch.
+  ExecutionProfileRef execution_profile = 9; // Required for go-test; absent for sum, gpu_demo, batch, inventory, and exec.
 }
 
 message CheckpointRef {

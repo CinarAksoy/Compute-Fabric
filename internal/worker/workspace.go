@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -301,14 +303,106 @@ func declaredOutputsForCommand(commandID string, succeeded bool) []declaredOutpu
 	return nil
 }
 
-// uploadDeclaredArtifacts collects only declared output files under outputDir,
-// verifies safety and size bounds, and streams them to the Controller under
-// the active lease.
+func inferArtifactMediaType(name string) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".json":
+		return "application/json"
+	case ".jsonl", ".ndjson":
+		return "application/x-ndjson"
+	case ".txt", ".log", ".md", ".csv", ".tsv", ".py", ".yaml", ".yml":
+		return "text/plain; charset=utf-8"
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".svg":
+		return "image/svg+xml"
+	case ".pdf":
+		return "application/pdf"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func discoverExecOutputs(outputDir string) ([]declaredOutput, error) {
+	info, err := os.Lstat(outputDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("output directory is invalid")
+	}
+	var names []string
+	err = filepath.WalkDir(outputDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == outputDir {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return errors.New("output directory contains symlink")
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return errors.New("output directory contains non-regular file")
+		}
+		rel, rerr := filepath.Rel(outputDir, p)
+		if rerr != nil {
+			return rerr
+		}
+		posixRel := filepath.ToSlash(rel)
+		if err := workspace.ValidateRelativePath(posixRel); err != nil {
+			return err
+		}
+		if !scheduler.ValidBoundedASCII(posixRel, 128) {
+			return fmt.Errorf("output artifact name %q exceeds 128-char ASCII limit", posixRel)
+		}
+		names = append(names, posixRel)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	if len(names) > 16 {
+		names = names[:16]
+	}
+	out := make([]declaredOutput, 0, len(names))
+	for _, n := range names {
+		out = append(out, declaredOutput{
+			Name:      n,
+			MediaType: inferArtifactMediaType(n),
+			Required:  false,
+		})
+	}
+	return out, nil
+}
+
+// uploadDeclaredArtifacts collects only declared output files under outputDir
+// (or bounded regular files in outputDir for owner exec jobs), verifies safety
+// and size bounds, and streams them to the Controller under the active lease.
 func (w *Worker) uploadDeclaredArtifacts(ctx context.Context, ref *pb.AttemptRef, commandID, outputDir string, succeeded bool, liveUntil *atomic.Int64) ([]*pb.ArtifactRef, error) {
 	if w.HookFailArtifactUpload {
 		return nil, errors.New("injected artifact upload failure")
 	}
-	declared := declaredOutputsForCommand(commandID, succeeded)
+	var declared []declaredOutput
+	if commandID == scheduler.CommandExec {
+		var derr error
+		declared, derr = discoverExecOutputs(outputDir)
+		if derr != nil {
+			return nil, derr
+		}
+	} else {
+		declared = declaredOutputsForCommand(commandID, succeeded)
+	}
 	var refs []*pb.ArtifactRef
 	maxBytes := w.maxArtifactBytes()
 

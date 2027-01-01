@@ -354,9 +354,13 @@ func (r Runner) run(ctx context.Context, args []string, attempt string, timeout 
 		}
 	}()
 
+	procEnv := minimalLinuxEnv(r.Workspace)
+	if len(r.Env) > 0 {
+		procEnv = append([]string(nil), r.Env...)
+	}
 	cmd := exec.Command(r.Executable, args...)
 	cmd.Dir = r.Workspace
-	cmd.Env = minimalLinuxEnv(r.Workspace)
+	cmd.Env = procEnv
 	cmd.Stdin = devNull
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
@@ -379,7 +383,7 @@ func (r Runner) run(ctx context.Context, args []string, attempt string, timeout 
 		usedCgroupFD = false
 		cmd = exec.Command(r.Executable, args...)
 		cmd.Dir = r.Workspace
-		cmd.Env = minimalLinuxEnv(r.Workspace)
+		cmd.Env = procEnv
 		cmd.Stdin = devNull
 		cmd.Stdout = stdoutW
 		cmd.Stderr = stderrW

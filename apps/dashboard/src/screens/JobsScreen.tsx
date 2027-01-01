@@ -30,7 +30,7 @@ const JOB_STATES = [
   'CANCELLED',
 ];
 
-const COMMANDS = ['', 'sum', 'batch', 'gpu_demo', 'inventory', 'go-test'];
+const COMMANDS = ['', 'exec', 'batch', 'sum', 'inventory', 'go-test'];
 
 export function JobsScreen({ jobsListSupported, onNotify, refreshTick }: Props) {
   const [stateFilter, setStateFilter] = useState('');
@@ -827,6 +827,45 @@ function JobInspectorDrawer({
   );
 }
 
+function splitArgvLine(input: string): string[] {
+  const args: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\\' && quote === '"' && i + 1 < input.length) {
+        cur += input[++i];
+      } else {
+        cur += ch;
+      }
+      hasToken = true;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        args.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+    } else {
+      cur += ch;
+      hasToken = true;
+    }
+  }
+  if (quote) {
+    throw new Error(`Unclosed ${quote} quote in command arguments.`);
+  }
+  if (hasToken) {
+    args.push(cur);
+  }
+  return args;
+}
+
 function SubmitJobModal({
   onClose,
   onSubmitted,
@@ -836,7 +875,8 @@ function SubmitJobModal({
   onSubmitted: (jobId: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }) {
-  const [command, setCommand] = useState<'sum' | 'batch' | 'gpu_demo'>('sum');
+  const [command, setCommand] = useState<'exec' | 'batch' | 'sum'>('exec');
+  const [cmdLine, setCmdLine] = useState('python -c "print(\'hello from Compute Fabric\')"');
   const [arg1, setArg1] = useState('1');
   const [arg2, setArg2] = useState('100');
   const [submitting, setSubmitting] = useState(false);
@@ -845,7 +885,17 @@ function SubmitJobModal({
     e.preventDefault();
     setSubmitting(true);
     try {
-      const args = command === 'batch' ? [arg1.trim()] : [arg1.trim(), arg2.trim()];
+      let args: string[];
+      if (command === 'exec') {
+        args = splitArgvLine(cmdLine);
+        if (args.length === 0) {
+          throw new Error('Provide an executable and optional arguments.');
+        }
+      } else if (command === 'batch') {
+        args = [arg1.trim()];
+      } else {
+        args = [arg1.trim(), arg2.trim()];
+      }
       const res = await api.submitJob({ command_id: command, arguments: args });
       onSubmitted(res.job_id);
     } catch (err) {
@@ -857,9 +907,9 @@ function SubmitJobModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label="Submit classic job" onClick={(e) => e.stopPropagation()}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Submit owner job" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2 className="card-title">Submit Classic Job</h2>
+          <h2 className="card-title">Submit Owner Job</h2>
           <button type="button" className="btn btn-sm" onClick={onClose}>
             Close
           </button>
@@ -872,35 +922,47 @@ function SubmitJobModal({
                 id="submit-cmd"
                 value={command}
                 onChange={(e) => {
-                  const next = e.target.value as 'sum' | 'batch' | 'gpu_demo';
+                  const next = e.target.value as 'exec' | 'batch' | 'sum';
                   setCommand(next);
                   if (next === 'sum') {
                     setArg1('1');
                     setArg2('100');
                   } else if (next === 'batch') {
                     setArg1('10000');
-                  } else {
-                    setArg1('1000000');
-                    setArg2('10');
                   }
                 }}
               >
+                <option value="exec">exec (Owner custom command — direct argv)</option>
+                <option value="batch">batch (Checkpointable CPU batch)</option>
                 <option value="sum">sum (CPU range sum)</option>
-                <option value="batch">batch (checkpointable CPU batch)</option>
-                <option value="gpu_demo">gpu_demo (NVIDIA CUDA PTX demo)</option>
               </select>
             </div>
-            <div className="field">
-              <label htmlFor="submit-arg1">
-                {command === 'batch' ? 'Records (1–1,000,000)' : command === 'sum' ? 'Start' : 'Elements'}
-              </label>
-              <input id="submit-arg1" value={arg1} onChange={(e) => setArg1(e.target.value)} required />
-            </div>
-            {command !== 'batch' && (
+            {command === 'exec' ? (
               <div className="field">
-                <label htmlFor="submit-arg2">{command === 'sum' ? 'End' : 'Rounds'}</label>
-                <input id="submit-arg2" value={arg2} onChange={(e) => setArg2(e.target.value)} required />
+                <label htmlFor="submit-cmdline">Command & Arguments (owner-only; use `fabric run -- ...` to sync local files)</label>
+                <input
+                  id="submit-cmdline"
+                  value={cmdLine}
+                  onChange={(e) => setCmdLine(e.target.value)}
+                  placeholder="python train.py --epochs 5"
+                  required
+                />
               </div>
+            ) : (
+              <>
+                <div className="field">
+                  <label htmlFor="submit-arg1">
+                    {command === 'batch' ? 'Records (1–1,000,000)' : 'Start'}
+                  </label>
+                  <input id="submit-arg1" value={arg1} onChange={(e) => setArg1(e.target.value)} required />
+                </div>
+                {command === 'sum' && (
+                  <div className="field">
+                    <label htmlFor="submit-arg2">End</label>
+                    <input id="submit-arg2" value={arg2} onChange={(e) => setArg2(e.target.value)} required />
+                  </div>
+                )}
+              </>
             )}
           </div>
           <div className="modal-footer">

@@ -56,6 +56,13 @@ func authorize(ctx context.Context, tx pgx.Tx, now time.Time, w identity.Worker)
 func (d device) fresh(now time.Time) bool {
 	return !d.Revoked && now.Before(d.Expires) && d.Heartbeat != nil && now.Before(d.Heartbeat.Add(scheduler.Freshness))
 }
+func (s *Store) ActiveDeviceCount(ctx context.Context, owner string) (count int, err error) {
+	err = s.transaction(ctx, func(tx pgx.Tx, now time.Time) error {
+		return tx.QueryRow(ctx, "SELECT COUNT(*)::integer FROM devices WHERE owner=$1 AND revoked=false AND expires > $2", owner, now).Scan(&count)
+	})
+	return
+}
+
 func (s *Store) IssueToken(ctx context.Context, owner string) (string, error) {
 	if owner == "" {
 		return "", scheduler.Invalid()

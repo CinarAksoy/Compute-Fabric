@@ -82,7 +82,18 @@ func run(args []string) error {
 		return errors.New("Worker state already in use or inaccessible")
 	}
 	defer unlock()
-	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), os.Getenv("FABRIC_TRUSTED_CA"))
+	autoEnrollFile := strings.TrimSpace(os.Getenv("FABRIC_AUTO_ENROLL_TOKEN_FILE"))
+	caFile := os.Getenv("FABRIC_TRUSTED_CA")
+	if autoEnrollFile != "" && caFile != "" {
+		waitUntil := time.Now().Add(30 * time.Second)
+		for time.Now().Before(waitUntil) {
+			if info, serr := os.Stat(caFile); serr == nil && info.Size() > 0 {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	h, err := client.NewHTTP(os.Getenv("FABRIC_CONTROLLER_URL"), caFile)
 	if err != nil {
 		return err
 	}
@@ -181,6 +192,14 @@ func run(args []string) error {
 		inventoryExecutable := os.Getenv("FABRIC_INVENTORY_EXECUTABLE")
 		if inventoryExecutable != "" && !filepath.IsAbs(inventoryExecutable) {
 			return errors.New("FABRIC_INVENTORY_EXECUTABLE must be an absolute path")
+		}
+		var allowOwnerExec bool
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("FABRIC_ALLOW_OWNER_EXEC"))) {
+		case "", "false":
+		case "true":
+			allowOwnerExec = true
+		default:
+			return errors.New("FABRIC_ALLOW_OWNER_EXEC must be true or false")
 		}
 		var containerRunner *execution.ContainerRunner
 		if goTestImg := strings.TrimSpace(os.Getenv("FABRIC_GOTEST_IMAGE")); goTestImg != "" {
@@ -306,6 +325,47 @@ func run(args []string) error {
 				TokenFile:      tokFile,
 			}
 		}
+		if serviceSupervisor != nil {
+			// defer LoadIdentity until optional auto-enrollment completes below
+		}
+		if autoEnrollFile != "" {
+			if _, serr := os.Stat(filepath.Join(dir, "identity.json")); os.IsNotExist(serr) {
+				devName := strings.TrimSpace(os.Getenv("FABRIC_DEVICE_NAME"))
+				if devName == "" {
+					devName = "compose-worker"
+				}
+				waitUntil := time.Now().Add(30 * time.Second)
+				var enrolledID string
+				var lastErr error
+				for time.Now().Before(waitUntil) && ctx.Err() == nil {
+					rawTok, rerr := os.ReadFile(autoEnrollFile)
+					if rerr != nil {
+						lastErr = rerr
+						time.Sleep(300 * time.Millisecond)
+						continue
+					}
+					tok := strings.TrimSpace(string(rawTok))
+					if len(tok) != 43 {
+						lastErr = errors.New("waiting for valid 43-char bootstrap enrollment token")
+						time.Sleep(300 * time.Millisecond)
+						continue
+					}
+					id, eerr := h.Enroll(ctx, dir, devName, tok, false)
+					if eerr != nil {
+						lastErr = eerr
+						time.Sleep(500 * time.Millisecond)
+						continue
+					}
+					enrolledID = id
+					_ = os.Remove(autoEnrollFile)
+					slog.Info("worker auto-enrolled via bootstrap handoff", "device", enrolledID, "name", devName)
+					break
+				}
+				if enrolledID == "" {
+					return fmt.Errorf("auto-enrollment timed out: %w", lastErr)
+				}
+			}
+		}
 		identity, pair, err := client.LoadIdentity(dir, h.Roots)
 		if err != nil {
 			return err
@@ -359,6 +419,7 @@ func run(args []string) error {
 			GPUExecutable:           gpuExecutable,
 			BatchExecutable:         batchExecutable,
 			InventoryExecutable:     inventoryExecutable,
+			AllowOwnerExec:          allowOwnerExec,
 			Container:               containerRunner,
 			Services:                serviceSupervisor,
 		}

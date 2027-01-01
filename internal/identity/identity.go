@@ -112,7 +112,7 @@ func ParseCallers(data []byte) (Callers, error) {
 		}
 		for _, scope := range c.Scopes {
 			switch scope {
-			case "jobs:submit", "jobs:read", "jobs:control", "jobs:admin", "devices:read",
+			case "jobs:submit", "jobs:exec", "jobs:read", "jobs:control", "jobs:admin", "devices:read",
 				"workspaces:write", "workspaces:read", "artifacts:read", "profiles:run",
 				"approvals:request", "approvals:decide", "audit:read",
 				"sessions:write", "sessions:read", "sessions:admin", "monitoring:read",
@@ -120,8 +120,8 @@ func ParseCallers(data []byte) (Callers, error) {
 			default:
 				return nil, errors.New("invalid caller scope")
 			}
-			if c.Type == CallerTypeDelegated && (scope == "jobs:admin" || scope == "approvals:decide" || scope == "audit:read" || scope == "sessions:admin" || scope == "monitoring:read" || scope == "services:manage") {
-				return nil, errors.New("delegated caller cannot hold owner admin, decision, monitoring, service manage, or audit scopes")
+			if c.Type == CallerTypeDelegated && (scope == "jobs:exec" || scope == "jobs:admin" || scope == "approvals:decide" || scope == "audit:read" || scope == "sessions:admin" || scope == "monitoring:read" || scope == "services:manage") {
+				return nil, errors.New("delegated caller cannot hold owner exec, admin, decision, monitoring, service manage, or audit scopes")
 			}
 		}
 	}
@@ -236,6 +236,13 @@ func (c Caller) CanInspectAnyJob() bool {
 // monitoring:read tokens are deliberately insufficient.
 func (c Caller) CanAdminJobs() bool {
 	return !c.IsDelegated() && c.Has("jobs:admin")
+}
+
+// CanExecCommands allows non-delegated owner identities holding jobs:exec to
+// submit custom argv commands (command_id == "exec"). Delegated coding agents
+// are strictly barred from custom command execution at every layer.
+func (c Caller) CanExecCommands() bool {
+	return !c.IsDelegated() && c.Has("jobs:exec")
 }
 
 // CanInspectAnySession allows read-only listing and inspection of every

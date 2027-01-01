@@ -207,12 +207,11 @@ export const api = {
     return `/api/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(artifactId)}/content`;
   },
   submitJob(payload: {
-    command_id: 'sum' | 'batch' | 'gpu_demo';
+    command_id: 'exec' | 'sum' | 'batch';
     arguments: string[];
     cpu_cores?: number;
     memory_mib?: number;
     timeout_seconds?: number;
-    min_vram_mib?: number;
   }): Promise<{ job_id: string; replayed: boolean }> {
     return request('/api/jobs', { method: 'POST', body: JSON.stringify(payload) });
   },

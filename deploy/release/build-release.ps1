@@ -136,6 +136,7 @@ try {
         $winDir = Join-Path $StageRoot $winBundle
         New-Item -ItemType Directory -Force -Path $winDir | Out-Null
         $winSpecs = @(
+            @{ Pkg = "./cmd/controller";       Out = "controller.exe";       Ld = "" },
             @{ Pkg = "./cmd/fabric";           Out = "fabric.exe";           Ld = "" },
             @{ Pkg = "./cmd/worker";           Out = "worker.exe";           Ld = "" },
             @{ Pkg = "./cmd/fabric-mcp";       Out = "fabric-mcp.exe";       Ld = "" },
@@ -144,8 +145,7 @@ try {
             @{ Pkg = "./cmd/fabric-bench";     Out = "fabric-bench.exe";     Ld = "" },
             @{ Pkg = "./cmd/sum";              Out = "sum.exe";              Ld = "" },
             @{ Pkg = "./cmd/batch";            Out = "batch.exe";            Ld = "" },
-            @{ Pkg = "./cmd/inventory";        Out = "inventory.exe";        Ld = "" },
-            @{ Pkg = "./cmd/gpu_demo";         Out = "gpu_demo.exe";         Ld = "" }
+            @{ Pkg = "./cmd/inventory";        Out = "inventory.exe";        Ld = "" }
         )
         foreach ($s in $winSpecs) {
             $dst = Join-Path $winDir $s.Out
@@ -165,7 +165,7 @@ try {
             file   = (Split-Path -Leaf $winZip)
             os     = "windows"
             arch   = "amd64"
-            role   = "full-client-worker-tray"
+            role   = "controller-client-full-worker-tray"
             size   = (Get-Item $winZip).Length
             sha256 = (Get-LowerSha256 $winZip)
         })

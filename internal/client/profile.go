@@ -172,3 +172,39 @@ func CAFingerprints(caPath string) ([]string, error) {
 	}
 	return out, nil
 }
+
+// ResolveLocalComposeBundle checks whether the current directory (or an ancestor)
+// holds a `.fabric-local` bootstrap export directory created by `docker compose up`.
+func ResolveLocalComposeBundle() (controllerURL, caPath, tokenFile string, ok bool) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", "", "", false
+	}
+	dir := cwd
+	for depth := 0; depth < 6; depth++ {
+		cand := filepath.Join(dir, ".fabric-local")
+		ca := filepath.Join(cand, "ca.pem")
+		tok := filepath.Join(cand, "owner.token")
+		caInfo, caErr := os.Stat(ca)
+		tokInfo, tokErr := os.Stat(tok)
+		if caErr == nil && tokErr == nil && caInfo.Mode().IsRegular() && tokInfo.Mode().IsRegular() {
+			urlVal := "https://127.0.0.1:8443"
+			if rawEP, epErr := os.ReadFile(filepath.Join(cand, "endpoint.txt")); epErr == nil {
+				if parsed, verr := ValidateControllerOrigin(string(rawEP)); verr == nil {
+					urlVal = parsed
+				}
+			}
+			absCA, err1 := filepath.Abs(ca)
+			absTok, err2 := filepath.Abs(tok)
+			if err1 == nil && err2 == nil {
+				return urlVal, absCA, absTok, true
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "", "", "", false
+}

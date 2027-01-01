@@ -114,19 +114,19 @@ export function DevicesScreen({
 
             <hr />
 
-            <div className="kv-label">GPU</div>
-            {gpuList.length === 0 ? (
-              <p className="small muted">No GPU advertised.</p>
-            ) : (
-              gpuList.map((g) => (
-                <div className="notice notice-info small" key={g.id}>
-                  <div className="mono">{g.id}</div>
-                  <div>
-                    {g.runtime} · driver {g.cuda_driver_version} · VRAM {g.available_vram_mib} avail /{' '}
-                    {g.free_vram_mib} free / {g.total_vram_mib} MiB total (age {g.sample_age_ms} ms)
+            {gpuList.length > 0 && (
+              <>
+                <div className="kv-label">GPU</div>
+                {gpuList.map((g) => (
+                  <div className="notice notice-info small" key={g.id}>
+                    <div className="mono">{g.id}</div>
+                    <div>
+                      {g.runtime} · driver {g.cuda_driver_version} · VRAM {g.available_vram_mib} avail /{' '}
+                      {g.free_vram_mib} free / {g.total_vram_mib} MiB total (age {g.sample_age_ms} ms)
+                    </div>
                   </div>
-                </div>
-              ))
+                ))}
+              </>
             )}
 
             <div className="kv-label">Container Profiles</div>

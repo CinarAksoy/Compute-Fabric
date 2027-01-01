@@ -118,6 +118,64 @@ export class FabricClient {
     });
   }
 
+  async runCommand(
+    argv: string[],
+    opts: SubmitJobOptions & {
+      workspaceDir?: string;
+      cpuCores?: number;
+      memoryMib?: number;
+      os?: "ANY" | "WINDOWS" | "LINUX";
+      architecture?: "ANY" | "AMD64" | "ARM64";
+      timeoutSeconds?: number;
+      maxAttempts?: number;
+      retryOnFailure?: boolean;
+      retryOnLoss?: boolean;
+      checkpoint?: boolean;
+      migratable?: boolean;
+    } = {},
+  ): Promise<SubmitJobResponse> {
+    if (!Array.isArray(argv) || argv.length === 0 || !argv[0]?.trim()) {
+      throw new ValidationError("argv must contain at least one executable name");
+    }
+    let snapshot: { snapshot_id: string; manifest_digest: string } | undefined;
+    if (opts.workspaceDir) {
+      const up = await this.uploadSnapshot(opts.workspaceDir, {
+        traceId: opts.traceId,
+        signal: opts.signal,
+      });
+      snapshot = { snapshot_id: up.snapshot_id, manifest_digest: up.manifest_digest };
+    }
+    const spec: SubmitJobRequest = {
+      command_id: "exec",
+      arguments: [...argv],
+      workspace_id: "demo",
+      requirements: {
+        logical_cpu_cores: opts.cpuCores ?? 1,
+        memory_mib: opts.memoryMib ?? 256,
+        os: opts.os ?? "ANY",
+        architecture: opts.architecture ?? "ANY",
+      },
+      timeout_seconds: opts.timeoutSeconds ?? 3600,
+      retry_policy: {
+        max_execution_attempts: opts.maxAttempts ?? 1,
+        retry_on_failure: opts.retryOnFailure ?? false,
+        retry_on_loss: opts.retryOnLoss ?? false,
+      },
+      ...(snapshot ? { snapshot } : {}),
+      ...(opts.checkpoint || opts.migratable
+        ? {
+            checkpoint_policy: {
+              version: 1,
+              format_version: 1,
+              runtime_version: 1,
+              ...(opts.migratable ? { migratable: true } : {}),
+            },
+          }
+        : {}),
+    };
+    return this.submitJob(spec, opts);
+  }
+
   async listJobs(
     opts: RequestMetaOptions & {
       state?: string;
