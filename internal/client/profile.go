@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	ProfileVersion  = 1
-	ProfileFileName = "client.json"
-	TokenFileName   = "token"
-	MaxProfileBytes = 8 * 1024
-	MaxCAPEMBytes   = 1 << 20
+	ProfileVersion       = 1
+	ProfileFileName      = "client.json"
+	ComposeBundleFile    = "compose-bundle.json"
+	TokenFileName        = "token"
+	MaxProfileBytes      = 8 * 1024
+	MaxCAPEMBytes        = 1 << 20
 )
 
 // Profile holds strictly non-secret owner client connection settings.
@@ -173,15 +174,12 @@ func CAFingerprints(caPath string) ([]string, error) {
 	return out, nil
 }
 
-// ResolveLocalComposeBundle checks whether the current directory (or an ancestor)
-// holds a `.fabric-local` bootstrap export directory created by `docker compose up`.
-func ResolveLocalComposeBundle() (controllerURL, caPath, tokenFile string, ok bool) {
-	cwd, err := os.Getwd()
-	if err != nil {
+func resolveComposeBundleNear(startDir string, maxDepth int) (controllerURL, caPath, tokenFile string, ok bool) {
+	if startDir == "" {
 		return "", "", "", false
 	}
-	dir := cwd
-	for depth := 0; depth < 6; depth++ {
+	dir := filepath.Clean(startDir)
+	for depth := 0; depth < maxDepth; depth++ {
 		cand := filepath.Join(dir, ".fabric-local")
 		ca := filepath.Join(cand, "ca.pem")
 		tok := filepath.Join(cand, "owner.token")
@@ -207,4 +205,87 @@ func ResolveLocalComposeBundle() (controllerURL, caPath, tokenFile string, ok bo
 		dir = parent
 	}
 	return "", "", "", false
+}
+
+// ResolveLocalComposeBundle checks whether the current directory (or an ancestor)
+// holds a `.fabric-local` bootstrap export directory created by `docker compose up`.
+func ResolveLocalComposeBundle() (controllerURL, caPath, tokenFile string, ok bool) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", "", "", false
+	}
+	return resolveComposeBundleNear(cwd, 6)
+}
+
+// ResolveExecutableComposeBundle checks whether the running binary's directory
+// (or an ancestor) holds a `.fabric-local` bootstrap export directory. This allows
+// `../Compute-Fabric/fabric run ...` to work from any project directory without
+// needing to run inside the cloned repo first.
+func ResolveExecutableComposeBundle() (controllerURL, caPath, tokenFile string, ok bool) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", "", "", false
+	}
+	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = resolved
+	}
+	return resolveComposeBundleNear(filepath.Dir(exe), 4)
+}
+
+// SaveComposeBundle records the most recently discovered `.fabric-local`
+// Compose bundle paths (non-secret references only) in the CLI state directory
+// so subsequent `fabric` commands from other project folders can auto-discover it.
+func SaveComposeBundle(dir string, p Profile) error {
+	p.Version = ProfileVersion
+	if p.UpdatedAt == "" {
+		p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	valid, err := p.Validate()
+	if err != nil {
+		return err
+	}
+	encoded, err := json.MarshalIndent(valid, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return localstate.Write(filepath.Join(dir, ComposeBundleFile), encoded)
+}
+
+// LoadComposeBundle loads a previously discovered Compose bundle if its CA and
+// owner token files still exist as regular files on disk.
+func LoadComposeBundle(dir string) (*Profile, bool) {
+	path := filepath.Join(dir, ComposeBundleFile)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxProfileBytes+1))
+	if err != nil || len(data) > MaxProfileBytes {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var raw Profile
+	if err := dec.Decode(&raw); err != nil {
+		return nil, false
+	}
+	valid, err := raw.Validate()
+	if err != nil {
+		return nil, false
+	}
+	caInfo, caErr := os.Stat(valid.TrustedCA)
+	tokInfo, tokErr := os.Stat(valid.TokenFile)
+	if caErr != nil || tokErr != nil || !caInfo.Mode().IsRegular() || !tokInfo.Mode().IsRegular() {
+		return nil, false
+	}
+	// Refresh endpoint.txt in case Compose was restarted on a different port.
+	epPath := filepath.Join(filepath.Dir(valid.TrustedCA), "endpoint.txt")
+	if rawEP, epErr := os.ReadFile(epPath); epErr == nil {
+		if parsed, verr := ValidateControllerOrigin(string(rawEP)); verr == nil {
+			valid.ControllerURL = parsed
+		}
+	}
+	return &valid, true
 }

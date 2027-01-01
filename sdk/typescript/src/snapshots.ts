@@ -10,8 +10,8 @@ export const DEFAULT_MAX_FILES = 2000;
 export const MAX_PATH_BYTES = 240;
 export const MAX_SEGMENT_BYTES = 128;
 export const MAX_PATH_DEPTH = 16;
-export const DEFAULT_MAX_FILE_BYTES = 16 << 20;
-export const DEFAULT_MAX_TOTAL_BYTES = 64 << 20;
+export const DEFAULT_MAX_FILE_BYTES = 256 << 20;
+export const DEFAULT_MAX_TOTAL_BYTES = 1 << 30;
 export const DEFAULT_CHUNK_SIZE = 256 << 10;
 export const MIN_CHUNK_SIZE = 32 << 10;
 

@@ -30,6 +30,8 @@ type Guard struct {
 	CheckpointRequested func() (reason string, grace time.Duration, ok bool)
 	CheckpointFile      string
 	OnCheckpointSignal  func(reason string)
+	OnStdout            func(p []byte)
+	OnStderr            func(p []byte)
 }
 
 func (r Runner) Configured() bool {
@@ -44,9 +46,15 @@ func (r Runner) Configured() bool {
 type capture struct {
 	data      []byte
 	truncated bool
+	onWrite   func([]byte)
 }
 
 func (c *capture) Write(p []byte) (int, error) {
+	if len(p) > 0 && c.onWrite != nil {
+		cp := make([]byte, len(p))
+		copy(cp, p)
+		c.onWrite(cp)
+	}
 	n := min(len(p), 16384-len(c.data))
 	c.data = append(c.data, p[:n]...)
 	c.truncated = c.truncated || n < len(p)

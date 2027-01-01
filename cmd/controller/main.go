@@ -23,6 +23,7 @@ import (
 	"github.com/CinarAksoy/Compute-Fabric/internal/bootstrap"
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
+	"github.com/CinarAksoy/Compute-Fabric/internal/outputrpc"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/store"
 	"github.com/CinarAksoy/Compute-Fabric/internal/transport"
@@ -200,7 +201,9 @@ func run(ctx context.Context, args []string) error {
 		TLSConfig: httpTLS, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 35 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
 		ErrorLog: log.New(io.Discard, "", 0)}
 	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(workerTLS)), grpc.MaxRecvMsgSize(65536), grpc.MaxSendMsgSize(65536), grpc.UnaryInterceptor(transport.WorkerAuth))
-	pb.RegisterWorkerServiceServer(grpcServer, transport.Worker{Store: db})
+	workerSrv := transport.Worker{Store: db}
+	pb.RegisterWorkerServiceServer(grpcServer, workerSrv)
+	outputrpc.RegisterServer(grpcServer, workerSrv)
 	errorsCh := make(chan error, 2)
 	go func() { errorsCh <- httpServer.ServeTLS(httpListener, "", "") }()
 	go func() { errorsCh <- grpcServer.Serve(grpcListener) }()

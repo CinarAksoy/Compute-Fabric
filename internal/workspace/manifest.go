@@ -21,8 +21,8 @@ const (
 	MaxPathBytes     = 240
 	MaxSegmentBytes  = 128
 	MaxPathDepth     = 16
-	DefaultMaxFile   = 16 << 20 // 16 MiB
-	DefaultMaxTotal  = 64 << 20 // 64 MiB
+	DefaultMaxFile   = 256 << 20 // 256 MiB
+	DefaultMaxTotal  = 1 << 30   // 1 GiB
 	DefaultChunkSize = 256 << 10
 )
 

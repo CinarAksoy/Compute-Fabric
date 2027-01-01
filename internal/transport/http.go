@@ -138,6 +138,7 @@ func (h HTTP) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/jobs", h.listJobs)
 	mux.HandleFunc("POST /v1/jobs", h.submit)
 	mux.HandleFunc("GET /v1/jobs/{id}", h.getJob)
+	mux.HandleFunc("GET /v1/jobs/{id}/output", h.getJobOutput)
 	mux.HandleFunc("POST /v1/jobs/{id}/pause", h.pauseJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/resume", h.resumeJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/cancel", h.cancelJob)
@@ -857,6 +858,54 @@ func (h HTTP) getJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := h.Store.GetJobForCaller(r.Context(), c, id)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (h HTTP) getJobOutput(w http.ResponseWriter, r *http.Request) {
+	c, ok := h.authenticate(r)
+	if !ok {
+		handleError(w, scheduler.Unauthenticated())
+		return
+	}
+	if !c.Has("jobs:read") && !c.CanInspectAnyJob() {
+		if h.Store != nil {
+			h.Store.RecordAudit(r.Context(), store.AuditInput{
+				ActorType: "caller", Owner: c.Owner, Subject: c.Subject,
+				Action: "auth.scope_denied", ResourceID: r.URL.Path, Outcome: "FORBIDDEN",
+				Detail: "missing jobs:read, jobs:admin, monitoring:read, or audit:read", RequestID: requestID(w), TraceID: traceID(w),
+			})
+		}
+		handleError(w, scheduler.Denied())
+		return
+	}
+	id, err := scheduler.ParseID(r.PathValue("id"), 'J')
+	if err != nil {
+		invalid(w)
+		return
+	}
+	q := r.URL.Query()
+	var after uint64
+	if rawAfter := q.Get("after"); rawAfter != "" {
+		v, perr := strconv.ParseUint(rawAfter, 10, 64)
+		if perr != nil {
+			invalid(w)
+			return
+		}
+		after = v
+	}
+	var wait time.Duration
+	if rawWait := q.Get("wait_ms"); rawWait != "" {
+		ms, perr := strconv.Atoi(rawWait)
+		if perr != nil || ms < 0 || ms > 10000 {
+			invalid(w)
+			return
+		}
+		wait = time.Duration(ms) * time.Millisecond
+	}
+	out, err := h.Store.ReadLiveOutput(r.Context(), c, id, after, wait)
 	if err != nil {
 		handleError(w, err)
 		return

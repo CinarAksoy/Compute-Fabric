@@ -24,6 +24,7 @@ import (
 	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
+	"github.com/CinarAksoy/Compute-Fabric/internal/outputrpc"
 	"github.com/CinarAksoy/Compute-Fabric/internal/policy"
 	"github.com/CinarAksoy/Compute-Fabric/internal/telemetry"
 	runtimeworker "github.com/CinarAksoy/Compute-Fabric/internal/worker"
@@ -401,6 +402,7 @@ func run(args []string) error {
 		}
 		w := runtimeworker.Worker{
 			Client:          pb.NewWorkerServiceClient(conn),
+			OutputClient:    outputrpc.NewClient(conn),
 			Runner:          runner,
 			Expires:         identity.Expires,
 			Device:          identity.Device,

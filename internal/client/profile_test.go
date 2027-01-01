@@ -120,3 +120,54 @@ func TestCAFingerprints(t *testing.T) {
 		t.Fatalf("got %v, want %s", fps, hex.EncodeToString(want[:]))
 	}
 }
+
+func TestComposeBundleSaveLoadAndRefresh(t *testing.T) {
+	repoDir := t.TempDir()
+	cliDir := t.TempDir()
+	bundleDir := filepath.Join(repoDir, ".fabric-local")
+	if err := os.MkdirAll(bundleDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(bundleDir, "ca.pem")
+	tokPath := filepath.Join(bundleDir, "owner.token")
+	epPath := filepath.Join(bundleDir, "endpoint.txt")
+	if err := os.WriteFile(caPath, []byte("dummy-ca"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokPath, []byte("dummy-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(epPath, []byte("https://127.0.0.1:9443\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	u, ca, tok, ok := resolveComposeBundleNear(filepath.Join(repoDir, "sub", "nested"), 6)
+	if !ok || u != "https://127.0.0.1:9443" || ca != caPath || tok != tokPath {
+		t.Fatalf("resolveComposeBundleNear = (%q, %q, %q, %v)", u, ca, tok, ok)
+	}
+	if err := SaveComposeBundle(cliDir, Profile{
+		ControllerURL: u,
+		TrustedCA:     ca,
+		TokenFile:     tok,
+	}); err != nil {
+		t.Fatalf("SaveComposeBundle: %v", err)
+	}
+
+	// Update endpoint.txt to verify LoadComposeBundle refreshes it.
+	if err := os.WriteFile(epPath, []byte("https://127.0.0.1:18443\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok := LoadComposeBundle(cliDir)
+	if !ok || loaded == nil {
+		t.Fatal("expected LoadComposeBundle to succeed")
+	}
+	if loaded.ControllerURL != "https://127.0.0.1:18443" || loaded.TrustedCA != caPath || loaded.TokenFile != tokPath {
+		t.Fatalf("unexpected loaded bundle: %+v", loaded)
+	}
+
+	// If the bundle files are deleted, LoadComposeBundle must return false cleanly.
+	_ = os.Remove(tokPath)
+	if _, ok := LoadComposeBundle(cliDir); ok {
+		t.Fatal("expected LoadComposeBundle to return false when owner.token is missing")
+	}
+}

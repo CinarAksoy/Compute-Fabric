@@ -58,8 +58,8 @@ const MaxCheckpointTotalBytes uint64 = 256 << 20
 const MaxInlineCheckpointManifestBytes = 49152
 
 const WorkspaceVersion uint32 = 1
-const DefaultMaxSnapshotBytes uint64 = 64 << 20
-const DefaultMaxArtifactBytes uint64 = 16 << 20
+const DefaultMaxSnapshotBytes uint64 = 1 << 30   // 1 GiB
+const DefaultMaxArtifactBytes uint64 = 256 << 20 // 256 MiB
 const MaxWorkerChunkBytes uint32 = 32768
 const MaxStagingFailures = 3
 

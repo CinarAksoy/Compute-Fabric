@@ -229,7 +229,8 @@ func waitExitCode(ps *os.ProcessState) int32 {
 }
 
 func (r Runner) run(ctx context.Context, args []string, attempt string, timeout time.Duration, guard Guard) (out *pb.Result, err error) {
-	var stdout, stderr capture
+	stdout := capture{onWrite: guard.OnStdout}
+	stderr := capture{onWrite: guard.OnStderr}
 	outcome := pb.ResultOutcome_RESULT_OUTCOME_START_FAILED
 	failure := func() *pb.Result { return result(outcome, nil, &stdout, &stderr) }
 	if !r.Ready() {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/identity"
+	"github.com/CinarAksoy/Compute-Fabric/internal/outputrpc"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/store"
 	pb "github.com/CinarAksoy/Compute-Fabric/proto/fabric/worker/v1"
@@ -133,4 +134,13 @@ func (w Worker) SyncServices(ctx context.Context, r *pb.SyncServicesRequest) (*p
 }
 func (w Worker) ReportServiceStatus(ctx context.Context, r *pb.ReportServiceStatusRequest) (*pb.ReportServiceStatusResponse, error) {
 	return w.Store.ReportServiceStatus(ctx, worker(ctx), r)
+}
+func (w Worker) AppendOutput(ctx context.Context, r *outputrpc.AppendOutputRequest) (*outputrpc.AppendOutputResponse, error) {
+	if r == nil {
+		return nil, scheduler.Invalid()
+	}
+	if err := w.Store.AppendLiveOutput(ctx, worker(ctx), r.JobID, r.AttemptID, r.FencingToken, r.Stream, r.Data); err != nil {
+		return nil, err
+	}
+	return &outputrpc.AppendOutputResponse{Accepted: true}, nil
 }

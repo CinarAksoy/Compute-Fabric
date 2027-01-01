@@ -958,6 +958,40 @@ func (c *AgentClient) GetJob(ctx context.Context, jobID string) (*JobDetail, err
 	return &out, nil
 }
 
+type LiveOutputChunk struct {
+	Seq       uint64 `json:"seq"`
+	AttemptID string `json:"attempt_id"`
+	Stream    string `json:"stream"`
+	Data      []byte `json:"data"`
+}
+
+type LiveOutputPage struct {
+	JobID          string            `json:"job_id"`
+	Chunks         []LiveOutputChunk `json:"chunks"`
+	NextSeq        uint64            `json:"next_seq"`
+	Dropped        bool              `json:"dropped,omitempty"`
+	OutputWithheld bool              `json:"output_withheld,omitempty"`
+}
+
+func (c *AgentClient) ReadJobOutput(ctx context.Context, jobID string, after uint64, waitMS int) (*LiveOutputPage, error) {
+	params := url.Values{}
+	if after > 0 {
+		params.Set("after", strconv.FormatUint(after, 10))
+	}
+	if waitMS > 0 {
+		params.Set("wait_ms", strconv.Itoa(waitMS))
+	}
+	path := "/v1/jobs/" + jobID + "/output"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out LiveOutputPage
+	if err := c.doJSON(ctx, "GET", path, "", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // --- 5. List and retrieve artifacts ---
 
 type ArtifactInfo struct {
@@ -1051,7 +1085,7 @@ func (c *AgentClient) ReadArtifactRange(ctx context.Context, jobID, artifactID s
 	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		return nil, "", parseAPIError(resp)
 	}
-	maxRead := int64(16 << 20)
+	maxRead := int64(scheduler.DefaultMaxArtifactBytes)
 	if end >= start {
 		maxRead = end - start + 1
 	}

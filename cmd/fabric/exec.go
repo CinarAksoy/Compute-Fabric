@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/client"
@@ -242,6 +243,79 @@ func runCustomCommand(ctx context.Context, h *client.HTTP, token, cliDir string,
 }
 
 func waitAndStreamJob(ctx context.Context, ac *client.AgentClient, jobID, downloadDir string) error {
+	var ioMu sync.Mutex
+	var (
+		afterSeq       uint64
+		streamedStdout bool
+		streamedStderr bool
+		lastStdoutByte byte
+		lastStderrByte byte
+		outputEnabled  = true
+	)
+	writeChunks := func(page *client.LiveOutputPage) {
+		if page == nil || page.OutputWithheld {
+			return
+		}
+		ioMu.Lock()
+		defer ioMu.Unlock()
+		for _, ch := range page.Chunks {
+			if len(ch.Data) == 0 {
+				continue
+			}
+			switch ch.Stream {
+			case "stderr":
+				_, _ = os.Stderr.Write(ch.Data)
+				streamedStderr = true
+				lastStderrByte = ch.Data[len(ch.Data)-1]
+			default:
+				_, _ = os.Stdout.Write(ch.Data)
+				streamedStdout = true
+				lastStdoutByte = ch.Data[len(ch.Data)-1]
+			}
+		}
+		if page.NextSeq > afterSeq {
+			afterSeq = page.NextSeq
+		}
+	}
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		for streamCtx.Err() == nil {
+			ioMu.Lock()
+			seq := afterSeq
+			ioMu.Unlock()
+			page, err := ac.ReadJobOutput(streamCtx, jobID, seq, 1000)
+			if err != nil {
+				var apiErr *client.APIError
+				if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 405 || apiErr.Status == 403) {
+					ioMu.Lock()
+					outputEnabled = false
+					ioMu.Unlock()
+					return
+				}
+				if streamCtx.Err() != nil {
+					return
+				}
+				select {
+				case <-streamCtx.Done():
+					return
+				case <-time.After(300 * time.Millisecond):
+				}
+				continue
+			}
+			writeChunks(page)
+			if page.OutputWithheld {
+				return
+			}
+		}
+	}()
+	defer func() {
+		cancelStream()
+		<-streamDone
+	}()
+
 	lastBanner := ""
 	for {
 		job, err := ac.GetJob(ctx, jobID)
@@ -250,27 +324,52 @@ func waitAndStreamJob(ctx context.Context, ac *client.AgentClient, jobID, downlo
 		}
 		banner := formatLiveJobBanner(job)
 		if banner != lastBanner {
+			ioMu.Lock()
 			fmt.Fprintln(os.Stderr, banner)
+			ioMu.Unlock()
 			lastBanner = banner
 		}
 
 		switch job.State {
 		case "SUCCEEDED", "FAILED", "LOST", "CANCELLED":
+			cancelStream()
+			<-streamDone
+			// Drain any final live chunks flushed right before completion.
+			ioMu.Lock()
+			drainEnabled := outputEnabled
+			seq := afterSeq
+			ioMu.Unlock()
+			if drainEnabled {
+				if page, derr := ac.ReadJobOutput(ctx, jobID, seq, 0); derr == nil {
+					writeChunks(page)
+				}
+			}
+
 			if job.LatestAttempt != nil && job.LatestAttempt.Result != nil {
 				res := job.LatestAttempt.Result
 				if !res.OutputWithheld {
-					if res.Stdout != nil && len(res.Stdout.Data) > 0 {
-						_, _ = os.Stdout.Write(res.Stdout.Data)
-						if res.Stdout.Data[len(res.Stdout.Data)-1] != '\n' {
-							fmt.Fprintln(os.Stdout)
+					ioMu.Lock()
+					if !streamedStdout {
+						if res.Stdout != nil && len(res.Stdout.Data) > 0 {
+							_, _ = os.Stdout.Write(res.Stdout.Data)
+							if res.Stdout.Data[len(res.Stdout.Data)-1] != '\n' {
+								fmt.Fprintln(os.Stdout)
+							}
 						}
+					} else if lastStdoutByte != '\n' {
+						fmt.Fprintln(os.Stdout)
 					}
-					if res.Stderr != nil && len(res.Stderr.Data) > 0 {
-						_, _ = os.Stderr.Write(res.Stderr.Data)
-						if res.Stderr.Data[len(res.Stderr.Data)-1] != '\n' {
-							fmt.Fprintln(os.Stderr)
+					if !streamedStderr {
+						if res.Stderr != nil && len(res.Stderr.Data) > 0 {
+							_, _ = os.Stderr.Write(res.Stderr.Data)
+							if res.Stderr.Data[len(res.Stderr.Data)-1] != '\n' {
+								fmt.Fprintln(os.Stderr)
+							}
 						}
+					} else if lastStderrByte != '\n' {
+						fmt.Fprintln(os.Stderr)
 					}
+					ioMu.Unlock()
 				}
 				if len(res.Artifacts) > 0 {
 					for _, art := range res.Artifacts {
@@ -335,6 +434,10 @@ func formatLiveJobBanner(job *client.JobDetail) string {
 		if job.LatestAttempt.MigratedFromDeviceID != "" {
 			fmt.Fprintf(&b, " [migrated from %s]", job.LatestAttempt.MigratedFromDeviceID)
 		}
+	}
+	if job.State == "QUEUED" && job.LatestAttempt != nil && job.LatestAttempt.Result != nil &&
+		job.LatestAttempt.Result.Outcome == "LOCAL_STOP" && job.LatestAttempt.Result.LocalStopReason == "OWNER_ACTIVITY" {
+		fmt.Fprintf(&b, " reason=OWNER_ACTIVITY (requeued; waiting for idle worker)")
 	}
 	if job.State == "QUEUED" && job.SchedulingStatus != nil && job.SchedulingStatus.Code != "ELIGIBLE" {
 		fmt.Fprintf(&b, " - %s: %s", job.SchedulingStatus.Code, job.SchedulingStatus.Message)

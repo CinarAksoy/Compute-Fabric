@@ -56,9 +56,10 @@ When **you** submit work as the owner, `fabric run` snapshots your working direc
 fabric run --download-out ./results -- python train.py --lr 1e-3
 
 # Opt into cooperative checkpointing (--checkpoint / --migratable):
-# Touching the mouse signals $FABRIC_CHECKPOINT_REQUEST_FILE; UserCheckpoint saves state to
-# $FABRIC_CHECKPOINT_STATE_DIR (exit 75), pauses cleanly as C1, and auto-resumes when idle again!
-fabric run --checkpoint --migratable -- python train_checkpointed.py
+# Touching the mouse (or `fabric pause <job-id> --checkpoint`) signals $FABRIC_CHECKPOINT_REQUEST_FILE;
+# UserCheckpoint saves state to $FABRIC_CHECKPOINT_STATE_DIR (exit 75), pauses cleanly as C1, and auto-resumes when idle again!
+# (The Docker Compose worker ships with both `compute_fabric` and `numpy` preinstalled.)
+fabric run --dir examples --download-out ./results --checkpoint --migratable -- python train_checkpointed.py
 ```
 
 Need your machine back right now with the network unplugged? Right-click the Windows tray icon and click **Emergency Stop Now**, or run `worker stop` locally.
@@ -84,6 +85,7 @@ Delegated agent tokens (`"type": "delegated"`) **cannot** hold `jobs:exec`, cann
 
 ## Honest limits
 
+- **Workspace snapshot & artifact size limits:** Default limits are **256 MiB per file**, **1 GiB per workspace snapshot** (up to 2,000 files), and **256 MiB per output artifact** (default Controller storage quotas: 2 GiB per subject / 4 GiB global, configurable via `FABRIC_STORAGE_BUDGET_BYTES` and `FABRIC_SUBJECT_QUOTA_BYTES`). Multi-gigabyte datasets or model weights should live on the Worker or be fetched inside the job rather than uploaded in a workspace snapshot.
 - **CPU & container workloads only at launch (no GPU support claimed):** All launch workflows—owner `exec` commands, CPU `batch` checkpoint/migration, `DOCKER_LINUX` `go-test` containers, and private Docker services—are verified on **CPU** across Windows AMD64 and Linux ARM64/AMD64. NVIDIA GPU scheduling is **not** included in launch claims until verified end-to-end on physical NVIDIA hardware.
 - **Single-owner trust model, not hostile multi-tenancy:** Owner `exec` commands run directly under the non-elevated Worker user inside Windows Job Objects or Linux process groups / cgroup v2 with a credential-scrubbed environment—not Firecracker microVMs or gVisor. Delegated coding agents cannot invoke `exec` and stay locked to `--network=none --read-only` container profiles.
 - **Current platform gaps:**

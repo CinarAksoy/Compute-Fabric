@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/CinarAksoy/Compute-Fabric/internal/artifact"
@@ -47,8 +48,8 @@ const SchemaVersion = 9
 const lockID int64 = 60824101
 
 const (
-	DefaultGlobalBudgetBytes int64 = 512 << 20 // 512 MiB
-	DefaultSubjectQuotaBytes int64 = 256 << 20 // 256 MiB
+	DefaultGlobalBudgetBytes int64 = 4 << 30 // 4 GiB
+	DefaultSubjectQuotaBytes int64 = 2 << 30 // 2 GiB
 	DefaultUploadSessionTTL        = time.Hour
 	DefaultSnapshotTTL             = 24 * time.Hour
 	DefaultArtifactTTL             = 24 * time.Hour
@@ -71,6 +72,8 @@ type Store struct {
 	pool           *pgxpool.Pool
 	evaluationTime func(context.Context, pgx.Tx) (time.Time, error)
 	storage        StorageConfig
+	liveMu         sync.Mutex
+	liveOutput     *liveOutputHub
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {

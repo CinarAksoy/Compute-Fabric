@@ -19,6 +19,7 @@ import (
 	"github.com/CinarAksoy/Compute-Fabric/internal/execution"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localcontrol"
 	"github.com/CinarAksoy/Compute-Fabric/internal/localstate"
+	"github.com/CinarAksoy/Compute-Fabric/internal/outputrpc"
 	"github.com/CinarAksoy/Compute-Fabric/internal/policy"
 	"github.com/CinarAksoy/Compute-Fabric/internal/scheduler"
 	"github.com/CinarAksoy/Compute-Fabric/internal/telemetry"
@@ -41,6 +42,7 @@ const (
 
 type Worker struct {
 	Client                                          pb.WorkerServiceClient
+	OutputClient                                    outputrpc.Client
 	Runner                                          execution.Runner
 	Expires                                         time.Time
 	Device                                          string
@@ -1303,8 +1305,16 @@ func (w *Worker) handle(ctx context.Context, offer *pb.WorkOffer, start time.Dur
 		}
 	}
 
+	streamer := newOutputStreamer(runCtx, w.OutputClient, ref)
+	if streamer != nil {
+		guard.OnStdout = func(p []byte) { streamer.Write("stdout", p) }
+		guard.OnStderr = func(p []byte) { streamer.Write("stderr", p) }
+	}
 	runStart := execution.Clock()
 	outcome, err := runner.Run(runCtx, args, ref.AttemptId, time.Duration(offer.Job.TimeoutSeconds)*time.Second, guard)
+	if streamer != nil {
+		streamer.Close()
+	}
 	runEnd := execution.Clock()
 	runtimeMS := uint64(max((runEnd - runStart).Milliseconds(), 0))
 	var checkpointMS uint64

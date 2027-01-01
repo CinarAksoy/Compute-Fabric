@@ -39,7 +39,7 @@ const (
 	DefaultListenAddr    = "127.0.0.1:18080"
 	BFFVersion           = "1.8.0"
 	MaxPreviewBytes      = 64 << 10 // 64 KiB
-	MaxDownloadBytes     = 16 << 20 // 16 MiB
+	MaxDownloadBytes     = 256 << 20 // 256 MiB
 	MaxBFFBodyBytes      = 16 << 10 // 16 KiB
 	MaxConcurrentDLs     = 4
 	LaunchFragmentKey    = "launch"

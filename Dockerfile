@@ -26,11 +26,13 @@ USER 10001:10001
 EXPOSE 8443 8444
 ENTRYPOINT ["/usr/local/bin/controller"]
 
-FROM python:3.12-alpine AS worker
-RUN adduser -D -u 10001 fabric && \
+FROM python:3.12-slim AS worker
+COPY sdk/python /opt/compute-fabric-sdk
+RUN useradd --create-home --uid 10001 --shell /bin/sh fabric && \
     mkdir -p /worker-state /worker-workspace /enroll && \
     chown -R 10001:10001 /worker-state /worker-workspace /enroll && \
-    ln -sf /usr/local/bin/python3 /usr/local/bin/python
+    pip install --no-cache-dir numpy /opt/compute-fabric-sdk && \
+    rm -rf /opt/compute-fabric-sdk
 COPY --from=builder --chmod=0555 /out/worker /usr/local/bin/worker
 COPY --from=builder --chmod=0555 /out/sum /usr/local/bin/sum
 COPY --from=builder --chmod=0555 /out/batch /usr/local/bin/batch

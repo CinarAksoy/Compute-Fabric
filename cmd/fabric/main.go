@@ -171,37 +171,65 @@ func run(args []string) error {
 	caPath := os.Getenv("FABRIC_TRUSTED_CA")
 	token := os.Getenv("FABRIC_CALLER_TOKEN")
 	tokenFile := os.Getenv("FABRIC_CALLER_TOKEN_FILE")
+	cliDir, cliDirErr := localstate.Directory("FABRIC_CLI_STATE", "cli")
+	allowComposeAuto := os.Getenv("FABRIC_CLI_STATE") == ""
+	applyConn := func(u, ca, tf string) {
+		if ctrlURL == "" {
+			ctrlURL = u
+		}
+		if caPath == "" {
+			caPath = ca
+		}
+		if token == "" && tokenFile == "" {
+			tokenFile = tf
+		}
+	}
 	if ctrlURL == "" || caPath == "" || (token == "" && tokenFile == "") {
-		if os.Getenv("FABRIC_CLI_STATE") == "" {
+		if allowComposeAuto {
 			if cURL, cCA, cTok, ok := client.ResolveLocalComposeBundle(); ok {
-				if ctrlURL == "" {
-					ctrlURL = cURL
-				}
-				if caPath == "" {
-					caPath = cCA
-				}
-				if token == "" && tokenFile == "" {
-					tokenFile = cTok
+				applyConn(cURL, cCA, cTok)
+				if cliDirErr == nil {
+					_ = client.SaveComposeBundle(cliDir, client.Profile{
+						ControllerURL: cURL,
+						TrustedCA:     cCA,
+						TokenFile:     cTok,
+					})
 				}
 			}
 		}
 	}
 	if ctrlURL == "" || caPath == "" || (token == "" && tokenFile == "") {
-		if cliDir, derr := localstate.Directory("FABRIC_CLI_STATE", "cli"); derr == nil {
+		if cliDirErr == nil {
 			if prof, ok, perr := client.LoadProfile(cliDir); perr != nil {
 				return perr
 			} else if ok {
-				if ctrlURL == "" {
-					ctrlURL = prof.ControllerURL
-				}
-				if caPath == "" {
-					caPath = prof.TrustedCA
-				}
-				if token == "" && tokenFile == "" {
-					tokenFile = prof.TokenFile
+				applyConn(prof.ControllerURL, prof.TrustedCA, prof.TokenFile)
+			}
+		}
+	}
+	if ctrlURL == "" || caPath == "" || (token == "" && tokenFile == "") {
+		if allowComposeAuto {
+			if cURL, cCA, cTok, ok := client.ResolveExecutableComposeBundle(); ok {
+				applyConn(cURL, cCA, cTok)
+				if cliDirErr == nil {
+					_ = client.SaveComposeBundle(cliDir, client.Profile{
+						ControllerURL: cURL,
+						TrustedCA:     cCA,
+						TokenFile:     cTok,
+					})
 				}
 			}
 		}
+	}
+	if ctrlURL == "" || caPath == "" || (token == "" && tokenFile == "") {
+		if allowComposeAuto && cliDirErr == nil {
+			if prof, ok := client.LoadComposeBundle(cliDir); ok {
+				applyConn(prof.ControllerURL, prof.TrustedCA, prof.TokenFile)
+			}
+		}
+	}
+	if strings.TrimSpace(ctrlURL) == "" {
+		return errors.New("no Compute Fabric controller configured: run 'fabric up', 'fabric init client', or set FABRIC_CONTROLLER_URL (for Docker Compose, run 'fabric devices' once inside the cloned repo or invoke the fabric binary from the repo directory)")
 	}
 	h, err := client.NewHTTP(ctrlURL, caPath)
 	if err != nil {
